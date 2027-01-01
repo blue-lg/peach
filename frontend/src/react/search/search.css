@@ -19,15 +19,32 @@
 .peach-react [data-search-group] > h3 {
   margin: 6px 10px;
   color: var(--muted);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: .14em;
+  @apply text-caption-1-medium;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
-.peach-react [data-search-group] > h3 > a { flex: none; font-weight: 400; letter-spacing: normal; }
+.peach-react [data-search-group] > h3 > a,
+.peach-react [data-search-head] > a { flex: none; font-weight: 400; letter-spacing: normal; }
+.peach-react [data-search-head] { display: flex; flex: none; align-items: center; gap: 6px; }
+/* 忙时两股线各描一圈（`#i-shuffle .strand`），长度同 `SHUFFLE_SPIN`。 */
+.peach-react [data-search-shuffle] {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.peach-react [data-search-shuffle]:is(:hover, :focus-visible) { background: var(--glass-control-hover); color: var(--ink); }
+.peach-react [data-search-shuffle]:focus-visible { outline: 2px solid var(--tungsten); outline-offset: 1px; }
+.peach-react [data-search-shuffle] svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.peach-react [data-search-shuffle][aria-busy="true"] svg { --strand-dash: 100; --strand-cycle: 1.2s; }
 .peach-react [data-search-person] { padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
 .peach-react [data-search-person]:focus-visible { outline: 2px solid var(--tungsten); outline-offset: 2px; }
 
@@ -50,15 +67,19 @@
   cursor: pointer;
 }
 .peach-react [data-search-option]:is(:hover, [data-active]) { background: var(--hover); }
-.peach-react [data-search-option] svg { width: 18px; height: 18px; stroke: var(--muted); fill: none; flex: none; }
+.peach-react [data-search-option] svg { width: var(--icon-inline); height: var(--icon-inline); stroke: var(--muted); fill: none; flex: none; }
+/* 删除历史是一枚纯图标键，字形跟键走，不随这一行的字号。 */
+.peach-react [data-search-option] [data-remove-history] svg { width: 18px; height: 18px; }
 .peach-react [data-search-option="more"] { margin-top: 7px; justify-content: space-between; }
 .peach-react [data-search-option] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .peach-react [data-remove-history] {
   margin-left: auto;
+  margin-inline-end: -6px;
   border: 0;
   background: none;
   color: var(--muted);
   padding: 7px;
+  padding-inline-end: 13px;
   cursor: pointer;
 }
 /* 命中的别名跟在统称后面，作品数靠右。两个都是这一行的注脚，不与名字争分量。宽度不够时别名先让位
@@ -82,7 +103,7 @@
  * 窄屏它盖过返回键铺成一整条。一栏里摆不摆近作、视频排成格还是排成行，看的是那一栏自己的宽度。 */
 .peach-react [data-search-col] { container: searchcol / inline-size; min-width: 0; }
 
-/* 页签照复核分类那一排药丸：选中只有填充，未选中悬停只提字色；数用 Board 的计数徽标。 */
+/* 搜索范围沿用玻璃控件的悬停底色和 Board 的计数徽标。 */
 .peach-react [data-search-tabs] {
   display: flex;
   gap: 4px;
@@ -108,7 +129,7 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.peach-react [data-search-tabs] > button:hover { color: var(--ink); }
+.peach-react [data-search-tabs] > button:not([aria-selected="true"]):is(:hover, :focus-visible) { background: var(--glass-control-hover); color: var(--ink); }
 .peach-react [data-search-tabs] > button[aria-selected="true"] { background: var(--picked); color: var(--ink); }
 
 /* 门面一律圆片，和顶栏头像、厂牌药丸同一个形状；人是 40，公司是 28。 */
@@ -148,6 +169,108 @@
 .peach-react [data-search-meta] { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .peach-react [data-search-name] { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .peach-react [data-search-sub] { color: var(--muted); font-size: var(--fs-xs); }
+/* 搜索作品署名复用卡片头像的取景和堆叠，按下拉栏的行高收紧尺寸。 */
+.peach-react [data-search-work-title] {
+  align-self: start;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.peach-react [data-search-credit] {
+  --metadata-hover-fill: var(--glass-control-hover);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.peach-react [data-search-credit] [data-media-avatar] {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+.peach-react [data-search-credit] [data-media-avatar] > span:first-child { font-size: 10px; }
+.peach-react [data-search-credit] [data-media-avatars] {
+  --media-avatar-stack-base: 22px;
+  --media-avatar-stack-peek: 9px;
+  --media-avatar-stack-max: 58px;
+  --media-avatar-stack-inset: 1px;
+  --media-avatar-stack-top: 2px;
+  --media-avatar-stack-expanded: 17px;
+  flex-shrink: 1;
+  min-width: 30px;
+  height: 24px;
+  margin: 0;
+}
+.peach-react [data-search-credit] [data-media-who] { flex: none; max-width: calc(100% - 26px); }
+.peach-react [data-search-credit]:has([data-media-avatars]) [data-media-who] { max-width: calc(100% - 36px); }
+.peach-react [data-search-credit] [data-media-who] > svg { display: none; }
+.peach-react [data-search-credit] [data-search-author] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink-2);
+}
+.peach-react [data-search-credit] a[data-search-author]:is(:hover, :focus-visible) { color: var(--color-text-primary); }
+.peach-react [data-search-option="work"]:has([data-media-avatars]:is(:hover, :has(:focus-visible))) {
+  position: relative;
+  z-index: 1;
+}
+/* 关注作者头像沿用关注来源的署名。 */
+.peach-react [data-search-by] {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--hover);
+}
+.peach-react [data-search-by] img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.peach-react [data-search-by] > span {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+}
+/* 推荐还没取到的那几格：外形与真行、真封面格相同，条与圆片用全站骨架那一道微光（`skeleton-sweep`）。 */
+.peach-react [data-search-placeholder] { pointer-events: none; }
+/* 封面格的比例与圆角同真封面那一格（遗留层 `.pic`：`aspect-ratio: var(--card-ratio)`），占位不借那个类。 */
+.peach-react [data-search-placeholder] [data-search-pic] > span { display: block; aspect-ratio: var(--card-ratio); border-radius: var(--badge-radius); }
+.peach-react [data-search-placeholder] :is([data-search-name], [data-search-sub], [data-search-face], [data-search-pic] > span) {
+  position: relative;
+  overflow: hidden;
+  color: transparent;
+  background: var(--hover);
+}
+.peach-react [data-search-placeholder] :is([data-search-name], [data-search-sub]) { border-radius: var(--control-radius); }
+.peach-react [data-search-placeholder] [data-search-name] { width: 64%; }
+.peach-react [data-search-placeholder] [data-search-sub] { width: 40%; }
+.peach-react [data-search-placeholder] :is([data-search-name], [data-search-sub], [data-search-face], [data-search-pic] > span)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  right: -200%;
+  border-radius: inherit;
+  background: linear-gradient(to right, var(--hover), var(--skeleton-sheen) 50%, var(--hover));
+  background-size: 50% 100%;
+  animation: skeleton-sweep 1.5s ease-in-out infinite reverse;
+}
 
 /* 小封面和卡片同一个 3:4 容器（壳给的 `.pic`，比例从这里继承），取景换算读的就是这个比例。
  * 「无预览」在 36px 宽里按 10px、不加字距排，三个字两边各留一点边：封面那一格里只有它是 span，图都是 <img>。 */
@@ -166,7 +289,7 @@
   grid-template-columns: repeat(auto-fill, minmax(clamp(96px, calc(20% - 4px), 200px), 1fr));
   gap: 4px;
 }
-.peach-react [data-search-option="work"]:focus-visible { outline: 2px solid var(--tungsten); outline-offset: -2px; }
+.peach-react :is([data-search-option="work"], [data-search-work-title]):focus-visible { outline: 2px solid var(--tungsten); outline-offset: -2px; }
 /* 行里的 span 一律截断裁切，这一排要让出焦点环。 */
 .peach-react [data-search-option] [data-search-peeks] {
   display: none;

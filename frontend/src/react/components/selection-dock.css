@@ -1,0 +1,26 @@
+/* 主界面与独立页面共用的浮动操作条几何。 */
+.peach-react [data-selection-dock] {
+  position: fixed;
+  z-index: var(--layer-popover, 1100);
+  inset: auto;
+  margin: 0;
+  bottom: max(22px, env(safe-area-inset-bottom));
+  left: 50%;
+  display: flex;
+  width: max-content;
+  max-width: calc(100vw - 24px);
+  padding: 9px 11px;
+  transform: translateX(-50%);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 22px;
+  backdrop-filter: var(--glass-optic, blur(22px)) saturate(145%);
+  -webkit-backdrop-filter: var(--glass-optic, blur(22px)) saturate(145%);
+}
+
+/* 从浮动操作条打开的确认框与表单弹层盖在它上面，操作条随页面一起压在遮罩下。 */
+body:has(:is([data-confirm-modal], [data-form-modal])) .peach-react [data-selection-dock] {
+  z-index: calc(var(--layer-dialog, 1000) - 1);
+}

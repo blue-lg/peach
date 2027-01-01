@@ -7,12 +7,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from peach import desktop_installer, job_recovery, settings_file, update_tasks
 from peach.jobs import BackgroundJob
-from peach.task_runs import TaskRunStore
+from peach.task_runs import TaskRunStore, stamp
+from peach.user_messages import UserValueError
 from support.ledger import fresh_ledger
 
 
@@ -66,6 +69,32 @@ class UpdateTaskTests(unittest.TestCase):
         pending = self.store.get(run.id)
         self.assertEqual((pending.status, pending.progress_current, pending.progress_total), ('pending', 3, 5))
 
+    def test_recovery_resumes_when_saved_pid_was_reused_by_another_process(self):
+        run = self.store.start('library-processing', trigger='manual')
+        old_start = stamp(datetime.now(timezone.utc) - timedelta(days=1))
+        with self.store.database.write_transaction(notify=False) as connection:
+            connection.execute('UPDATE task_run SET started_at=?,heartbeat_at=? WHERE id=?',
+                               (old_start, old_start, run.id))
+        job_recovery.save(self.db, 'library-processing', 'old-job', {'stage': 'collect'}, run_id=run.id)
+        path = update_tasks.state_for(self.db).parent / 'job-recovery/library-processing.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['pid'] = os.getpid()
+        path.write_text(json.dumps(data), encoding='utf-8')
+        self.store.suspend(run.id)
+        observed = []
+        job = BackgroundJob('pid-reuse-test', runs=self.store, task_key='library-processing')
+        def finish(identity):
+            observed.append(job.snapshot())
+            job.update(identity, status='complete')
+        handler = {'library-processing': lambda request: job.start(finish, restart=True, recovery=request)}
+        with patch('peach.jobs.process_creation_time', return_value=datetime.now(timezone.utc).timestamp()):
+            self.assertEqual(job_recovery.resume(self.db, handler), ['library-processing'])
+        job.thread.join(5)
+        self.assertFalse(job.thread.is_alive())
+        self.assertEqual((observed[0]['job_id'], observed[0]['run_id']), ('old-job', run.id))
+        self.assertEqual(self.store.get(run.id).status, 'succeeded')
+        self.assertIsNone(self.store.blocking('library-processing'))
+
     def test_terminal_checkpoint_is_readable_by_a_new_job_instance(self):
         first = BackgroundJob('resume-test', runs=self.store, task_key='link-check')
         original = first.start(lambda identity: first.update(identity, status='complete', checked=2, total=2), recovery={})
@@ -82,12 +111,21 @@ class UpdateTaskTests(unittest.TestCase):
             release.wait(5)
         original = job.start(work, recovery={})
         worker = job.thread
-        self.assertTrue(entered.wait(5))
-        job.stop(timeout=0, resume=False)
-        release.set()
-        worker.join(5)
+        try:
+            self.assertTrue(entered.wait(5))
+            job.stop(timeout=0, resume=False)
+            self.assertTrue(worker.is_alive())
+            self.assertEqual(self.store.get(original['run_id']).status, 'running')
+            self.assertEqual(job_recovery.read(self.db, 'feed-check')['job_id'], original['job_id'])
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
         self.assertEqual(job_recovery.read(self.db, 'feed-check'), {})
         self.assertEqual(self.store.get(original['run_id']).status, 'cancelled')
+        replay = []
+        self.assertEqual(job_recovery.resume(self.db, {'feed-check': replay.append}), [])
+        self.assertEqual(replay, [])
 
     def test_running_tasks_receive_a_pause_request_when_installation_is_accepted(self):
         for trigger in ('manual', 'scheduled'):
@@ -99,6 +137,67 @@ class UpdateTaskTests(unittest.TestCase):
                 self.store.finish(run.id, 'succeeded')
                 self.assertTrue(update_tasks.wait_quiescent(self.db, timeout=0))
                 update_tasks.release(self.db, token)
+
+    def test_pause_checks_do_not_wait_for_the_gate_lock_and_leave_stale_reservations_to_it(self):
+        """检查点问「在装更新吗」不取闸门锁；预约者死了只答「否」，文件留给持锁方清。"""
+        from filelock import FileLock
+        root = update_tasks.state_for(self.db)
+        root.mkdir(parents=True, exist_ok=True)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with FileLock(root / 'admission.lock'):
+                held.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(5))
+            with patch.object(update_tasks, '_mutex', side_effect=AssertionError('检查点取了闸门锁')):
+                self.assertFalse(update_tasks.is_pausing(self.db))
+                (root / 'install.json').write_text(json.dumps({'pid': os.getpid(), 'token': 't'}), encoding='utf-8')
+                self.assertTrue(update_tasks.is_pausing(self.db))
+                with patch('peach.jobs.process_alive', return_value=False):
+                    self.assertFalse(update_tasks.is_pausing(self.db))
+                self.assertTrue((root / 'install.json').is_file())
+        finally:
+            release.set()
+            holder.join(5)
+        with patch('peach.jobs.process_alive', return_value=False):
+            update_tasks.reserve(self.db)
+        self.assertTrue(update_tasks.is_pausing(self.db))
+
+    def test_a_timed_out_gate_is_reported_as_busy_instead_of_a_bare_lock_timeout(self):
+        from filelock import FileLock
+        root = update_tasks.state_for(self.db)
+        root.mkdir(parents=True, exist_ok=True)
+        outcome = []
+
+        def admit():
+            try:
+                with update_tasks.admission(self.db):
+                    outcome.append(None)
+            except Exception as error:
+                outcome.append(error)
+
+        with FileLock(root / 'admission.lock'), patch.object(
+                update_tasks, '_mutex', lambda path: FileLock(path / 'admission.lock', timeout=0.05)):
+            worker = threading.Thread(target=admit)
+            worker.start()
+            worker.join(5)
+        self.assertIsInstance(outcome[0], update_tasks.GateBusy)
+        self.assertIsInstance(outcome[0], update_tasks.UpdateBusy)
+
+    def test_disk_guard_asks_about_installation_only_when_its_check_is_due(self):
+        from peach.jobs import DiskGuard
+        guard = DiskGuard(self.root, 0, interval_secs=3600)
+        with patch.object(update_tasks, 'check_pause') as pause:
+            guard.check()
+            for _ in range(50):
+                self.assertIsNone(guard.check())
+            guard.check(force=True)
+        self.assertEqual(pause.call_count, 2)
 
     def test_reservation_prevents_task_start_until_release(self):
         token = update_tasks.reserve(self.db)
@@ -340,6 +439,62 @@ class UpdateTaskTests(unittest.TestCase):
         self.assertEqual(self.db.read_bytes(), b'not sqlite')
         update_tasks.release(self.db, token)
 
+    def test_a_registration_cut_off_mid_write_does_not_block_installation(self):
+        # 写登记时进程被结束，`active/` 里留下原子写的空临时文件，名字也以 .json 结尾。
+        active = update_tasks.state_for(self.db) / 'active'
+        active.mkdir(parents=True)
+        leftover = active / '.0123abcd.json.deadbeef0000.tmp.json'
+        leftover.write_text('', encoding='utf-8')
+        self.assertEqual(update_tasks.running(self.db, task_rows=False), [])
+        self.assertFalse(leftover.exists())
+        token = update_tasks.reserve(self.db)
+        self.assertTrue(update_tasks.wait_quiescent(self.db, timeout=0))
+        update_tasks.release(self.db, token)
+
+    def test_an_unreadable_registration_is_set_aside_with_its_bytes(self):
+        active = update_tasks.state_for(self.db) / 'active'
+        active.mkdir(parents=True)
+        (active / 'broken.json').write_bytes(b'\x00\x00\x00')
+        with self.assertLogs('peach.update_tasks', 'WARNING'):
+            self.assertEqual(update_tasks.running(self.db, task_rows=False), [])
+        self.assertEqual(list(active.iterdir()), [])
+        moved = list((update_tasks.state_for(self.db) / 'unreadable').iterdir())
+        self.assertEqual(len(moved), 1)
+        self.assertTrue(moved[0].name.endswith('-active-broken.json'))
+        self.assertEqual(moved[0].read_bytes(), b'\x00\x00\x00')
+        with update_tasks.activity(self.db, 'scan'):
+            self.assertEqual(update_tasks.running(self.db, task_rows=False), ['scan'])
+
+    def test_an_unreadable_reservation_names_the_file_and_stays_in_place(self):
+        # 预约读不出来时无法判断有没有安装在进行，不自动处理，只把文件和错误讲清楚。
+        reservation = update_tasks.state_for(self.db) / 'install.json'
+        reservation.parent.mkdir(parents=True)
+        reservation.write_text('{"pid": ', encoding='utf-8')
+        with self.assertLogs('peach.update_tasks', 'WARNING'), self.assertRaises(update_tasks.UpdateBusy) as caught:
+            update_tasks.register(self.db, 'scan')
+        self.assertEqual(caught.exception.code, 'errors.updateTasks.stateUnreadable')
+        self.assertEqual(caught.exception.params,
+                         {'file': str(Path('state/update-tasks/install.json')), 'error': 'JSONDecodeError'})
+        self.assertIn(str(Path('state/update-tasks/install.json')), str(caught.exception))
+        self.assertTrue(reservation.exists())
+
+    def test_a_briefly_locked_state_file_is_read_after_the_sharing_violation_clears(self):
+        reservation = update_tasks.state_for(self.db) / 'install.json'
+        reservation.parent.mkdir(parents=True)
+        reservation.write_text(json.dumps({'pid': os.getpid(), 'token': 't'}), encoding='utf-8')
+        original = Path.read_text
+        attempts = []
+
+        def flaky(path, *args, **kwargs):
+            if path == reservation and len(attempts) < 2:
+                attempts.append(path)
+                raise PermissionError(32, 'The process cannot access the file')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', flaky):
+            self.assertTrue(update_tasks.is_pausing(self.db))
+        self.assertEqual(len(attempts), 2)
+
     def test_installer_migration_uses_the_selected_data_directory_and_skips_empty_installs(self):
         config = settings_file.load_config(environ={'PEACH_DATA_ROOT': str(self.root)})
         with patch.object(settings_file, 'load_config', return_value=config), patch(
@@ -398,9 +553,170 @@ class UpdateTaskTests(unittest.TestCase):
         calls = []
         def fail(body):
             calls.append(body)
-            raise ValueError('影片已移出馆藏')
+            raise UserValueError('errors.libraryProcessing.notInLibrary')
         with self.assertLogs('peach.job_recovery', level='WARNING'):
             self.assertEqual(job_recovery.resume(self.db, {'library-processing': fail}), [])
         self.assertEqual(job_recovery.read(self.db, 'library-processing')['status'], 'blocked')
         self.assertEqual(job_recovery.resume(self.db, {'library-processing': fail}), [])
         self.assertEqual(len(calls), 1)
+
+
+class RecoveryServiceCadenceTests(unittest.TestCase):
+    """恢复服务有事才接回：安装中不接，预约撤下立即接，没人通知的情况由低频兜底接。"""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from peach import web_job_recovery
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.db = Path(temporary.name).resolve() / 'database/ledger.db'
+        self.db.parent.mkdir()
+        self.restored = []
+        patcher = patch.object(web_job_recovery, 'restore',
+                               side_effect=lambda contract, track=None: self.restored.append(time.monotonic()))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.module = web_job_recovery
+        self.service = web_job_recovery.RecoveryService(
+            SimpleNamespace(db_path=self.db, followups=Mock()), available=True)
+        self.addCleanup(self.service.stop)
+
+    def wait_for(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(.02)
+        return predicate()
+
+    def test_stop_waits_for_a_stuck_recovery_only_up_to_its_deadline(self):
+        """关停时在途接回卡住：最多等 `timeout` 秒，记下各线程停在哪，不把关停挂住。"""
+        import threading
+        stuck, release = threading.Event(), threading.Event()
+        self.service.start()
+        self.addCleanup(release.set)
+        self.service.scheduler.add_job(lambda: (stuck.set(), release.wait(30)))
+        self.assertTrue(stuck.wait(5))
+        with patch('peach.error_reporting.local_event') as event:
+            started = time.monotonic()
+            self.assertFalse(self.service.stop(timeout=.5))
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(event.call_args.args[0], 'job-recovery-stop-timeout')
+        self.assertIn('stacks', event.call_args.kwargs)
+
+    def test_stop_finishes_dispatching_a_one_shot_before_shutting_down(self):
+        from apscheduler.schedulers.base import STATE_RUNNING
+        removing, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        remove_job = self.service.scheduler.remove_job
+        failures = []
+
+        def remove(job_id, jobstore=None):
+            if job_id == 'closing-once':
+                removing.set()
+                release.wait(5)
+            return remove_job(job_id, jobstore)
+
+        with patch.object(self.service.scheduler, 'remove_job', side_effect=remove), \
+                patch('threading.excepthook', side_effect=failures.append):
+            self.service.start()
+            self.service.scheduler.add_job(lambda: None, id='closing-once')
+            self.assertTrue(removing.wait(5))
+            closer = threading.Thread(target=self.service.stop)
+            closer.start()
+            try:
+                self.assertTrue(self.wait_for(lambda: self.service.scheduler.state != STATE_RUNNING))
+            finally:
+                release.set()
+                closer.join(5)
+            self.assertFalse(closer.is_alive())
+            self.assertEqual([str(error.exc_value) for error in failures], [])
+
+    def test_an_idle_service_does_not_restore_between_events(self):
+        self.service.start()
+        time.sleep(.5)
+        self.assertEqual(self.restored, [])
+        self.assertEqual(self.module.FALLBACK_SECONDS, 30)
+
+    def test_installation_holds_recovery_and_its_release_restores_at_once(self):
+        token = update_tasks.reserve(self.db)
+        self.service.start()
+        self.service.tick()
+        self.assertEqual(self.restored, [])
+        released = time.monotonic()
+        update_tasks.release(self.db, token)
+        self.assertTrue(self.wait_for(lambda: self.restored, timeout=2))
+        self.assertLess(self.restored[0] - released, 1)
+        self.assertIsNone(self.service.scheduler.get_job(self.module.AWAIT_RELEASE_JOB))
+
+    def test_a_reservation_released_by_another_process_is_noticed_while_waiting_for_it(self):
+        path = update_tasks.state_for(self.db) / 'install.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'pid': os.getpid(), 'token': 'other'}), encoding='utf-8')
+        with patch.object(self.module, 'RELEASE_POLL_SECONDS', .1):
+            self.service.start()
+            self.assertIsNotNone(self.service.scheduler.get_job(self.module.AWAIT_RELEASE_JOB))
+            time.sleep(.3)
+            self.assertEqual(self.restored, [])
+            # 安装助手在另一个进程里撤下预约，本进程收不到事件。
+            path.unlink()
+            self.assertTrue(self.wait_for(lambda: self.restored, timeout=2))
+        self.assertIsNone(self.service.scheduler.get_job(self.module.AWAIT_RELEASE_JOB))
+
+    def test_a_dead_worker_is_resumed_by_the_fallback_without_any_event(self):
+        with patch.object(self.module, 'FALLBACK_SECONDS', .3):
+            self.service.start()
+            self.assertTrue(self.wait_for(lambda: len(self.restored) >= 2, timeout=3))
+
+    def test_a_recovery_stuck_past_the_limit_is_left_behind_and_later_rounds_skip_only_its_task(self):
+        """一轮接回卡在某个任务上太久（#144 报的 tick 卡死后每次都被跳过）：放下那一轮，后面照常接回，
+        只是先不碰卡住的那个任务；那一轮自己回来后，那个任务恢复接回。"""
+        entered, release = threading.Event(), threading.Event()
+        rounds = []
+
+        def restore(contract, track=None, skip=()):
+            rounds.append(tuple(skip))
+            if len(rounds) == 1:
+                def stuck(_body):
+                    entered.set()
+                    release.wait(5)
+                track('library-processing', stuck)({})
+
+        self.addCleanup(release.set)
+        with patch.object(self.module, 'restore', side_effect=restore),                 patch('peach.error_reporting.local_event') as event:
+            self.service.start()
+            worker = threading.Thread(target=self.service.tick, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            self.service.watch(now=time.monotonic() + self.module.ABANDON_SECONDS + 1)
+            self.assertEqual(event.call_args.args[0], 'job-recovery-abandoned')
+            self.assertEqual(event.call_args.kwargs['step'], 'library-processing')
+            self.assertTrue(self.wait_for(lambda: len(rounds) >= 2, timeout=3), '放下之后马上另起一轮')
+            self.assertEqual(rounds[1], ('library-processing',))
+            self.assertIsNotNone(self.service.scheduler.get_job(self.service._fallback_job))
+            self.assertIsNone(self.service.scheduler.get_job(self.module.FALLBACK_JOB), '兜底定时换了一个')
+            release.set()
+            worker.join(5)
+            self.service.tick()
+        self.assertEqual(rounds[-1], (), '卡住的那一轮回来后不再跳过那个任务')
+
+    def test_events_during_a_running_recovery_cause_one_more_round(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def slow(contract, track=None):
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(5)
+
+        with patch.object(self.module, 'restore', side_effect=slow):
+            worker = threading.Thread(target=self.service.tick)
+            worker.start()
+            self.assertTrue(entered.wait(5))
+            self.service.tick()
+            self.service.tick()
+            release.set()
+            worker.join(5)
+        self.assertEqual(len(calls), 2)

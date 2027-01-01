@@ -11,71 +11,63 @@
  * 四张表的页面不走 `go`：它们在页内写地址一律由壳认领（`routeIndex`、资料页与关注页的 `actions.route`、
  * 目录的换筛选、垃圾队列的换分类），跨页也交壳，打开次数同壳自己打开。 */
 import type { ReactElement } from 'react';
-import { settingsPath, type ConfigurationPath } from '@peach/history';
+import type { ConfigurationPath } from '@peach/history';
 
 import { javDisplayName, javTitleHtml } from '@peach/legacy/jav-title';
 import { tagLabel } from '@peach/legacy/tags';
 
-import { ActivityPage } from '../activity/activity-page';
-import { prefetchTasks } from '../activity/tasks';
+import { prefetchActivity } from '../activity/tasks';
 import { BatchDockSurface } from '../batch-dock/batch-dock-island';
 import type { DataCleanupSection, LibraryProcessingProps } from '../bundle';
 import { CatalogFilterPage } from '../catalog-filter/catalog-filter-page';
-import { prefetchCatalogGrid } from '../catalog-grid/catalog-grid';
 import { CatalogGridPage } from '../catalog-grid/catalog-grid-page';
-import { prefetchDataCleanup } from '../data-cleanup/data-cleanup';
-import { DataCleanupPage } from '../data-cleanup/data-cleanup-page';
+import { prefetchCatalogGrid } from '../catalog-grid/catalog-grid';
+import { catalogView } from '../catalog-grid/catalog-view';
+import { prefetchDataCleanup, prefetchDataCleanupTool } from '../data-cleanup/data-cleanup';
+import { CLEANUP_TOOLS, type CleanupToolPath } from '../../cleanup-tools';
 import { prefetchEntityPage, type EntityPageProps } from '../entity-page/entity-page';
 import { EntityPage } from '../entity-page/entity-page-view';
 import { prefetchDuplicates } from '../duplicates/duplicates';
-import { DuplicatesPage } from '../duplicates/duplicates-page';
+import { prefetchRepairs } from '../settings/repair-center-data';
 import { prefetchDiagnostics } from '../diagnostics/diagnostics';
-import { DiagnosticsPage } from '../diagnostics/diagnostics-page';
 import { prefetchFeedNew } from '../feed-new/feed-new';
 import { FeedNewPage } from '../feed-new/feed-new-page';
 import { prefetchFollowFeed } from '../follow-feed/follow-feed';
 import { FollowFeedPage } from '../follow-feed/follow-feed-page';
 import { prefetchFollowManage } from '../follow-manage/follow-manage';
-import { FollowManagePage } from '../follow-manage/follow-manage-page';
 import { GlowPickerSurface } from '../glow-picker/glow-picker-island';
 import { ImmerseSurface } from '../immerse/immerse-island';
 import { prefetchIndex } from '../index/index-data';
 import { IndexPage } from '../index/index-page';
 import { JunkQueuePage } from '../junk-queue/junk-queue-page';
-import { JavPage } from '../jav/jav-page';
 import { prefetchJav } from '../jav/jav';
 import { prefetchLibraryProcessing } from '../library-processing/library-processing';
 import { LibraryProcessingCard } from '../library-processing/library-processing-card';
 import { LibraryProcessingNotice } from '../library-processing/library-processing-notice';
 import { ManageHeaderSurface } from '../manage-header/manage-header-island';
 import { prefetchPlaylists } from '../playlists/playlists';
-import { PlaylistsPage } from '../playlists/playlists-page';
 import { prefetchQualityGoals } from '../quality-goals/quality-goals';
-import { QualityGoalsPage } from '../quality-goals/quality-goals-page';
 import { prefetchReview } from '../review/review';
-import { ReviewPage } from '../review/review-page';
 import { prefetchScraping } from '../scraping/scraping';
-import { ScrapingPage } from '../scraping/scraping-page';
 import { SearchPage } from '../search/search-page';
 import { prefetchConfiguration } from '../settings/configuration';
-import { ConfigurationPage } from '../settings/configuration-page';
 import { SettingsPanelSurface } from '../settings-panel/settings-panel';
 import { SidebarSurface } from '../sidebar/sidebar-island';
 import { StageSurface } from '../stage/stage';
 import { prefetchStats } from '../stats/stats';
-import { StatsPage } from '../stats/stats-page';
 import { DEFAULT_WINDOW, prefetchTaste } from '../taste/taste';
-import { TastePage } from '../taste/taste-page';
 import { CatalogMatch } from './pages/catalog';
 import { FollowMatch, PlaylistsMatch } from './pages/follow';
 import { ImmerseMatch } from './pages/immerse';
 import { EntityMatch, IndexMatch } from './pages/index-entity';
 import { ManagedMatch, ResourceSyncRedirect } from './pages/managed';
+import { routeChunk, type RouteChunk } from './route-chunk';
 import type {
   BrowseOpenProps, BrowseRoutePath, CatalogOpenProps, CatalogPagePath, EntityRoutePath, IndexOpenProps,
   IndexOpenPropsTable, IndexRoutePath, ManagedOpenProps, ManagedPath, ResidentName, ResidentOpenProps, ShellActions,
   SurfaceName, SurfaceOpenProps,
 } from './shell-actions';
+import { t } from '../../i18n';
 
 interface ManagedRoute<P> {
   prefetch(open: P, signal: AbortSignal): Promise<void>;
@@ -95,6 +87,33 @@ type ResidentRouteTable = { [Name in ResidentName]: ManagedRoute<ResidentOpenPro
 export type RoutedPath =
   ManagedPath | BrowseRoutePath | IndexRoutePath | EntityRoutePath | CatalogPagePath | SurfaceName | ResidentName;
 
+/* 低频页的代码不在入口里（ADR-0118）：首屏取数与 chunk 并行装载，两样都落地才画页。数据先回来时等代码，
+ * 代码先到时等数据；任何一样失败照旧交给 `openManagedRoute`，中止就是用户已经走开。 */
+async function withPage(chunk: RouteChunk<unknown>, data: Promise<void>): Promise<void> {
+  const [code, first] = await Promise.allSettled([chunk.preload(), data]);
+  if (first.status === 'rejected') throw first.reason;
+  if (code.status === 'rejected') throw code.reason;
+}
+
+const javPage = routeChunk(() => import('../jav/jav-page'));
+const aiSearchPage = routeChunk(() => import('../search/library-assistant'));
+const statsPage = routeChunk(() => import('../stats/stats-page'));
+const tastePage = routeChunk(() => import('../taste/taste-page'));
+const reviewPage = routeChunk(() => import('../review/review-page'));
+const dataCleanupPage = routeChunk(() => import('../data-cleanup/data-cleanup-page'));
+const duplicatesPage = routeChunk(() => import('../duplicates/duplicates-page'));
+const qualityGoalsPage = routeChunk(() => import('../quality-goals/quality-goals-page'));
+const scrapingPage = routeChunk(() => import('../scraping/scraping-page'));
+const configurationPage = routeChunk(async () => {
+  const [{ ConfigurationPage }, { DiagnosticsPage }] = await Promise.all([
+    import('../settings/configuration-page'), import('../diagnostics/diagnostics-page')]);
+  return { ConfigurationPage, DiagnosticsPage };
+});
+const activityPage = routeChunk(() => import('../activity/activity-page'));
+const followManagePage = routeChunk(() => import('../follow-manage/follow-manage-page'));
+const playlistsPage = routeChunk(() => import('../playlists/playlists-page'));
+const repairCenterPage = routeChunk(() => import('../settings/repair-center'));
+
 /* 数据管理页读数卡的去处里，只有重复文件不按管理区身份找：它报的是数据管理的身份。 */
 function openCleanupSection(section: DataCleanupSection, actions: ShellActions, go: (path: string) => void) {
   if (section === 'duplicates') { go('/duplicates'); return }
@@ -107,101 +126,150 @@ function openCleanupSection(section: DataCleanupSection, actions: ShellActions, 
  * 紧接着就读它画出来的结构（配置页按地址里的 `#peachProxy` 滚过去，那一刻选中的页签已经是「网络与访问」）。 */
 const configurationRoute = (path: ConfigurationPath): ManagedRoute<ManagedOpenProps['/settings/library']> => ({
   element: <ManagedMatch path={path} />,
-  prefetch: async (_open, signal) => {
-    await Promise.all([prefetchConfiguration(signal), ...(path === '/settings/diagnostics' ? [prefetchDiagnostics(signal)] : [])]);
+  prefetch: (_open, signal) => {
+    if (path === '/settings/diagnostics') void prefetchDiagnostics(signal).catch(() => {});
+    return withPage(configurationPage, prefetchConfiguration(signal));
   },
-  page: (open, actions, go) => <ConfigurationPage receipt={message => actions.receipt(message)}
-    reopenTutorial={actions.reopenTutorial} section={path === '/settings/diagnostics' ? '系统诊断' : open.section ?? ''}
-    diagnostics={<DiagnosticsPage navigate={go} openItem={actions.openItem} receipt={message => actions.receipt(message)}
-      configure={section => { actions.requestConfigurationSection(section); go(settingsPath(section)) }} />} />,
+  page: (open, actions) => {
+    const { ConfigurationPage, DiagnosticsPage } = configurationPage.get();
+    return <ConfigurationPage receipt={message => actions.receipt(message)}
+      reopenTutorial={actions.reopenTutorial} section={path === '/settings/diagnostics' ? 'diagnostics' : open.section ?? ''}
+      diagnostics={<DiagnosticsPage openItem={actions.openItem} receipt={message => actions.receipt(message)} />} />;
+  },
 });
 
+const cleanupRoutes = CLEANUP_TOOLS.reduce((routes, tool) => {
+  routes[tool.path] = {
+    element: <ManagedMatch path={tool.path} />,
+    prefetch: (_open: ManagedOpenProps[CleanupToolPath], signal: AbortSignal) =>
+      withPage(dataCleanupPage, prefetchDataCleanupTool(tool.key, signal)),
+    page: (open: ManagedOpenProps[CleanupToolPath], actions: ShellActions) => {
+      const { DataCleanupToolPage } = dataCleanupPage.get();
+      return <DataCleanupToolPage tool={tool.key} writeAccess={open.writeAccess} failure={actions.failure}
+        toast={(message, { warning = false, undo } = {}) => (
+          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message, undo ? { undo } : {}))} />;
+    },
+  };
+  return routes;
+}, {} as Pick<ManagedRouteTable, CleanupToolPath>);
+
 export const MANAGED_ROUTES: ManagedRouteTable = {
+  ...cleanupRoutes,
+  '/ai': {
+    element: <ManagedMatch path="/ai" />,
+    prefetch: async () => { await aiSearchPage.preload(); },
+    page: () => {
+      const { LibraryAssistant } = aiSearchPage.get();
+      return <LibraryAssistant />;
+    },
+  },
   '/jav': {
     element: <ManagedMatch path="/jav" />,
-    prefetch: (open, signal) => prefetchJav(open.tab, signal),
-    page: (open, actions) => <JavPage {...open} navigate={actions.navigate} receipt={message => actions.receipt(message)} />,
+    prefetch: (open, signal) => withPage(javPage, prefetchJav(open.tab, signal)),
+    page: (open, actions) => {
+      const { JavPage } = javPage.get();
+      return <JavPage {...open} navigate={actions.navigate} receipt={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
+    },
   },
   '/stats': {
     element: <ManagedMatch path="/stats" />,
-    prefetch: (_open, signal) => prefetchStats(signal),
+    prefetch: (open, signal) => withPage(statsPage, prefetchStats(signal, open.search)),
     /* 点一个内容标签是「回目录并按它筛选」，整页换成目录仍归壳。 */
-    page: (open, actions, go) => (
-      <StatsPage tagLabel={tagLabel} onTag={actions.openTag} configurable={open.configurable}
-        openMediaSettings={() => { actions.requestConfigurationSection('媒体库与入库'); go('/settings/library') }} />
-    ),
+    page: (open, actions) => {
+      const { StatsPage } = statsPage.get();
+      return <StatsPage search={open.search} tagLabel={tagLabel} onTag={actions.openTag} />;
+    },
   },
   '/taste': {
     element: <ManagedMatch path="/taste" />,
     /* 首屏取的是「全部时间」那一份：分析范围是组件状态，每次进这一页都从它开始。 */
-    prefetch: (_open, signal) => prefetchTaste(DEFAULT_WINDOW, signal),
+    prefetch: (_open, signal) => withPage(tastePage, prefetchTaste(DEFAULT_WINDOW, signal)),
     /* 总结里的下一步动作按路径走（`taste_history.py` 给的），路由树里没有的交壳的路由表。 */
-    page: (open, actions, go) => (
-      <TastePage onSignal={actions.openTasteSignal} navigate={go} toast={(message) => actions.receipt(message)}
-        onboarding={open.onboarding} />
-    ),
+    page: (open, actions, go) => {
+      const { TastePage } = tastePage.get();
+      return <TastePage onSignal={actions.openTasteSignal} navigate={go} toast={(message) => actions.receipt(message)}
+        onboarding={open.onboarding} />;
+    },
   },
   /* ADR-0018 的确定项已由扫描与资料处理任务落库；复核页只读取剩下的判断题。 */
   '/review': {
     element: <ManagedMatch path="/review" />,
-    prefetch: (_open, signal) => prefetchReview(signal),
-    page: (open, actions) => (
-      <ReviewPage {...open} route={actions.routeReview} openItem={actions.openItem} openEntity={actions.openEntity}
-        revealSource={actions.revealSource} toast={(message) => actions.receipt(message)} />
-    ),
+    prefetch: (_open, signal) => withPage(reviewPage, prefetchReview(signal)),
+    page: (open, actions) => {
+      const { ReviewPage } = reviewPage.get();
+      return <ReviewPage {...open} route={actions.routeReview} openItem={actions.openItem} openEntity={actions.openEntity}
+        revealSource={actions.revealSource} toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
+    },
   },
-  /* 首屏等顶上那排读数里自己的几份、两张后台任务卡与整理卡；复核、高清版与链接各读各的。 */
+  /* 首页只展开日常扫描；维护工具各自预取自己的二级页数据。 */
   '/data-cleanup': {
     element: <ManagedMatch path="/data-cleanup" />,
-    prefetch: (_open, signal) => prefetchDataCleanup(signal),
-    page: (_open, actions, go) => (
-      <DataCleanupPage failure={actions.failure} open={(section) => openCleanupSection(section, actions, go)}
-        toast={(message, { warning = false } = {}) => (
-          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message))} />
-    ),
+    prefetch: (_open, signal) => withPage(dataCleanupPage, prefetchDataCleanup(signal)),
+    page: (_open, actions, go) => {
+      const { DataCleanupPage } = dataCleanupPage.get();
+      return <DataCleanupPage navigate={go} failure={actions.failure} open={(section) => openCleanupSection(section, actions, go)}
+        toast={(message, { warning = false, undo } = {}) => (
+          warning ? actions.toast({ text: message }, { sound: 'warning' }) : actions.receipt(message, undo ? { undo } : {}))} />;
+    },
   },
   '/duplicates': {
     element: <ManagedMatch path="/duplicates" />,
-    prefetch: (_open, signal) => prefetchDuplicates(signal),
-    page: (_open, actions) => (
-      <DuplicatesPage openItem={actions.openItem} failure={actions.failure}
-        toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />
-    ),
+    prefetch: (_open, signal) => withPage(duplicatesPage, prefetchDuplicates(signal)),
+    page: (_open, actions) => {
+      const { DuplicatesPage } = duplicatesPage.get();
+      return <DuplicatesPage openItem={actions.openItem} failure={actions.failure}
+        toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
+    },
   },
   '/quality-goals': {
     element: <ManagedMatch path="/quality-goals" />,
-    prefetch: (_open, signal) => prefetchQualityGoals(signal),
-    page: (_open, actions) => (
-      <QualityGoalsPage openItem={actions.openItem} javTitleHtml={javTitleHtml} javDisplayName={javDisplayName}
-        toast={(message) => actions.receipt(message)} srcBadge={actions.srcBadge} />
-    ),
+    prefetch: (_open, signal) => withPage(qualityGoalsPage, prefetchQualityGoals(signal)),
+    page: (_open, actions) => {
+      const { QualityGoalsPage } = qualityGoalsPage.get();
+      return <QualityGoalsPage openItem={actions.openItem} javTitleHtml={javTitleHtml} javDisplayName={javDisplayName}
+        toast={(message) => actions.receipt(message)} srcBadge={actions.srcBadge} />;
+    },
   },
   '/sources': {
     element: <ManagedMatch path="/sources" />,
-    prefetch: (_open, signal) => prefetchScraping(signal),
-    page: (_open, actions) => <ScrapingPage toast={(message) => actions.toast(message)} />,
+    prefetch: (_open, signal) => withPage(scrapingPage, prefetchScraping(signal)),
+    page: (_open, actions) => {
+      const { ScrapingPage } = scrapingPage.get();
+      return <ScrapingPage toast={(message) => actions.toast(message)} />;
+    },
   },
   '/settings/library': configurationRoute('/settings/library'),
   '/settings/subscriptions': configurationRoute('/settings/subscriptions'),
+  '/settings/ai': configurationRoute('/settings/ai'),
   '/settings/downloads': configurationRoute('/settings/downloads'),
   '/settings/network': configurationRoute('/settings/network'),
   '/settings/maintenance': configurationRoute('/settings/maintenance'),
   '/settings/diagnostics': configurationRoute('/settings/diagnostics'),
+  /* 「应用与维护」之下的子页，不在配置页签里：页头画面包屑回到「应用与维护」；首屏数据随路由预取，等待时画路由骨架。 */
+  '/settings/maintenance/repairs': {
+    element: <ManagedMatch path="/settings/maintenance/repairs" />,
+    prefetch: (_open, signal) => withPage(repairCenterPage, prefetchRepairs(signal)),
+    page: () => {
+      const { RepairCenterPage } = repairCenterPage.get();
+      return <RepairCenterPage />;
+    },
+  },
   '/tasks': {
     element: <ManagedMatch path="/tasks" />,
-    prefetch: (_open, signal) => prefetchTasks(signal),
-    page: () => <ActivityPage />,
+    prefetch: (_open, signal) => withPage(activityPage, prefetchActivity(signal)),
+    page: () => {
+      const { ActivityPage } = activityPage.get();
+      return <ActivityPage />;
+    },
   },
-  /* 首屏只取来源清单与凭据状态，地址栏指着「订阅源」时连它一起取。检查更新与查找那两趟
-     后台任务的快照不在首屏里：它们常年躺着上一趟的回执，等它们只会让首屏多一个往返。 */
   '/subscriptions': {
     element: <ManagedMatch path="/subscriptions" />,
-    prefetch: (open, signal) => prefetchFollowManage(signal, open.tab),
-    page: (open, actions) => (
-      <FollowManagePage {...open} route={actions.routeFollowManage} savePreference={actions.saveFollowPreference}
-        toast={(message) => actions.receipt(message)} openFollow={actions.openFollow}
-        openServiceConfiguration={() => actions.navigate('/settings/subscriptions')} />
-    ),
+    prefetch: (open, signal) => withPage(followManagePage, prefetchFollowManage(signal, open.tab)),
+    page: (open, actions) => {
+      const { FollowManagePage } = followManagePage.get();
+      return <FollowManagePage {...open} route={actions.routeFollowManage} savePreference={actions.saveFollowPreference}
+        toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} openFollow={actions.openFollow} />;
+    },
   },
 };
 
@@ -227,11 +295,12 @@ export const IMMERSE_ROUTES: Readonly<Record<string, { element: ReactElement }>>
 export const BROWSE_ROUTES: BrowseRouteTable = {
   '/playlists': {
     element: <PlaylistsMatch />,
-    prefetch: (_open, signal) => prefetchPlaylists(signal),
-    page: (open, actions) => (
-      <PlaylistsPage revision={open.revision} openPlaylist={actions.openPlaylist} openEntity={actions.openEntity}
-        canFlip={actions.canFlip} toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />
-    ),
+    prefetch: (_open, signal) => withPage(playlistsPage, prefetchPlaylists(signal)),
+    page: (open, actions) => {
+      const { PlaylistsPage } = playlistsPage.get();
+      return <PlaylistsPage revision={open.revision} openPlaylist={actions.openPlaylist} openEntity={actions.openEntity}
+        canFlip={actions.canFlip} toast={(message, { undo } = {}) => actions.receipt(message, undo ? { undo } : {})} />;
+    },
   },
   '/follow': {
     element: <FollowMatch />,
@@ -248,18 +317,19 @@ const indexRoute: ManagedRoute<IndexOpenProps> = {
   prefetch: (open, signal) => prefetchIndex(open, signal),
   page: (open, actions) => (
     <IndexPage {...open} route={actions.routeIndex} savePreference={actions.savePeopleLayout}
-      exitSelectMode={actions.exitSelectMode} personAvatar={actions.personAvatar} authorAvatar={actions.authorAvatar}
+      exitSelectMode={actions.exitSelectMode} enterSelectMode={actions.enterSelectMode} personAvatar={actions.personAvatar} authorAvatar={actions.authorAvatar}
       tagLabel={tagLabel} openEntity={actions.openEntity} showTags={actions.showIndexTags}
       openFollowAuthor={actions.openFollowAuthor} openFollowTag={actions.openFollowTag} />
   ),
 };
 export const INDEX_ROUTES: IndexRouteTable = {
   '/performers': indexRoute, '/creators': indexRoute, '/studios': indexRoute, '/agencies': indexRoute, '/tags': indexRoute,
+  '/series': indexRoute,
 };
 
 /* 资料页：资料卡、筛选浮层、新作那一行与正文是同一页的四块。框架由元素排好（`openManagedRoute` 的
-   `place`），页面画进资料卡那一格，再经 portal 画进另外三块。首屏把资料（连同新作与头几张封面）、
-   作品第一页与照片取齐再画；换头像的候选不在首屏里，资料页每进一次就打一遍图库的话，多数时候没人
+   `place`），页面画进资料卡那一格，再经 portal 画进另外三块。身份资料先显示，作品、照片与新作各自加载；
+   换头像的候选不在首屏里，资料页每进一次就打一遍图库的话，多数时候没人
    点开它。壳交进来的筛选、视图与展示设置之后经 `updateManagedRoute` 推进来，页面按新键重取、不重挂。卡片与
    遗留层拼的 HTML（头像、新作那一行、源文件键）都是壳的那一份，跟着打开走。 */
 const entityRoute: ManagedRoute<EntityPageProps> = {
@@ -277,13 +347,14 @@ export const ENTITY_ROUTES: EntityRouteTable = {
    网格、用 `/junk-files` 打开队列，槽里记的路径说的是画着哪一页、不是地址。按地址分键会在三处出错：网格在
    `/trash` 打开之后去 `/` 是就地推，槽里的路径不跟着变；`?state=ads` 落在 `/` 上，画的是垃圾队列；冷启动
    落在详情地址上时，网格在 `/assets/:id` 底下补画。
-   网格首屏取第一页再画；队列不在打开前等，画上就铺自己那份骨架（`junk-queue-page.tsx` 开头）。之后换
+   目录网格在打开前取第一页，壳铺的骨架一直留到数据到，挂上就是卡片：先挂再取的话，岛挂得晚于骨架显示
+   门槛时，壳那份骨架会再淡出换成岛自己的一份。队列不在打开前等，画上即取数并显示自己的骨架。之后换
    筛选或分类、换版式、选择模式与刷新代次都由壳经 `updateManagedRoute` 推进来，页面按新键重取、自己铺
    骨架，不重挂。 */
 export const CATALOG_ROUTES: CatalogRouteTable = {
   '/': {
     element: <CatalogMatch />,
-    prefetch: (open, signal) => prefetchCatalogGrid(open, signal),
+    prefetch: (open, signal) => prefetchCatalogGrid(open, catalogView(), signal),
     page: (open) => <CatalogGridPage {...open} />,
   },
   '/junk-files': {
@@ -302,7 +373,7 @@ const LibraryProcessing = (props: LibraryProcessingProps) => (
 
 /* 页面里的页面内组件，按名字登记：壳每次打开交进来整份 props，之后经 `updateManagedRoute` 推补丁，页面就地
    重渲染。首页筛选条与搜索下拉不在打开前等数据（筛选条的读数与头像由壳推进来，搜索下拉的记录与推荐聚焦
-   时才取）；首页新作行连头几张封面一起等，再一次换掉骨架；任务面先取一份进度快照。 */
+   时才取）；首页新作条目先显示，封面各自加载；任务面先取一份进度快照。 */
 export const SURFACE_ROUTES: SurfaceRouteTable = {
   'catalog-filter': {
     prefetch: async () => {},
@@ -387,7 +458,7 @@ function routeOf(path: RoutedPath): ManagedRoute<object> {
 
 /** 首屏取数（`openManagedRoute` 经 `connectManagedRoutes` 调它）。 */
 export function prefetchManagedRoute(path: string, open: object, signal: AbortSignal): Promise<void> {
-  if (!isRoutedPath(path)) return Promise.reject(new Error(`路由树里没有这一页：${path}`));
+  if (!isRoutedPath(path)) return Promise.reject(new Error(t('shell:router.unknownRoute', { path })));
   return routeOf(path).prefetch(open, signal);
 }
 

@@ -22,17 +22,13 @@ import urllib.parse
 from pathlib import Path
 
 from .config import DATABASE_PATH
+from .migrations import readonly_uri as readonly_uri
 from .migrations import sqlite_backup
 
 from .user_agent import USER_AGENT as USER_AGENT
 
-#: `--apply` 缺 `--backup` 时的唯一拒绝话术。
-BACKUP_REQUIRED = "--apply 必须同时给 --backup"
-
-
-def readonly_uri(db_path: Path | str) -> str:
-    """`mode=ro` 的 URI。路径先百分号转义，含 `#`/`?` 的目录名才不会被当查询串截断。"""
-    return "file:" + urllib.parse.quote(Path(db_path).resolve().as_posix()) + "?mode=ro"
+#: `--apply` 缺 `--backup` 时的唯一拒绝话术（开发工具输出，英文）。
+BACKUP_REQUIRED = "--apply requires --backup"
 
 
 def open_readonly(db_path: Path | str) -> sqlite3.Connection:
@@ -53,11 +49,11 @@ def add_ledger_write_args(parser: argparse.ArgumentParser, *,
     参数名只有这一套，不收 `--database`、`--backup-dir` 这类同义写法：名字不同
     的同义参数会让「上次那条命令」在另一个脚本上直接报错，而报错信息只说缺参数。
     """
-    parser.add_argument("--db", type=Path, default=db_default, help="账本路径")
+    parser.add_argument("--db", type=Path, default=db_default, help="database path")
     parser.add_argument("--apply", action="store_true",
-                        help="真正写 ledger；默认只做 dry-run")
+                        help="write to the ledger; dry-run by default")
     parser.add_argument("--backup", type=Path,
-                        help=f"{BACKUP_REQUIRED}：写库前的 SQLite 备份路径")
+                        help=f"{BACKUP_REQUIRED}: SQLite backup path written before the ledger changes")
     return parser
 
 
@@ -120,6 +116,48 @@ def hostname_of(url: str) -> str:
     return (urllib.parse.urlsplit(url).hostname or "").casefold().removeprefix("www.")
 
 
+#: 跨进程共用限速的状态文件放在数据根 `state/` 下的这个目录，一个主机一个文件。
+SHARED_SLOT_DIR = "source-slots"
+
+
+def shared_slot_path(state_root: Path, host: str) -> Path:
+    """`host` 跨进程共用的「下次可发时刻」记在哪个文件。"""
+    return Path(state_root) / SHARED_SLOT_DIR / f"{host}.json"
+
+
+class SharedSlot:
+    """几个进程共用一个来源的「下次可发时刻」：文件锁里读、等、写，按墙钟。
+
+    服务进程与独立采集脚本各有自己的限速器，同时取同一站时合起来会超过它的速率上限
+    （javdb 按出口 IP 封速率）。两边各自在进程内等完，再到这里排一次：每次至少比上一次
+    （不论哪个进程发的）晚自己的间隔。等待只封顶在自己的间隔内，坏值或钟回拨不会让人一直等。
+    文件读写失败或锁等不到，就只按进程内限速，不挡取页。
+    """
+
+    def __init__(self, path: Path, *, clock=time.time, sleeper=time.sleep):
+        self.path = Path(path)
+        self._clock = clock
+        self._sleeper = sleeper
+
+    def take(self, interval: float) -> None:
+        from filelock import FileLock, Timeout
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(self.path) + ".lock", timeout=max(30.0, interval * 4)):
+                try:
+                    next_at = float(self.path.read_text(encoding="utf-8") or 0)
+                except (OSError, ValueError):
+                    next_at = 0.0
+                now = self._clock()
+                delay = min(next_at - now, interval)
+                if delay > 0:
+                    self._sleeper(delay)
+                    now = self._clock()
+                self.path.write_text(repr(now + interval), encoding="utf-8")
+        except (OSError, Timeout):
+            return
+
+
 class RateLimiter:
     """单一节拍的限速器：两次 `wait()` 之间至少隔 `interval` 秒。
 
@@ -128,11 +166,13 @@ class RateLimiter:
     几千条的抓取因此比设定的频率慢一大截，而看日志只觉得是网络慢。
     """
 
-    def __init__(self, interval: float, *, clock=time.monotonic, sleeper=time.sleep):
+    def __init__(self, interval: float, *, clock=time.monotonic, sleeper=time.sleep,
+                 shared: SharedSlot | None = None):
         self._interval = max(0.0, float(interval))
         self._clock = clock
         self._sleeper = sleeper
         self._next = 0.0
+        self._shared = shared
 
     def wait(self) -> None:
         if self._interval <= 0:
@@ -141,6 +181,9 @@ class RateLimiter:
         delay = self._next - now
         if delay > 0:
             self._sleeper(delay)
+            now = self._clock()
+        if self._shared is not None:
+            self._shared.take(self._interval)
             now = self._clock()
         self._next = now + self._interval
 
@@ -160,6 +203,11 @@ class HostLimiter:
         self._next = {host: 0.0 for host in self._intervals}
         self._clock = clock
         self._sleeper = sleeper
+        self._shared: dict[str, SharedSlot] = {}
+
+    def share(self, host: str, path: Path) -> None:
+        """`host` 改为跨进程共用节拍（`SharedSlot`），状态记在 `path`。再调一次换文件。"""
+        self._shared[host] = SharedSlot(path, sleeper=self._sleeper)
 
     def _key(self, url: str) -> str | None:
         host = hostname_of(url)
@@ -181,5 +229,8 @@ class HostLimiter:
             delay = self._next[key] - now
             if delay > 0:
                 self._sleeper(delay)
+                now = self._clock()
+            if (shared := self._shared.get(key)) is not None:
+                shared.take(self._intervals[key])
                 now = self._clock()
             self._next[key] = now + self._intervals[key]

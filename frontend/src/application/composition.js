@@ -1,24 +1,27 @@
 /* composition 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { loadingState, renderInitialSurfaceLoading } from './loading.js';
-import { clearHomeFeed, installEntityShapeBootstrap, loadEntityShapes } from './feed.js';
-import { buildManageBar, closeStats, enterManagementSurface, loadSyncedSettings, mountManageHeader, mountSidebar, openManage, openSettings, paintListTitle, scheduleStickySurfaces, showHomeSurfaces, showManagementBody, syncHeaderActions } from './layout.js';
+import { clearHomeFeed, feedState, installEntityShapeBootstrap, isFeedNewPath, loadEntityShapes, prepareHomeFeed } from './feed.js';
+import { buildManageBar, closeStats, enterManagementSurface, loadSyncedSettings, mountManageHeader, mountSidebar, openManage, openSettings, paintCatalogPageTitle, paintListTitle, scheduleStickySurfaces, showHomeSurfaces, showManagementBody, syncHeaderActions } from './layout.js';
 import { disposeStage, mediaState, openItem, openJavMovie, openPlaylist, openQueue, openTok } from './media.js';
 import { currentBarsContext, entityState, openEntity, revealForIsland, routeEntityPage, showEntityMissing } from './entity.js';
 import { applyFilterStateInPlace, buildBars, catalogState, clearCatalogGrid, gridTaken, loadCatalog, onlineDefaultLoc, paintCatalogGrid, refreshFacetCounts, syncCatalogFilterScreen, toggleTag } from './catalog.js';
 import { openTasteSignal, routeReview } from './playlists.js';
-import { navigationState, syncNavigation, syncRouteChrome } from './navigation.js';
+import { navigationState, requestOverlay, syncNavigation, syncRouteChrome } from './navigation.js';
 import { enterFollow, followState, openFollowDetail } from './follow.js';
 import { receiptsState } from './receipts.js';
 import { reopenPostSetupTutorial } from './tutorial.js';
 import { runtimeConfigurable, selectMode, state, writeShell } from './../shell/index';
 import { indexPath, indexState, onlineAuthorRingHtml, openFollowAuthorFromIndex, openFollowTagFromIndex, routeFollowManage, showIndexContainer, showIndexTags } from './index.js';
 import { censorOn, loadSourceStatus, preferencesState, wireAllDrag } from './preferences.js';
-import { mountBatchDock, setSelectMode } from './selection.js';
+import { mountBatchDock, runCatalogBatchFor, selectCardRectangle, setSelectMode } from './selection.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { bootEntry, peachHistory } from './../history/index';
 import { $ } from '../core';
 import { dropBars } from './../catalog-bars';
-import { isOverlayPath } from './../history/overlay';
+import { isOverlayPath, overlayTarget } from './../history/overlay';
+import { navigationLinkPath } from './../history/links';
+import { isPreferencePath, preferenceSection } from './../history/settings-route';
+import { scrollToAnchor } from '../ui-kit/anchor-scroll';
 import { loadRouter, settingsPanelApi } from '../react/application-residents';
 import { applicationEffects } from './effects';
 export const compositionState = { shellActions: undefined, routing: undefined };
@@ -27,22 +30,53 @@ export const compositionState = { shellActions: undefined, routing: undefined };
 
 export function installComposition24() {
 const effects=applicationEffects;
+const openOverlayTarget=target=>{
+  if(target.kind==='item')void openItem(target.id,false);
+  else if(target.kind==='jav')void openJavMovie(target.code,false);
+  else if(target.kind==='follow')void openFollowDetail(target.id,false);
+  else void openQueue(target.queue,target.key,target.item,false);
+};
 installEntityShapeBootstrap();
-loadingState.entityShapesReady=loadEntityShapes();
 renderInitialSurfaceLoading();
+/* 首页标题随首屏骨架一起出现：等路由打开目录后再显示，会把骨架整页往下推一跳。其余状态页的标题仍由 `paintListTitle` 定。 */
+if(location.pathname==='/'){
+  const query=new URLSearchParams(location.search);
+  if(!query.has('state')&&query.get('jav')!=='1'){
+    $('#catalogPageHeading').hidden=false;paintCatalogPageTitle($('#catalogPageHeading'),query.get('q'));
+  }
+}
+/* 没有上次的布局记录时，提前确认新作那一行是否需要留位。 */
+if(isFeedNewPath(decodeURIComponent(location.pathname))){
+  if(catalogState.homeHasFeed===null)loadingState.entityShapesReady=loadEntityShapes();
+  prepareHomeFeed($('#feedNew'));
+}
 mountSidebar();
 compositionState.shellActions = {
-  openSettings:section=>openSettings(section,true),
+  openSettings:(section,anchor)=>openSettings(section,true,anchor),
   closeSettings:()=>settingsPanelApi()?.close(false),
   openItem:id=>void openItem(id),
+  resumePlayback:(kind,id,time)=>{
+    const resume={time,autoplay:true};
+    if(kind==='follow')void openFollowDetail(id,true,null,false,resume);
+    else void openItem(id,true,null,null,false,null,null,resume);
+  },
+  catalogFileAction:(operation,ids,button)=>runCatalogBatchFor(operation,ids,button),
   openEntity:(kind,name)=>void openEntity(kind,name),
   /* 点一个内容标签是「回目录并按它筛选」：整页换成目录仍归壳，页面只说点了哪个键。 */
   openTag:key=>{closeStats();toggleTag(key)},
   openTasteSignal,
   navigate:path=>{
-    const movie=/^\/works\/([A-Za-z0-9_-]{2,64})$/.exec(path);
-    const item=/^\/assets\/(\d+)$/.exec(path);
-    if(movie)void openJavMovie(movie[1]);else if(item)void openItem(+item[1]);else navigationState.navigatePath(path);
+    const url=new URL(path,location.href),target=overlayTarget(url.pathname,url.search);
+    if(target){
+      const kind=target.kind==='queue'?'item':target.kind;
+      requestOverlay(url.pathname+url.search+url.hash,kind,()=>openOverlayTarget(target));
+    }else if(url.hash&&isPreferencePath(url.pathname)&&!isPreferencePath(location.pathname)){
+      void openSettings(preferenceSection(url.pathname),false,url.hash,url.search);
+    }else if(url.hash&&url.pathname===location.pathname&&url.search===location.search&&!isOverlayPath(location.pathname)){
+      navigationState.route(path);
+      const seq=peachHistory.navigation.seq;
+      void scrollToAnchor(url.hash,()=>peachHistory.navigation.seq===seq);
+    }else navigationState.navigatePath(path);
   },
   openManage,
   managePath:section=>navigationState.routePathOf('section',section)||'',
@@ -52,7 +86,6 @@ compositionState.shellActions = {
   failure:receiptsState.actionFailure,
   revealSource:revealForIsland,
   reopenTutorial:reopenPostSetupTutorial,
-  requestConfigurationSection:section=>{writeShell({configurationRequestedSection:section})},
   routeReview,
   routeFollowManage,
   saveFollowPreference:patch=>{
@@ -65,12 +98,15 @@ compositionState.shellActions = {
   routeIndex:(next,{replace=false}={})=>navigationState.route(indexPath(next),replace),
   savePeopleLayout:({layout})=>{preferencesState.appSettings.peopleLayout=layout;preferencesState.saveSettings()},
   exitSelectMode:()=>setSelectMode(false,false),
+  enterSelectMode:()=>setSelectMode(true,false),
+  clearMediaSelection:()=>selectCardRectangle([],false),
   personAvatar:(item,entityKind,big)=>indexState.personAvatar(item,entityKind,big),
   authorAvatar:author=>onlineAuthorRingHtml(author),
   showIndexTags,
   openFollowAuthor:openFollowAuthorFromIndex,
   openFollowTag:openFollowTagFromIndex,
   openPlaylist:(id,resume)=>void openPlaylist(id,resume,true),
+  playSavedFilter:id=>void openQueue('filter',id,null,true,null,{autoplay:true}),
   canFlip:()=>!selectMode&&!censorOn()&&!window.__scrolling&&!catalogState.reduceMotion(),
   /* 页面元素挂上、开始取数之前报一次：收起上一页留下的面，再铺开这一页那一侧。 */
   surfaceChanged:(kind,path)=>{
@@ -102,28 +138,28 @@ compositionState.shellActions = {
     const requested=navigationState.requestedOverlay;
     navigationState.requestedOverlay=null;
     if(peachHistory.navigation.claimed&&(!bootEntry()||navigationState.initialOverlayOpened)){
-      if(requested?.path===location.pathname)void requested.open();
+      if(requested?.path===location.pathname+location.search+location.hash)void requested.open();
       return;
     }
     if(bootEntry())navigationState.initialOverlayOpened=true;
-    if(target.kind==='item')void openItem(target.id,false);
-    else if(target.kind==='jav')void openJavMovie(target.code,false);
-    else if(target.kind==='follow')void openFollowDetail(target.id,false);
-    else void openQueue(target.queue,target.key,target.item,false);
+    openOverlayTarget(target);
   },
   closeStage:()=>{if(mediaState.stageOpen())disposeStage(false)},
   grid:{helpers:catalogState.gridHelpers,actions:catalogState.gridActions},
 
   // 索引页与资料页的元素用。
   configurable:()=>!!runtimeConfigurable,
-  /* 整页画上之后：索引页重读侧栏按下态、重排吸顶；资料页重拉侧栏与顶部横条。 */
-  surfaceShown:kind=>{if(kind==='index'){syncNavigation();scheduleStickySurfaces()}else buildBars()},
+  /* 整页画上之后：索引页重读侧栏按下态、重排吸顶；资料页重拉侧栏与顶部横条，按取到的名字重写标题（按 ID 直达时导航那一刻还不知道名字）。 */
+  surfaceShown:kind=>{if(kind==='index'){syncNavigation();scheduleStickySurfaces()}else{buildBars();loadingState.syncPageTitle(location.href)}},
   entity:{
     missing:kind=>{compositionState.shellActions.surfaceChanged('entity',location.pathname);showEntityMissing(kind)},
     /* 名单启动时就在取；深链直接落在资料页时它可能还在路上，稍等一下再画骨架，画出来就是最终的形状。等不到
        就先画，名单到了再补那两块。名单每进一页重取一遍，下一页用的就是服务端的现状。 */
     loading:(kind,name,current)=>entityState.application.loading(kind,name,current),
-    props:(kind,name,search)=>entityState.application.addressProps(kind,name,search),
+    props:(kind,name,search)=>{
+      writeShell({entityJavLayout:['performer','studio'].includes(kind)&&feedState.hasEntityPart(kind,name,'jav')});
+      return entityState.application.addressProps(kind,name,search);
+    },
     /* 后退前进落在同一位的另一份筛选上：这一页还画着就只把地址上的新筛选推过去。 */
     refresh:(kind,name,search)=>{
       const filters=entityState.parseEntityFilters(search);if(kind==='creator')filters.creator='';
@@ -147,12 +183,28 @@ compositionState.shellActions = {
     open:(path,{entering=false,retitle=false}={})=>{
       if(retitle){syncRouteChrome();syncHeaderActions();paintListTitle()}
       if(entering)dropBars();
-      if(path==='/trash'){catalogState.clearSearchField();showHomeSurfaces()}
+      if(path==='/trash'){catalogState.clearSearchField()}
       else{$('#q').value=state.q;catalogState.rememberSearchValue()}
-      syncNavigation();buildBars();preferencesState.handOff(loadCatalog());
+      syncNavigation();
+      const loading=loadCatalog();
+      if(bootEntry()){
+        const seq=peachHistory.navigation.seq;
+        // 目录路由先发首批请求。筛选与榜单继续独立加载，目录慢时仍可先使用筛选。
+        queueMicrotask(()=>{
+          if(effects.isActive&&peachHistory.navigation.seq===seq){
+            void buildBars().catch(error=>console.error('首页横条装载失败',error));
+          }
+        });
+        void loading.then(()=>{
+          if(effects.isActive&&peachHistory.navigation.seq===seq){
+            loadingState.entityShapesReady??=loadEntityShapes();
+          }
+        });
+      }else void buildBars().catch(error=>console.error('目录横条装载失败',error));
+      return preferencesState.handOff(loading);
     },
     /* 壳认领写了地址、筛选已在 `state` 里：只重取。 */
-    load:()=>{preferencesState.handOff(loadCatalog())},
+    load:()=>preferencesState.handOff(loadCatalog()),
     /* 没有背景的作品与队列地址（深链、刷新）：详情下面那份列表一次请求都没发过，补发一次，不留一张写着在读、
        其实没有请求在跑的骨架。走 `paintCatalogGrid` 直接挂网格：`loadCatalog` 开头就 `disposeStage()`，会把这一屏
        详情一起收掉。网格已经画上（哪怕还在取第一页）就不再补发；不是启动那一条时只接着那张骨架。 */
@@ -167,6 +219,11 @@ compositionState.shellActions = {
   },
 };
 compositionState.routing = false;
+effects.listen(document,'click',event=>{
+  const path=navigationLinkPath(event);
+  if(!path)return;
+  event.preventDefault();compositionState.shellActions.navigate(path);
+});
 applicationEffects.own(peachHistory.listen(navigation=>{
   /* 取齐前地址仍在源页：任何非覆盖历史变化（包括同地址 POP）都撤回这一趟，晚到的包或响应不能再开舞台。 */
   if(navigationState.queueOpenRequest&&navigation.seq!==navigationState.queueOpenRequest.seq&&!isOverlayPath(navigation.location.pathname))disposeStage(false);
@@ -177,8 +234,7 @@ loadRouter(compositionState.shellActions).catch(error=>console.error('客户端�
 mountManageHeader();
 mountBatchDock();
 buildManageBar();
-Promise.all([loadSourceStatus(),loadSyncedSettings(),loadingState.entityShapesReady])
-  .then(()=>effects.isActive&&loadingState.wantsDiscoveryBars()?buildBars():null)
+Promise.all([loadSourceStatus(),loadSyncedSettings()])
   .then(()=>{
     if(!effects.isActive)return;
     syncNavigation();wireAllDrag();

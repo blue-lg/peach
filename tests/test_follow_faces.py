@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +16,7 @@ from peach.follow_faces import (
     Signature,
     annotate_group,
     face_clusters,
+    media_clusters,
     same_face,
 )
 from peach.follow_stream import FollowMediaResolver
@@ -87,6 +89,15 @@ class SameFaceTests(unittest.TestCase):
         faces = [Face("a", "1", None, self.pose), Face("a", "2", None, self.other_scene),
                  Face("b", "3", None, self.pose)]
         self.assertEqual(face_clusters(faces), [0, 1, 0])
+
+    def test_exact_clusters_keep_the_earliest_match_without_merging_conflicting_hashes(self):
+        faces = [Face("a", "1", None, None, "x", ("post", 0)),
+                 Face("a", "2", None, None, "y", ("post", 0)),
+                 Face("a", "2", None, None, None, ("post", 0)),
+                 Face("a", "3", None, None, "z", ("post", 0)),
+                 Face("a", "4", None, None, "y", ("post", 0))]
+        self.assertEqual(face_clusters(faces), [0, 1, 0, 0, 0])
+        self.assertEqual(media_clusters(faces), [0, 1, 0, 0, 0])
 
 
 class AnnotateGroupTests(unittest.TestCase):
@@ -311,6 +322,28 @@ class FollowFaceIndexTests(unittest.TestCase):
         # 落了盘：换一个实例照样查得到，不再取第二次。
         self.assertEqual(self.index().lookup([url]), {url: _signature(_left_bright)})
         self.assertEqual(self.requests, [url])
+
+    def test_background_worker_waits_only_for_enqueue_notifications(self):
+        """后台线程只在入队时被叫醒；队列空时不带超时地等，不定时空转。"""
+        waits = []
+
+        class RecordingEvent(threading.Event):
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return super().wait(timeout)
+
+        index = FollowFaceIndex(self.root / "faces", self.transport, clock=lambda: self.now,
+                                sleeper=lambda seconds: None, background=True)
+        index._wake = RecordingEvent()
+        url = "https://img.example.com/a.png"
+        index.lookup([url])
+        for _ in range(200):
+            if index.lookup([url]) and len(waits) >= 2:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(index.lookup([url]), {url: _signature(_left_bright)})
+        self.assertGreaterEqual(len(waits), 2, "补完一趟后应回到等待")
+        self.assertEqual(set(waits), {None})
 
     def test_failures_wait_a_day_before_the_next_try(self):
         index = self.index()

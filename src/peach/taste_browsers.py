@@ -7,6 +7,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from .user_messages import UserValueError
+
 
 def _key(path: Path) -> str:
     return hashlib.sha256(f"{socket.gethostname()}\0{str(path.resolve()).casefold()}".encode()).hexdigest()
@@ -49,7 +51,7 @@ def history_engine(db: sqlite3.Connection) -> str:
         if all(columns <= {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
                for table, columns in required.items()):
             return engine
-    raise ValueError("浏览器历史格式不受支持，请选择包含网页访问记录的历史文件")
+    raise UserValueError("errors.tasteBrowsers.historyFormatUnsupported")
 
 
 def _validate(path: Path) -> str:
@@ -66,12 +68,12 @@ def _validate(path: Path) -> str:
                 if path.name == "places.sqlite" and db.execute("SELECT 1 FROM sqlite_master WHERE name='moz_bookmarks'").fetchone():
                     return "firefox"
                 if path.name == "HistoryEx":
-                    raise ValueError("HistoryEx 未包含可识别的网页访问记录；115 下载记录不能用于浏览历史，请选择 History 文件") from error
+                    raise UserValueError("errors.tasteBrowsers.historyExUnsupported") from error
                 raise
     except sqlite3.DatabaseError as error:
         if "locked" in str(error).casefold():
-            raise ValueError("历史文件正在使用，请退出该浏览器后添加") from error
-        raise ValueError("浏览器历史文件未取得，请检查资料目录") from error
+            raise UserValueError("errors.tasteBrowsers.historyLocked") from error
+        raise UserValueError("errors.tasteBrowsers.historyUnreadable") from error
 
 
 def _registered_browsers(store_path):
@@ -108,30 +110,41 @@ def browser_sources(store_path: Path) -> list[dict]:
     return sorted(entries.values(), key=lambda row: (row["name"].casefold(), row["id"]))
 
 
+def _browser_name(path: Path, entries: dict) -> str:
+    registered = entries.get(_key(path))
+    if registered and registered["name"]:
+        return registered["name"]
+    folder = path.parent if path.is_file() else path
+    for entry in entries.values():
+        if entry["automatic"] and folder.is_relative_to(Path(entry["path"]).resolve()):
+            return entry["name"]
+    return (folder.name or str(folder))[:80]
+
+
 def configure_browser(store_path: Path, operation: str, body: dict) -> None:
     from .taste_history import _open_history_store
     entries = {row["id"]: row for row in browser_sources(store_path)}
     if operation == "add":
         name = str(body.get("name") or "").strip()
         raw_path = str(body.get("path") or "").strip()
-        if not name or len(name) > 80 or not raw_path or len(raw_path) > 1024:
-            raise ValueError("请填写浏览器名称和资料目录")
+        if len(name) > 80 or not raw_path or len(raw_path) > 1024:
+            raise UserValueError("errors.tasteBrowsers.nameAndPathRequired")
         path = Path(raw_path).expanduser().resolve()
         paths = sorted(set(_paths(path) + _paths(path, bookmarks=True)))
         if not paths:
-            raise ValueError("目录中未找到浏览器历史或书签文件")
+            raise UserValueError("errors.tasteBrowsers.noHistoryFiles")
         # 同一资料目录可以同时包含网页历史与下载历史。
         browsing = sorted(set(_paths(path, browsing_only=True) + _paths(path, bookmarks=True)))
         engines = [_validate(history) for history in browsing or paths]
-        entry = {"id": _key(path), "name": name, "path": str(path), "enabled": True,
+        entry = {"id": _key(path), "name": name or _browser_name(path, entries), "path": str(path), "enabled": True,
                  "engine": engines[0] if len(set(engines)) == 1 else "auto"}
     elif operation in ("disable", "enable", "delete_browser"):
         entry = entries.get(str(body.get("id") or ""))
         if not entry:
-            raise ValueError("浏览器来源不存在")
+            raise UserValueError("errors.tasteBrowsers.browserMissing")
         entry["enabled"] = operation == "enable"
     else:
-        raise ValueError("浏览器操作无效")
+        raise UserValueError("errors.tasteBrowsers.operationInvalid")
     with _open_history_store(store_path, None) as (db, _, _):
         db.execute("CREATE TABLE IF NOT EXISTS browser_sync("
                    "id TEXT PRIMARY KEY,host TEXT NOT NULL,name TEXT NOT NULL,path TEXT NOT NULL,enabled INTEGER NOT NULL,engine TEXT NOT NULL DEFAULT 'auto')")

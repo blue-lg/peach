@@ -2,11 +2,13 @@
 import { configureBatchDock, configureGlowPicker, configureImmerse, configureManageHeader,
   configureSettingsPanel, configureSidebar, configureStage } from '../react/entry';
 import { prefetchManagedRoute } from '../react/router/managed-routes';
+import { warmRouteChunks } from '../react/router/route-chunk';
 import { mountToaster, showToast as emitToast, unmountToaster } from '../react/toaster';
 export { mountToaster } from '../react/toaster';
 import { connectManagedRoutes, openManagedRoute } from '../history';
 import type * as Bundle from '../react/bundle';
 import type { ShellActions } from '../react/router/shell-actions';
+import { t } from '../i18n';
 
 let publish: ((actions: ShellActions) => void) | null = null;
 let publishedActions: ShellActions | null = null;
@@ -21,7 +23,14 @@ export function loadRouter(actions: ShellActions): Promise<void> {
   if (!publish) return Promise.resolve();
   publishedActions = actions;
   publish(actions);
-  connectManagedRoutes(Promise.resolve(prefetchManagedRoute));
+  let warmed = false;
+  connectManagedRoutes(Promise.resolve(async (path, props, signal) => {
+    await prefetchManagedRoute(path, props, signal);
+    if (!warmed && path.startsWith('/') && !signal.aborted) {
+      warmed = true;
+      warmRouteChunks();
+    }
+  }));
   return Promise.resolve();
 }
 
@@ -34,7 +43,7 @@ async function openApplicationResident(name: string, container: HTMLElement,
     container, resident: true, isCurrent: () => !!publish && epoch === residentEpoch,
     place: () => place(container),
   });
-  if (!opened || epoch !== residentEpoch || !publish) throw new DOMException('应用已卸载', 'AbortError');
+  if (!opened || epoch !== residentEpoch || !publish) throw new DOMException(t('shell:errorReport.appUnmounted'), 'AbortError');
 }
 
 export function disposeApplicationResidents(): void {

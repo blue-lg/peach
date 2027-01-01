@@ -1,260 +1,114 @@
-"""数据清理：广告残留判定、批量操作、物理清除与回收站。
+"""垃圾复核展示、批量决定、物理清除与回收站。
 
-放在同一个模块是因为它们是同一条链上的四段：`q_ads` 判定哪些文件是广告残留，
-`w_batch` 把用户的批量决定落库，`purge_assets` 真正动磁盘，`w_empty_trash` 收尾。
-判定与执行分家的话，「命中推广词」和「可以删」之间那道界线就没人守了——
-剥掉推广词后还剩内容的文件不是广告，这条只有把判据和删除放在一起看才成立。
+`junk` 提供各流程共用的证据与隔离规则；本模块将评分转成页面数据，并执行用户的
+批量决定。自动隔离只进入回收站，永久删除需要独立的确认与取证流程。
 
-物理删除要清的引用表只写在 `personal_records.ASSET_REFERENCE_TABLES` 一处；文件隔离加数据库失败回滚
-（`_restore_staged_media`）是这个模块最不能出错的部分：删错的文件找不回来。
+物理删除要清的引用表只写在 `personal_records.ASSET_REFERENCE_TABLES` 一处（删行走 `delete_asset_rows`）。本地文件先隔离，
+账本失败时可以恢复；rclone FUSE 挂载直接删除，账本失败时保留回收站行供重试。
 """
 from __future__ import annotations
 
+import csv
+import errno
 import hashlib
 import json
+import logging
 import os
 import re
+import stat
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 
-from functools import cache
+from functools import partial
 from pathlib import Path, PureWindowsPath
 from typing import Sequence
 
+from . import interface_text, junk, settings_file
 from .catalog_rules import duration_clusters, is_jav_code, normalise_code_key
+from .catalog_vocabulary import KEEP_DUPLICATES_NOTE, NOT_JUNK_NOTE
 from .config import GENERATED_DIR, LOCATION_ROOT_DECLARATIONS
+from .discovery_rules import file_browser_trash_path
 from .field_owners import USER_MANUAL, write_owned_fields
 from .media_sources import SCANNABLE_LOCATIONS
-from .personal_records import ASSET_REFERENCE_TABLES, VANISHED
+from .personal_records import VANISHED, being_purged, delete_asset_rows, purging
 from .platform import is_unmapped, root_online, translate_ledger_path, within_root
 from .regions import normalize_region
-from .settings_file import PROJECT_ROOT
 from .task_runs import TaskRunHandle
+from .task_stages import batch_progress
 from .web_activity import DEFAULT_PROFILE_ID
-from .web_catalog import attach_card_performers
+from .web_catalog import attach_cover_fields, attach_card_performers
 from .media_sources import cost_for
-from .web_resource_sync import clean_resource_orphans
+from .os_errors import CodedTimeoutError
+from .user_messages import UserFacingError, UserOSError, UserValueError
+from .web_resource_sync import _managed_cache_root, clean_purged_caches
 from .web_state import WebContract
 
-#: 批量操作在活动页上的名字。表里存 `operation`，人看的是这一列。
-BATCH_LABELS = {
-    "like": "批量标记喜欢", "seen": "批量标记看过", "later": "批量加入稍后看",
-    "dispose": "批量移入回收站", "restore": "批量还原", "delete": "批量永久删除",
-    "dismiss-junk": "批量确认不是垃圾", "reconsider-junk": "批量重新判定垃圾",
-    "region": "批量判定产地",
-}
+from .junk import (
+    AD_DIRPACK as AD_DIRPACK,
+    AD_DOMAIN as AD_DOMAIN,
+    AUTO_TRASH_SCORE as AUTO_TRASH_SCORE,
+    BUNDLE_DIR_ASSETS as BUNDLE_DIR_ASSETS,
+    CONTENT_BYTES as CONTENT_BYTES,
+    INTERNET_SHORTCUT_SUFFIXES as INTERNET_SHORTCUT_SUFFIXES,
+    JUNK_KINDS as JUNK_KINDS,
+    JUNK_REVIEW_SCORE as JUNK_REVIEW_SCORE,
+    JUNK_VIDEO_MAX_BYTES as JUNK_VIDEO_MAX_BYTES,
+    MEDIA_SIDECAR_SUFFIXES as MEDIA_SIDECAR_SUFFIXES,
+    PART_MARK as PART_MARK,
+    PROMO_CLUSTER_FILES as PROMO_CLUSTER_FILES,
+    PROMO_DOMAIN as PROMO_DOMAIN,
+    PROMO_FILLER as PROMO_FILLER,
+    PROMO_PHRASE as PROMO_PHRASE,
+    REAL_CODE as REAL_CODE,
+    has_sibling_original as has_sibling_original,
+    promo_residue as promo_residue,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+#: 垃圾评分读的账本表。不声明时任何一次提交（关注检查、任务记录）都让下一次打开当场重评
+#: 十万行；声明后后台任务的提交先回上一份、后台重算（ADR-0146），前台写入照旧当场重算。
+JUNK_SCORE_TABLES = ("asset_catalog", "review_decision", "download_task")
+
+# Linux 容器可从 mountinfo 识别媒体实际所在的 FUSE 文件系统。
+MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+
+#: 重复组「都保留」记在 `review_decision` 的这一类下，键是保留那一刻组员 id 升序连写。当前组员
+#: 都在某一条记录里就算已保留：删掉或失联一份不会让它回来，只有新文件加入才重新列出（做法参考
+#: SakuraMedia `608abc0bfb`，改成按子集判）。
+DUPLICATE_KEEP_CATEGORY = "duplicate_group"
 
 
-# 只认联系方式与站点形态的推广套话。「微信」「成人游戏」这类词单独出现不算：
-# 实测正片标题里就有（「还要微信跟老公汇报战果」是剧情，不是联系方式）。
-PROMO_PHRASE = re.compile(
-    r"(扫码|扫一扫|掃一掃|扫描|掃描|QR ?CODE|二维码|二維碼|加微信|加微|威信\d|微信号|"
-    r"微信\s*[:：]|免费看|免费玩|福利群|最新地址|"
-    r"永久(?:域名|地址|发布)|地址发布器|防屏蔽|资源获取|点击(?:观看|下载|进入)|下载APP|下载|签到|代币|领取|"
-    r"强力推荐|国产大片|在线视频|線上影片每天火熱更新|手机看片|手機影城|"
-    r"大饱眼福|房间火爆|澳门|赌场|博彩|棋牌|加我|"
-    r"GAMES?\d*|APP)", re.I)
-# 只降低残留、自己不构成命中的套话。
-#
-# 手游插页整批绕过了上面的判据：`爱姬远征-免费18禁手游-扫码安装.jpg` 命中「扫码」，
-# 可剥完还剩「爱姬远征免费禁手游安装」12 个字，落在 6~14 的中间档只拿 30 分，够不上
-# 40 的门槛；`三国志侵略版-免费18禁手游-扫码安装.png` 多两字残留就到 14，连 30 分都没有。
-# 残留越多分越低，而这些残留里一个内容字都没有——广告名写得越长反而越安全。
-# 游戏名（爱姬远征、天下布魔）永远进不了词表，能剥的只有它旁边那圈固定套话。
-# 这些词单独出现说明不了什么（真片名里也有「免费」），所以只参与残留计算，不作命中依据。
-PROMO_FILLER = re.compile(
-    r"(免费\d*禁|免费|免費|手游|手遊|成人遊?戲|成人游戏|下载安装|安装|安裝|访问|訪問)",
-    re.I)
-# 结尾不能用 \b：`uuc82.com_2` 里 `m` 和 `_` 都是词字符，构不成边界，域名会漏掉。
-PROMO_DOMAIN = re.compile(
-    r"(?:https?://)?(?:www\.)?[\w-]{2,}\.(?:com|net|me|la|xyz|cc|tv|top|vip|club|"
-    r"info|org|pw|cn|app|site|online|shop)(?![a-z0-9])", re.I)
-# 真番号带厂牌前缀和连字号（ABW-153、259LUXU-1141）。RAIKUN325 这类没有连字号的
-# 是被误填进 code 的创作者账号名，不能拿来做「同番号有完整版」的比较，
-# 判据与 `is_jav_code` 同源：分隔符正是番号与账号名的唯一线索。
-REAL_CODE = re.compile(r"^(?:\d{2,3})?[A-Za-z]{2,8}-\d{2,5}$|^FC2", re.I)
-PART_MARK = re.compile(r"(CD\d|part\d|分卷|-\d{1,2}$|\(\d+\)$)", re.I)
-# 推广站目录的两种形态，与 `scripts/find_ads.py` 的判据 D/E 同源：
-# 创作者位是旧导入器的目录名投影，`bbsxv.xyz-DOCP-324` 这类广告包会直接落在那里；
-# 裸域名目录（98T.la@账号、huachishe.com@系列）是转载水印，不是广告，不能进判据。
-AD_DOMAIN = re.compile(
-    r"\b[0-9a-z][-0-9a-z]{1,20}\.(?:cc|xyz|xxx|com|net|la|me|top|vip|club|app|cn|pw|tv|gg)\b", re.I)
-AD_DIRPACK = re.compile(
-    r"[0-9a-z][-0-9a-z]{1,20}\.[a-z]{2,10}[ \-_]+\[?[A-Za-z]{2,6}-?\d{2,5}", re.I)
-#: 同一目录里有这么多资产，它就是成套下载的资源包，不是塞进别人目录的插页。
-#:
-#: `jitumi.pw(77).gif` 与 `【91狼友之家91home.cc】19.jpg` 剥完只剩域名，是最硬的
-#: 「整名推广语」信号，可它们分别躺在 `森萝财团 X-019 肉丝换白丝 [103P1V-1.39GB]`
-#: （同目录 107 项）和 `赠送-稀缺整合【91home.cc】\海角\新建文件夹`（同目录 24 项）里：
-#: 域名在这里是打包渠道给整包起的名，几十上百张成套的图本身就是要留的资源。
-#: 广告插页反过来，是一两张挤在别人的番号目录里——WAAA-415 那个目录只有 13 项。
-BUNDLE_DIR_ASSETS = 20
-#: 同一目录里有这么多同类推广名，它们就是成群塞进来的插页。
-#:
-#: 与 `BUNDLE_DIR_ASSETS` 正好对称：资源是成套的正片与图集，插页是成群的同一段套话。
-#: `三国志侵略版-免费18禁手游-扫码安装.png` 剥完仍剩 6 个字的游戏名，单看名字只够
-#: 中间档；但同目录另外 10 个文件挂着一模一样的推广尾巴，谁都不是正片的一部分。
-PROMO_CLUSTER_FILES = 3
-#: 缩略图与封面相对正片的固定尾巴（`MIAD573_02.wmv` ↔ `MIAD573_02_s.jpg`，
-#: `LXVS006-BD.iso` ↔ `lxvs006pl.jpg`）。`pl`／`ps` 是 JAV 大小海报的通用写法。
-#: 不剥数字：剥了 `MIAD573_02_s` 会退到 `MIAD573`，那已经不是同一条正片。
-SHOT_TAIL = re.compile(r"[-_. ]?(?:s|t|pl|ps|thumb|poster|cover|fanart|big|small)$", re.I)
-#: 正片自己带的画质与载体尾巴，只在配对时剥，用来让海报对上原盘。
-DISC_TAIL = re.compile(r"[-_. ]?(?:bd|bdmv|bdiso|bdrip|dvd|dvdiso|iso|uhd|fhd|hd)$", re.I)
-#: 超过这个体积的文件自己就是内容，不必再看目录名。
-#:
-#: `javme.me_LXVS-006-BD\LXVS006-BD.iso` 是 19.8 GB 的蓝光原盘，却因为住在
-#: 「域名+番号」的目录里被判 45 分。广告不会有大文件：整包插页加起来都不到 10 MB，
-#: 一个上 GB 的文件是资源站给自己的资源改了目录名，不是资源站塞进来的推广。
-CONTENT_BYTES = 1024 ** 3
-INTERNET_SHORTCUT_SUFFIXES = frozenset({".url"})
-#: 保存下来的网页。`.mhtml` 是 Edge 的整页存档，媒体目录里的这份没有内容价值；
-#: 它和 `.url` 一样是「导航页」而不是媒体，不给体积兜底留机会。
-PAGE_ARCHIVE_SUFFIXES = frozenset({".mhtml", ".mht", ".htm", ".html"})
-#: 推广品牌词。它们单独出现在视频名里不构成证据——`麻豆传媒`、`外围`、`直播` 都可能是
-#: 真片名的一部分——只有叠加推广形态、装饰符或推广目录上下文时才计分。
-#: 名单来自 2026-09 用户实例 `B:\xxr\0208 (23)` 里自曝身份的推广站与推广 APP。
-AD_BRAND = re.compile(
-    r"(91(?:短视频|视频|国产|AV|約炮|约炮)|成人抖音|快手直播|杏吧|草榴|色中色|成人头条|"
-    r"泡芙短视频|含羞草|她趣|台湾UU|全国外围|外围楼凤|楼凤|麻豆传媒映画|蜜桃影像|"
-    r"成人游戏|169BBS|SEX169)", re.I)
-#: 与品牌词同现才算推广名的形态词。`视频`、`直播` 这类过常见的词不进这张表：
-#: `麻豆传媒映画APP-限时免费体验` 是推广包，`麻豆传媒 某作品` 是资源。
-AD_BRAND_FORM = re.compile(
-    r"(APP|一键|导航|聊天室|免费体验|限时免费|扫码|资源获取|网址|发布页)", re.I)
-#: 品牌推广图的体积上限。`蜜桃影像传媒.png` 18 KB、`東方秋白…169BBS…` 75 KB，
-#: 而任何一张内容图都在 MB 量级；品牌名 + 这种体积才是广告卡，不是作品套图。
-BRAND_TINY_BYTES = 300 * 1024
-#: 装饰符名（`❤91短视频❤.jpg`）：两侧都挂或挂多个爱心的小图，名字里没有实质描述。
-DECOR_MARKS = "❤♥❥♡💕💗💖💘💝"
-#: 装饰图体积上限。`❤草榴视频❤.jpg` 705 KB 是广告卡；同名配套封面（2 MB 级）不算，
-#: 它走 `has_sibling_original` 的正片配对豁免。
-DECORATED_MAX_BYTES = 1536 * 1024
-#: 目录名自曝是推广包的形态：`-APP`、`一键约炮`、`論壇文宣`、聊天室等。
-#: 只匹配目录分量，不看文件名；命中后目录里不构成内容的文件都进复核。
-AD_DIR_FORM = re.compile(
-    r"(論壇文宣|论坛文宣|文宣|宣傳|一键约炮|全国外围|外围楼凤|楼凤|聊天室|"
-    r"免费体验|限时免费)", re.I)
-#: `APP` 按词匹配：`Happy` 里也藏着 `app`，裸子串会把正常目录卷进来；
-#: `.app` 是域名后缀，`bkm9.app` 那类推广目录靠目录里其他证据，不靠这一条。
-AD_DIR_APP = re.compile(r"(?:^|[^A-Za-z.])APP(?:[^A-Za-z.]|$)", re.I)
-#: 品牌名只在目录里还带媒体平台词时才算推广目录；`草榴视频` 是推广 APP，
-#: `麻豆传媒` 单独出现可能是这个厂牌的资源目录。
-AD_DIR_BRAND_MEDIA = re.compile(r"(?:视频|視頻|影视|影視|传媒|傳媒|直播|短视频|短視頻)", re.I)
-JUNK_KINDS = frozenset({"video", "image", "audio", "archive", "url", "other"})
-#: 达到这个体积的视频不再当广告残留。这个值与原有「小于 120 MB」证据同源；
-#: 较大的同番号短版本属于重复清理问题，由 ``q_duplicates`` 承接。
-JUNK_VIDEO_MAX_BYTES = 120 * 1024**2
-MEDIA_SIDECAR_SUFFIXES = frozenset({".nfo", ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"})
-INSTALLER_SUFFIXES = frozenset({".apk", ".exe", ".msi"})
-#: 按固定命名识别的推广附件。名字和体积只能说明「像」，内容要人看过才算数。
-PROMO_NAMES_FILE = PROJECT_ROOT / "resources" / "junk" / "promo_attachment_names.json"
-#: 进入垃圾复核队列的分数线。
-JUNK_REVIEW_SCORE = 40
-#: `scripts/trash_junk.py --apply` 默认的自动移入回收站分数线。只能复核的证据
-#: （固定命名、未探测时长视频的目录与体积证据）单独凑不到这一档。
-AUTO_TRASH_SCORE = 60
-PAGE_COMPONENT_SUFFIXES = frozenset({".js", ".css", ".aspx"})
-PAGE_CHROME_IMAGE = re.compile(r"^(?:banner(?:_[bs])?|1000x90(?:yunding)?|count\d*|logo|lan\d*|you|zuo|zuoxia)$", re.I)
-PAGE_PROMO_CLAIM = re.compile(r"(?:记住|記住).{0,12}(?:网址|網址)|(?:网址|網址).{0,8}(?:发布|發布)")
+def duplicate_group_key(ids) -> str:
+    return ",".join(str(asset_id) for asset_id in sorted(int(asset_id) for asset_id in ids))
 
 
-def promo_residue(name: str) -> int:
-    """剥掉域名和推广套话后，还剩多少实质描述字符。
-
-    这是区分「广告」与「正片被打了站点水印」的关键：
-    `点击观看 房间火爆` 剥完什么都不剩；
-    `236953.xyz 推特新晋4年绿帽美腿淫妻网黄「一个ren」…` 剥完仍有大段内容描述。
-
-    剥掉的词替换成空串而不是空格：空格自己也在计数字符集里，换成空格等于每剥一个
-    词就补回一个残留。`爱姬远征-免费18禁手游-扫码安装` 剥掉四段套话后只剩四个字，
-    却因为补进来的四个空格数成 8，正好卡在门槛外——剥得越干净残留越高。
-    """
-    text = PROMO_DOMAIN.sub("", name or "")
-    text = PROMO_PHRASE.sub("", text)
-    text = PROMO_FILLER.sub("", text)
-    # 只数中日韩文字与字母，忽略编号、扩展名和标点。
-    return len(re.findall(r"[一-鿿぀-ヿ가-힯 A-Za-z]", text))
+def _kept_member_sets(keys) -> list[frozenset[int]]:
+    """把「都保留」记录的键还原成组员集合；认不出的键跳过。"""
+    sets = []
+    for key in keys:
+        try:
+            sets.append(frozenset(int(part) for part in str(key).split(",") if part))
+        except ValueError:
+            continue
+    return [members for members in sets if members]
 
 
-def _folder_index(connection) -> tuple[dict[str, int], dict[str, set[str]]]:
-    """每个目录里有多少资产，以及其中正片的文件名主体。
-
-    两条判据都要看候选的邻居而不只是它自己：成套资源看目录规模，封面与截图看
-    同目录有没有同名正片。`rsplit` 而不是 `PureWindowsPath`：ledger 路径统统是
-    Windows 形态，这里要跑全表七万多行，只取目录名不值得为每行造一个路径对象。
-
-    正片不限于 `medium='video'`：蓝光原盘在账本里是 `other`，它同样是海报要配的那份
-    内容。用体积兜住这一类，不去猜扩展名——`.iso`、`.mds`、`BDMV` 之外还有什么，
-    库里下一份原盘才知道。
-    """
-    counts: dict[str, int] = {}
-    videos: dict[str, set[str]] = {}
-    for path, medium, size in connection.execute(
-            "SELECT path,medium,size FROM asset WHERE path IS NOT NULL AND path<>''"):
-        folder, _, filename = str(path).rpartition("\\")
-        counts[folder] = counts.get(folder, 0) + 1
-        if medium == "video" or (size or 0) >= CONTENT_BYTES:
-            stem = filename.rsplit(".", 1)[0] if "." in filename else filename
-            key = stem.casefold()
-            videos.setdefault(folder, set()).add(key)
-            trimmed = DISC_TAIL.sub("", key)
-            if trimmed:
-                videos[folder].add(trimmed)
-    return counts, videos
+def _covering_keep(members: frozenset[int], kept: list[frozenset[int]]) -> frozenset[int] | None:
+    """包含当前全部组员的那条保留记录；没有时取交集最大的一条，用来标出新加入的副本。"""
+    best: frozenset[int] | None = None
+    for record in kept:
+        if members <= record:
+            return record
+        if len(members & record) >= 2 and (best is None or len(members & record) > len(members & best)):
+            best = record
+    return best
 
 
-def has_sibling_original(stem: str, sibling_videos: set[str]) -> bool:
-    """True 表示同目录里有一条与它同名的正片，它是那条正片的封面或截图。"""
-    key = str(stem or "").casefold()
-    if not key:
-        return False
-    return key in sibling_videos or SHOT_TAIL.sub("", key) in sibling_videos
-
-
-def is_decorated_name(stem: str) -> bool:
-    """名字挂着两个以上装饰符，没有任何实质描述。
-
-    样本是 `B:\\xxr\\0208 (23)` 里那批 7~20 KB 的 `❤91短视频❤.png`。
-    只挂一个爱心不算：Telegram 导出与正常标题里单个爱心常见，两个以上才是装饰性命名。
-    """
-    return sum(str(stem or "").count(mark) for mark in DECOR_MARKS) >= 2
-
-
-def _promo_directory(parts) -> bool:
-    """路径里有任意一层目录自曝是推广包。
-
-    三种形态：`APP` 词形（`_含羞草APP`）、促销目录名（`一键约炮`、`論壇文宣`）、
-    品牌名叠加媒体词（`_草榴视频`）。只看目录分量，文件名自己是不是推广由调用方判。
-    """
-    for part in parts:
-        text = str(part)
-        if AD_DIR_APP.search(text) or AD_DIR_FORM.search(text):
-            return True
-        if AD_BRAND.search(text) and AD_DIR_BRAND_MEDIA.search(text):
-            return True
-    return False
-
-
-def _junk_rows(connection):
-    """读取能进入垃圾复核的物理文件；字幕、NFO 与大视频在最外层排除。"""
-    marks = ",".join("?" for _ in SCANNABLE_LOCATIONS)
-    rows = connection.execute(
-        "SELECT id,location,name,medium,creator,code,size,duration,width,height,snapshot_path,"
-        "feedback,disposal,play_count,leave_ratio,o_count,studio,ctx_orient,path "
-        f"FROM asset WHERE location IN ({marks}) AND disposal IS NULL "
-        "AND (COALESCE(medium,'other')<>'video' OR (size < ? "
-        "AND (duration IS NULL OR duration <= 1200)))",
-        (*SCANNABLE_LOCATIONS, JUNK_VIDEO_MAX_BYTES)).fetchall()
-    # NFO 是媒体资料边车，不是等待清理的物理内容；即使名字或所在目录带推广词，
-    # 也应由资料读取报告解析问题，不能进入会把文件移入回收站的垃圾队列。
-    return [row for row in rows if PureWindowsPath(
-        row["name"] or row["path"] or "").suffix.casefold() not in MEDIA_SIDECAR_SUFFIXES]
-
-
-def q_ads(contract: WebContract, limit=200, offset=0, kind="", status="pending"):
+def q_ads(contract: WebContract, limit=200, offset=0, kind="", status="pending", column_filters=None):
     """疑似垃圾复核队列 —— **不自动删**，只排队让人看证据确认。
 
     没有可靠的单一判据（试过「同番号短版」会误伤 CD2/part1 分卷，
@@ -283,22 +137,14 @@ def q_ads(contract: WebContract, limit=200, offset=0, kind="", status="pending")
 
     词库 `PROMO_NAMES_FILE` 里的固定命名，以及未探测时长视频的目录与体积证据，只够进队列：
     这部分分数单独凑够 `AUTO_TRASH_SCORE` 时压到线下，须有别的证据或人看过内容才进回收站。"""
-    kind = str(kind or "").strip().casefold()
-    status = str(status or "pending").strip().casefold()
-    if kind and kind not in JUNK_KINDS:
-        raise ValueError("invalid junk kind")
-    if status not in {"pending", "dismissed"}:
-        raise ValueError("invalid junk status")
-    out, dismissed_ids = contract.cached_until_changed(
-        "junk-scored", lambda: _scored_junk(contract))
-    pending = [item for item in out if item["id"] not in dismissed_ids]
-    dismissed = [item for item in out if item["id"] in dismissed_ids]
+    kind, status = _junk_scope(kind, status)
+    pending, dismissed = _junk_queues(contract)
     pool = dismissed if status == "dismissed" else pending
     counts = {junk_kind: 0 for junk_kind in JUNK_KINDS}
     for item in pool:
         counts[item["junk_kind"]] += 1
-    filtered = [item for item in pool if not kind or item["junk_kind"] == kind]
-    # 缓存里那份是共享的，这一页的条目复制出来再挂演员，不改到下一次请求。
+    filtered, facets = _junk_table_rows(pool, kind, column_filters)
+    # 缓存里那份是共享的，这一页的条目复制出来再挂演员与媒体库，不改到下一次请求。
     items = [dict(item) for item in filtered[offset:offset + limit]]
     attach_card_performers(
         contract, [item for item in items if item.get("medium") == "video"])
@@ -311,263 +157,222 @@ def q_ads(contract: WebContract, limit=200, offset=0, kind="", status="pending")
         "kind": kind,
         "status": status,
         "items": items,
+        "column_facets": facets,
     }
 
 
-def _promo_neighbour_counts(rows) -> dict[str, int]:
-    """统计同目录中缺少内容描述的推广名。"""
-    counts: dict[str, int] = {}
-    for row in rows:
-        name = row["name"] or PureWindowsPath(row["path"] or "").name
-        stem = PureWindowsPath(name).stem
-        if not (PROMO_PHRASE.search(stem) or PROMO_DOMAIN.search(stem)):
-            continue
-        if promo_residue(stem) >= 14:
-            continue
-        folder = str(row["path"] or name).rpartition("\\")[0]
-        counts[folder] = counts.get(folder, 0) + 1
-    return counts
+def _junk_table_rows(pool, kind, raw):
+    from .table_filters import MEDIA_RANGE_READERS, filter_rows
+    # 搜索词与列筛选走同一份条件（`column_filters` 里的 `q`）：读取与「全部移入回收站」都经这里，
+    # 页面上看到的是搜索结果，整批处置动的也只能是这些。
+    needle = ""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
+    except ValueError:
+        parsed = None  # 格式不对的留给下面的列筛选解析报错。
+    if isinstance(parsed, dict) and "q" in parsed:
+        rest = {key: value for key, value in parsed.items() if key != "q"}
+        needle = str(parsed["q"] or "").strip().casefold()
+        # 列筛选解析认的是 JSON 文本：拆掉搜索词后原样交回去。
+        raw = json.dumps(rest, ensure_ascii=False) if rest else None
+    # 评分缓存只读，媒体库归属与筛选字段属于这次请求。
+    rows = [dict(item) for item in pool if (not kind or item["junk_kind"] == kind)
+            and (not needle or needle in f"{item.get('code') or ''} {item.get('name') or ''}".casefold())]
+    _attach_library(rows)
+    return filter_rows(rows, raw, {
+        "library": lambda row: [row.get("library_id") or "none"],
+        "kind": lambda row: [row["junk_kind"]],
+        "why": lambda row: [json.dumps(part, ensure_ascii=False, sort_keys=True)
+                            for part in row.get("why_parts", []) if part.get("text") != " · "],
+    }, ranges={"size": MEDIA_RANGE_READERS["size"]})
 
 
-@cache
-def promo_name_rules() -> tuple[dict, ...]:
-    """读取 `PROMO_NAMES_FILE` 的推广附件命名规则；文件缺失或格式不对直接报错。"""
-    data = json.loads(PROMO_NAMES_FILE.read_text(encoding="utf-8"))
-    rules = []
-    for entry in data["rules"]:
-        names = frozenset(re.sub(r"\s", "", name).casefold() for name in entry.get("names", ()))
-        patterns = tuple(re.compile(pattern, re.I) for pattern in entry.get("patterns", ()))
-        if not entry["reason"] or not (names or patterns) or int(entry["max_bytes"]) <= 0:
-            raise ValueError(f"推广附件命名规则不完整：{entry}")
-        rules.append({
-            "reason": str(entry["reason"]),
-            "suffixes": frozenset(str(suffix).casefold() for suffix in entry["suffixes"]),
-            "max_bytes": int(entry["max_bytes"]),
-            "parent_is_name": bool(entry.get("parent_is_name")),
-            "names": names,
-            "patterns": patterns,
-        })
-    return tuple(rules)
+def _junk_scope(kind, status) -> tuple[str, str]:
+    """垃圾队列的分类与视图，认不出的拒绝。"""
+    kind = str(kind or "").strip().casefold()
+    status = str(status or "pending").strip().casefold()
+    if kind and kind not in JUNK_KINDS:
+        raise ValueError("invalid junk kind")
+    if status not in {"pending", "dismissed"}:
+        raise ValueError("invalid junk status")
+    return kind, status
 
 
-def _promo_name_reason(suffix: str, path: str, size: int) -> str:
-    """命中词库里推广附件固定命名的理由；只够进复核队列，见 `AUTO_TRASH_SCORE`。"""
-    item = PureWindowsPath(path)
-    stem = item.stem
-    for rule in promo_name_rules():
-        if suffix not in rule["suffixes"] or not 0 < size <= rule["max_bytes"]:
-            continue
-        if rule["parent_is_name"] and item.parent.name != stem:
-            continue
-        if (re.sub(r"\s", "", stem).casefold() in rule["names"]
-                or any(pattern.fullmatch(stem) for pattern in rule["patterns"])):
-            return rule["reason"]
-    return ""
+def _junk_queues(contract: WebContract) -> tuple[list[dict], list[dict]]:
+    """评分缓存拆成待判断与已排除两份，顺序同页面。"""
+    from . import junk_visual
+    out, dismissed_ids = contract.cached_until_changed(
+        "junk-scored", lambda: _scored_junk(contract), junk_visual.version(contract), tables=JUNK_SCORE_TABLES)
+    return ([item for item in out if item["id"] not in dismissed_ids],
+            [item for item in out if item["id"] in dismissed_ids])
 
 
-def _attachment_junk_reason(suffix: str, path: str, size: int) -> str:
-    """区分安装附件与网页存档组件。"""
-    if suffix in INSTALLER_SUFFIXES and size < 64 * 1024**2:
-        return "媒体目录中的安装附件"
-    if suffix in PAGE_COMPONENT_SUFFIXES and any(
-            part.casefold().endswith("_files") for part in PureWindowsPath(path).parent.parts):
-        return "网页存档的脚本或样式附件"
-    parent = PureWindowsPath(path).parent.name
-    if (parent.casefold().endswith('_files') and PAGE_PROMO_CLAIM.search(parent)
-            and AD_DOMAIN.search(parent[:-len('_files')]) and suffix in {'.gif', '.jpg', '.png'}
-            and size < 2 * 1024**2
-            and (PAGE_CHROME_IMAGE.fullmatch(PureWindowsPath(path).stem)
-                 or (PureWindowsPath(path).name.casefold() == '1.gif' and size <= 4096))):
-        return "推广网页存档的横幅、标志或导航图片"
-    return ""
+def w_ads_dispose_all(contract: WebContract, body) -> dict:
+    """垃圾文件页的「全部移入回收站」：待判断里当前这一类的每一条，不止页面取回的那一批，
+    都移入回收站、归入原因记垃圾；文件留在原处，返回的 `ids` 给撤销还原。
+
+    `expected` 是确认框里给人看的条数：判定或扫描在这期间改了队列，条数对不上就整批拒绝，
+    不把人没看过的那几条一起移走。已排除视图里是人判过「不是垃圾」的，不收。写入沿用批量
+    移入回收站那一步，整批一个事务、一条任务记录：要么全部移入，要么一条不动。"""
+    kind, status = _junk_scope(body.get("kind"), body.get("status"))
+    if status != "pending":
+        raise ValueError("only undecided junk can be moved to the recycle bin in bulk")
+    expected = body.get("expected")
+    if not isinstance(expected, int) or isinstance(expected, bool) or expected < 1:
+        raise ValueError("expected must be the confirmed item count")
+    pending, _dismissed = _junk_queues(contract)
+    rows, _facets = _junk_table_rows(pending, kind, body.get("column_filters"))
+    ids = [item["id"] for item in rows]
+    if len(ids) != expected:
+        raise ValueError("the junk queue changed since it was shown; reload and confirm again")
+    result = w_batch(contract, {"ids": ids, "operation": "dispose", "disposal_reason": "junk"}, limit=None)
+    return {"ok": True, "operation": "dispose", "changed": result["changed"], "ids": ids}
 
 
-def _video_evidence(row, stem: str, longer: dict, promo_dir: bool,
-                    directory_points: int) -> tuple[int, int, list[str]]:
-    """视频自己的证据：同番号完整版、时长、体积与推广目录。
-
-    返回（分数，其中只够复核的分数，理由）。时长没探测到的视频可能就是正片：
-    推广创作者位或「域名+番号」目录（`directory_points`）、推广目录与体积只说明它住在哪、
-    有多大，说明不了它是广告，这些分数只够进复核队列。
-    """
-    score, why = 0, []
-    code = (row["code"] or "").strip()
-    duration = row["duration"]
-    longest = longer.get(code)
-    if longest and REAL_CODE.match(code) and duration is not None and 0 < duration < longest * 0.2 \
-            and not PART_MARK.search(stem):
-        # 分卷已排除，真番号下不到两成时长基本就是片段/预告，单独即可入队复核。
-        # 用户标记的 `反抗不如享受.mp4`（ABW-220，244 秒）正好卡在旧的 35 分门外。
-        score += 40; why.append(f"同番号有 {longest/60:.0f} 分完整版")
-    if duration is not None and 0 < duration < 240:
-        score += 15; why.append("不足 4 分钟")
-    context = directory_points
-    if (row["size"] or 0) < JUNK_VIDEO_MAX_BYTES:
-        score += 10; context += 10; why.append("小于 120 MB")
-    if promo_dir:
-        # 30 分单独不构成删片理由：正片也可能躺在别人起错名的目录里，
-        # 要再叠一条时长或体积证据才到门槛。
-        score += 30; context += 30; why.append("住在推广目录")
-    probed = duration is not None and duration > 0
-    return score, 0 if probed else context, why
+def w_ads_restore_all(contract: WebContract, body) -> dict:
+    """「全部移入回收站」的撤销：把那一次返回的 `ids` 整批还原，同样不受页面多选的上限。"""
+    raw = body.get("ids")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("ids must be a non-empty list")
+    result = w_batch(contract, {"ids": raw, "operation": "restore"}, limit=None)
+    return {"ok": True, "operation": "restore", "changed": result["changed"]}
 
 
 def _scored_junk(contract: WebContract) -> tuple[list[dict], frozenset[int]]:
-    """全部候选按嫌疑分从高到低，连同用户已确认不是垃圾的 id。
-
-    与请求的类型、状态和分页无关：整份算一次（真实账本上两三秒），`q_ads` 按参数切。
-    """
-    with contract.read_connection() as c:
-        rows = _junk_rows(c)
-        # 同番号是否存在明显更长的版本；只在 code 是真番号时才有意义。
-        longer = {r[0]: r[1] for r in c.execute(
-            "SELECT code, max(duration) FROM asset WHERE medium='video' AND code IS NOT NULL "
-            "AND code<>'' AND duration IS NOT NULL GROUP BY code")}
-        dismissed_keys = [str(row[0]) for row in c.execute(
-            "SELECT item_key FROM review_decision "
-            "WHERE category='junk_file' AND status='rejected'"
-        )]
-        dismissed_ids = {int(key) for key in dismissed_keys if key.isdigit()}
-        folder_assets, folder_videos = _folder_index(c)
-    # 每个目录里挂着推广名的候选有多少个；插页判据要看它有没有同伙。
-    promo_neighbours = _promo_neighbour_counts(rows)
-    out = []
-    for r in rows:
-        d = dict(r)
-        s, why = 0, []
-        name = d.get("name") or PureWindowsPath(d.get("path") or "").name
-        name_path = PureWindowsPath(name)
-        nm = name_path.stem
-        suffix = name_path.suffix.casefold()
-        d["junk_kind"] = (
-            "url" if suffix in INTERNET_SHORTCUT_SUFFIXES
-            else (d.get("medium") if d.get("medium") in JUNK_KINDS else "other")
-        )
-        residue = promo_residue(nm)
-        promo = bool(PROMO_PHRASE.search(nm) or PROMO_DOMAIN.search(nm))
-        page_archive = suffix in PAGE_ARCHIVE_SUFFIXES
-        if suffix in INTERNET_SHORTCUT_SUFFIXES:
-            s += 60; why.append("网址快捷方式")
-        elif page_archive:
-            s += 60; why.append("网页存档")
-        attachment_reason = _attachment_junk_reason(suffix, d.get("path") or name, d.get("size") or 0)
-        if attachment_reason:
-            s += 60; why.append(attachment_reason)
-        # 只够进复核队列的分数：固定命名，和未探测时长视频的目录与体积证据。
-        review_only = 0
-        name_reason = _promo_name_reason(suffix, d.get("path") or name, d.get("size") or 0)
-        if name_reason:
-            s += JUNK_REVIEW_SCORE; review_only += JUNK_REVIEW_SCORE; why.append(name_reason)
-        # 目录维度的证据：广告包的文件名往往干净（`极道世界.mp4`），唯一线索在旧导入器
-        # 从目录名投影出来的创作者位或路径里。creator 位本身是推广站域名时，它就不再是
-        # 「有归属所以是正片」的证据，下面两处对 creator 的信任都必须先排除这种情况。
-        owner = d.get("creator") or ""
-        owner_is_promo = bool(AD_DOMAIN.search(owner))
-        real_owner = bool(owner) and not owner_is_promo
-        # ledger 路径在两个平台都是 Windows 形态。`rpartition` 没有平台依赖，
-        # 键也与 `_folder_index` 完全同源；`os.path.dirname` 在 macOS 会把整条
-        # 反斜杠路径当成文件名。
-        folder = str(d.get("path") or name).rpartition("\\")[0]
-        # 成套下载的资源包里，域名是打包渠道给整包起的名，不是插页的自我暴露。
-        bundled = folder_assets.get(folder, 0) >= BUNDLE_DIR_ASSETS
-        # 目录名带推广站域名只说明「从哪个站下的」，说明不了这个文件是广告。
-        # 文件自己是真番号、自己就有内容级的体积、或者是同目录正片的封面／截图时，
-        # 目录证据就不成立。
-        #
-        # 只放非视频：广告包里的视频本来就叫 `极道世界.mp4`，它的 code 是旧导入器从
-        # `bbsxv.xyz-DOCP-324` 目录名投影出来的真番号形状，而它自己就在同目录的正片
-        # 名单里——两条豁免对视频都会自动成立，`AD_DIRPACK` 这条判据就没了。
-        self_evident = d.get("medium") != "video" and (
-            is_jav_code(d.get("code"))
-            or (d.get("size") or 0) >= CONTENT_BYTES
-            or has_sibling_original(nm, folder_videos.get(folder, frozenset()))
-        )
-        decorated = (d.get("medium") != "video" and is_decorated_name(nm)
-                     and (d.get("size") or 0) <= DECORATED_MAX_BYTES)
-        brand_hit = bool(AD_BRAND.search(nm)) and bool(
-            AD_BRAND_FORM.search(nm)
-            or (d.get("medium") == "image"
-                and (d.get("size") or 0) <= BRAND_TINY_BYTES))
-        promo_dir = _promo_directory(PureWindowsPath(d.get("path") or name).parent.parts)
-        if promo and residue < 6 and not bundled:
-            # 名字剥完只剩广告本身，这是最硬的信号。
-            s += 60; why.append("整个名字都是推广语")
-        elif promo and residue < 14 and not real_owner and not bundled:
-            s += 30; why.append("推广语占了名字主体")
-            neighbours = promo_neighbours.get(folder, 0)
-            if neighbours >= PROMO_CLUSTER_FILES:
-                s += 30
-                why.append(f"同目录另有 {neighbours - 1} 个同类推广名")
-        directory_points = 0
-        if owner_is_promo:
-            directory_points = 50; why.append("创作者位是推广站域名")
-        elif AD_DIRPACK.search(folder) and not self_evident:
-            directory_points = 45; why.append("目录是「域名+番号」的推广打包")
-        s += directory_points
-        # 非视频的推广形态：装饰符小图、品牌推广名、住在推广目录。`self_evident`
-        # （真番号、内容级体积、正片配套图）与网页存档、网址快捷方式已单独计分，
-        # 这里不重复叠加。
-        if (d.get("medium") != "video" and not self_evident and not page_archive
-                and suffix not in INTERNET_SHORTCUT_SUFFIXES):
-            if decorated:
-                s += 60; why.append("装饰符小图")
-            elif brand_hit:
-                s += 60; why.append("推广品牌名")
-            elif promo_dir:
-                s += 50; why.append("住在推广目录")
-        if d.get("medium") == "video":
-            points, weak, reasons = _video_evidence(d, nm, longer, promo_dir, directory_points)
-            s += points; review_only += weak; why.extend(reasons)
-        # 有真实创作者归属、且名字剥完仍有实质描述的，是被打了水印的正片，不是广告。
-        if real_owner and residue >= 14 and not (attachment_reason or name_reason):
-            s -= 45
-        if review_only and s - review_only < AUTO_TRASH_SCORE:
-            s = min(s, AUTO_TRASH_SCORE - 1)
-        if s >= JUNK_REVIEW_SCORE:
-            d["score"] = s; d["why"] = " · ".join(why)
-            d["cost"] = cost_for(d['location'], d.get('path'))
-            d["has_thumb"] = contract.has_snapshot(d["snapshot_path"])
-            d.pop("snapshot_path", None)
-            d.pop("path", None)
-            out.append(d)
-    out.sort(key=lambda x: (-x["score"], -(x["size"] or 0)))
-    return out, frozenset(dismissed_ids)
+    """领域评分加上页面需要的成本与缩略图状态，路径留在服务内部（`_path`，取页时换成媒体库后删掉）。"""
+    out, dismissed = junk.scored_candidates(contract)
+    for item in out:
+        item["cost"] = cost_for(item['location'], item.get('path'))
+        item["has_thumb"] = contract.has_snapshot(item.pop("snapshot_path", None))
+        item["_path"] = item.pop("path", None) or ""
+    return out, dismissed
 
 
-def automatic_junk_candidates(contract: WebContract) -> list[dict]:
-    """返回达到自动隔离线且未被用户驳回的候选，供组合根接入下载后处理。"""
-    scored, dismissed = contract.cached_until_changed(
-        "junk-scored", lambda: _scored_junk(contract))
-    return [row for row in scored
-            if int(row["id"]) not in dismissed and int(row["score"]) >= AUTO_TRASH_SCORE]
+def _attach_library(items: list[dict]) -> None:
+    """按路径补这一页条目的媒体库，同作品列表（`web_catalog.attach_artwork_fields`）；评分缓存只随账本表失效，
+    媒体库设置变了它不会重算，所以归属在取页时按当前设置算，不放进缓存。路径不下发。"""
+    from .media_identity import ownership
+    config = settings_file.active()
+    for item in items:
+        item["library_id"] = ownership(config, item.pop("_path", "") or "").get("library_id", "")
 
 
 def _restore_staged_media(staged):
-    """数据库失败时恢复隔离文件；本地备份带原路径与内容摘要。"""
+    """数据库失败时恢复隔离文件；本地备份带原路径与内容摘要。
+
+    每一项带期限（`media_io.bounded`）：网盘答不上时抛超时，不把请求挂住。
+    """
+    from . import media_io
     for original, quarantine in reversed(staged):
-        if quarantine.exists() and not original.exists():
-            manifest = quarantine.parent / 'restore.json'
-            if quarantine.name == 'content' and manifest.is_file():
-                record = json.loads(manifest.read_text(encoding='utf-8'))
-                if record['original'] != str(original):
-                    raise ValueError('隔离恢复路径不符')
-                shutil.copyfile(quarantine, original)
-                if hashlib.sha256(original.read_bytes()).hexdigest() != record['sha256']:
-                    raise ValueError('隔离恢复内容不符')
-                quarantine.unlink()
-                manifest.unlink()
-                quarantine.parent.rmdir()
-            else:
-                os.rename(quarantine, original)
+        media_io.bounded(media_io.mount_key(original), _restore_one, original, quarantine,
+                         timeout=media_io.TIMEOUT_SECONDS)
+
+
+def _restore_one(original, quarantine) -> None:
+    if quarantine.exists() and not original.exists():
+        manifest = quarantine.parent / 'restore.json'
+        if quarantine.name == 'content' and manifest.is_file():
+            record = json.loads(manifest.read_text(encoding='utf-8'))
+            if record['original'] != str(original):
+                raise UserValueError('api.batch.quarantinePathMismatch')
+            shutil.copyfile(quarantine, original)
+            if hashlib.sha256(original.read_bytes()).hexdigest() != record['sha256']:
+                raise UserValueError('api.batch.quarantineContentMismatch')
+            quarantine.unlink()
+            manifest.unlink()
+            quarantine.parent.rmdir()
+        else:
+            quarantine.rename(original)
+
+
+def _changed_within_deadline(key, change, undo):
+    """带期限地改一次网盘上的文件（隔离改名、删除），超期抛超时。
+
+    卡住的那次改动收不回来，可能过了期限才做成：这时请求已经把这一行记成删不了、账本行留着，
+    读取线程做成后自己调 `undo` 撤回（隔离件改名放回原处），文件不会落在隐藏的临时名下。
+    做成与放弃在同一把锁下判定，两边不会都以为对方没做。
+    """
+    from . import media_io
+    guard = threading.Lock()
+    state = {"abandoned": False, "settled": False, "value": None}
+
+    def attempt():
+        value = change()
+        with guard:
+            if not state["abandoned"]:
+                state.update(settled=True, value=value)
+                return value
+        if undo is not None and value is not None:
+            try:
+                undo(value)
+            except (OSError, ValueError):
+                LOGGER.exception("Failed to undo a media change that finished after its deadline")
+        return value
+    try:
+        return media_io.bounded(key, attempt, timeout=media_io.TIMEOUT_SECONDS)
+    except TimeoutError:
+        with guard:
+            if state["settled"]:
+                return state["value"]
+            state["abandoned"] = True
+        raise
+
+
+def _mountinfo_field(value: str) -> str:
+    """解码 mountinfo 中空白字符和反斜杠的八进制转义。"""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def _is_rclone_mount(path: Path) -> bool:
+    """按最深挂载点与覆盖关系识别 rclone 文件系统；不确定时保留隔离流程。"""
+    from .smb_media import SmbResource
+    if isinstance(path, SmbResource):
+        return False
+    try:
+        lines = MOUNTINFO_PATH.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError:
+        return False
+
+    target = Path(os.path.abspath(path))
+    matches = []
+    for line in lines:
+        before, separator, after = line.partition(" - ")
+        if not separator:
+            continue
+        fields = before.split()
+        filesystem = after.split(maxsplit=1)
+        if len(fields) < 5 or not filesystem:
+            continue
+        try:
+            mount_id, parent_id = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        mountpoint = Path(os.path.abspath(_mountinfo_field(fields[4])))
+        try:
+            target.relative_to(mountpoint)
+        except ValueError:
+            continue
+        matches.append((len(mountpoint.parts), mount_id, parent_id, filesystem[0]))
+    if not matches:
+        return False
+    depth = max(item[0] for item in matches)
+    deepest = [item for item in matches if item[0] == depth]
+    covered = {item[2] for item in deepest if item[1] != item[2]}
+    visible = [item for item in deepest if item[1] not in covered]
+    return len(visible) == 1 and visible[0][3] == "fuse.rclone"
 
 
 def _quarantine_media(original: Path, *, location: str | None = None) -> Path:
     """同目录改名不支持时，小文件先保留本地完整备份再删除原文件。"""
+    from .smb_media import SmbResource
     key = uuid.uuid4().hex
     name = (f'peach-purge-{key}.peach-quarantine'
-            if location == 'pikpak' or PureWindowsPath(str(original)).drive.casefold() == 'a:'
+            if location == 'pikpak'
             else f'.{original.name}.peach-purge-{key}.tmp')
     quarantine = original.with_name(name)
+    if isinstance(original, SmbResource):
+        original.rename(quarantine)
+        return quarantine
     try:
         os.rename(original, quarantine)
         return quarantine
@@ -587,7 +392,7 @@ def _quarantine_media(original: Path, *, location: str | None = None) -> Path:
         body = quarantine.read_bytes()
         current = original.stat()
         if len(body) != stat.st_size or (current.st_size, current.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
-            raise OSError('文件在隔离备份期间发生变化')
+            raise UserOSError("errors.webBatch.changedDuringQuarantine")
         record = dict(original=str(original), size=len(body),
                       sha256=hashlib.sha256(body).hexdigest())
         manifest.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
@@ -601,18 +406,26 @@ def _quarantine_media(original: Path, *, location: str | None = None) -> Path:
         raise
 
 
-def _online_source_roots() -> dict[str, tuple[Path, ...]]:
-    """Return only declared physical roots that can be enumerated now, per source."""
+def _online_source_roots(online=None) -> dict[str, tuple[Path, ...]]:
+    """Return only declared physical roots that can be enumerated now, per source.
+
+    `online(root)` 换掉在线判断，例如交给可终止的读取子进程（`_bounded_online`）；
+    不给时在本进程里带期限地问（`_online_within_deadline`）。
+    """
     roots: dict[str, tuple[Path, ...]] = {}
     for location, declarations in LOCATION_ROOT_DECLARATIONS.items():
-        online = []
+        found = []
         for declaration in declarations:
-            root = translate_ledger_path(declaration)
-            if is_unmapped(root) or not root.is_dir() or not root_online(root):
+            from .smb_media import resolve
+            remote = resolve(declaration)
+            root = remote or translate_ledger_path(declaration)
+            if remote is None and is_unmapped(root):
                 continue
-            online.append(root)
-        if online:
-            roots[location] = tuple(online)
+            if not (online or _online_within_deadline)(root):
+                continue
+            found.append(root)
+        if found:
+            roots[location] = tuple(found)
     return roots
 
 
@@ -645,6 +458,37 @@ def _remove_empty_ancestors(parent: Path, source_roots: Sequence[Path]) -> list[
     return removed
 
 
+def _remove_empty_ancestors_bounded(parents: Sequence, source_roots: Sequence[Path]) -> list[Path]:
+    """`_remove_empty_ancestors` 的同一范围，删除交给可终止的子进程（`media_io.remove_directories`）。
+
+    各级上级目录从深到浅一起交出去：`rmdir` 只删得掉空目录，不空的、目录链接照旧留着，
+    下级没删掉时上级自然也不空。网盘上卡住的那个只是没删，剩下的照删。SMB 上的照旧走自己的连接。
+    """
+    from contextlib import closing
+
+    from . import media_io
+    from .smb_media import SmbResource
+    removed: list[Path] = []
+    targets: set[Path] = set()
+    for parent in parents:
+        if isinstance(parent, SmbResource):
+            removed.extend(_remove_empty_ancestors(parent, source_roots))
+            continue
+        source_root = next(
+            (root for root in sorted(source_roots, key=lambda item: len(item.parts), reverse=True)
+             if within_root(parent, root)),
+            None,
+        )
+        current = parent
+        while source_root is not None and current != source_root and within_root(current, source_root):
+            targets.add(current)
+            current = current.parent
+    ordered = sorted(targets, key=lambda item: len(item.parts), reverse=True)
+    with closing(media_io.remove_directories(ordered)) as results:
+        removed.extend(Path(path) for path, result in results if result == "removed")
+    return removed
+
+
 def purge_vanished_rows(contract: WebContract, rows) -> dict:
     """永久删除文件已不在盘上的这些行，连同引用与派生产物；返回 `_finish_purge` 的回执。
 
@@ -654,27 +498,97 @@ def purge_vanished_rows(contract: WebContract, rows) -> dict:
     跳过进 `blocked`，媒体文件一个字节都不碰。这一批要删的只是账本行。
     """
     contract.cache_bust()
-    outcome = None
-    try:
-        with contract.write_transaction() as connection:
-            outcome = purge_assets(connection, rows, missing_only=True)
-    except BaseException:
-        if outcome is not None:
+    return _finish_purge(_purge_outside_lock(contract, rows, missing_only=True), contract, bounded=True)
+
+
+def _purge_outside_lock(contract: WebContract, rows, *, missing_only: bool = False,
+                        eligible=None, verify=None) -> dict:
+    """网盘上的 stat 与隔离在写事务外做（`stage_purge`），开事务复核后删行（`commit_purge`）。
+
+    `verify(connection)` 在同一事务里先跑，用来核对调用方的前提（删除清单的口令）；抛错就整批
+    放弃，隔离文件全部放回。返回已提交、尚未 `_finish_purge` 的回执。
+
+    先删文件、再删行（`peach-ledger-write`「删除」），中间不持写锁。rclone 挂载上文件是直接删的，
+    这段时间里被还原出回收站的那一条会留下没有文件的行。所以动文件之前先登记这几部（`purging`），
+    还原入口见到就拒绝；再拿一下进程写锁、按最新的行筛一遍：拿到写锁时，登记之前开始的还原
+    都已提交、看得见，登记之后的会被拒绝。只读几行、不碰网盘，写锁只占一瞬。
+    """
+    ids = [row["id"] for row in rows]
+    with purging(ids):
+        changed = []
+        if eligible is not None and ids:
+            rows, changed = _still_eligible(contract, rows, eligible)
+        outcome = stage_purge(rows, missing_only=missing_only)
+        outcome["blocked"].extend(changed)
+        try:
+            with contract.write_transaction() as connection:
+                if verify is not None:
+                    verify(connection)
+                commit_purge(connection, outcome, eligible=eligible)
+        except BaseException:
             _restore_staged_media(outcome["_staged"])
-        raise
-    return _finish_purge(outcome)
+            raise
+    return outcome
 
 
-def _finish_purge(outcome):
-    """Delete committed quarantine files; report any residue for explicit cleanup."""
+def _still_eligible(contract: WebContract, rows, eligible) -> tuple[list, list[dict]]:
+    """按此刻的行重新筛一遍删除条件：路径没变、`eligible` 仍成立的留下，其余进 `blocked`。"""
+    ids = [row["id"] for row in rows]
+    current = {}
+    # 只要和本进程的写事务错开，不必开 SQLite 写事务：持着进程写锁时没有写事务在途，读连接看到的就是最新。
+    with contract.database.write_lock, contract.read_connection() as connection:
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            current.update((row["id"], row) for row in connection.execute(
+                f"SELECT id,path,disposal,code FROM asset WHERE id IN ({','.join('?' * len(chunk))})", chunk))
+    kept, changed = [], []
+    for row in rows:
+        now = current.get(row["id"])
+        if now is not None and now["path"] == row["path"] and eligible(now):
+            kept.append(row)
+        else:
+            changed.append(_blocked(row["id"], row["path"], code="labels.webBatch.changedDuringDelete"))
+    return kept, changed
+
+
+def _purge_receipt(contract: WebContract, outcome: dict, **fields) -> dict:
+    """删完之后的回执：清隔离件、放回复核没过的、只清这几部的派生产物。"""
+    purged = outcome.get("_codes", [])
+    result = {"ok": True, **fields, **_finish_purge(outcome, contract)}
+    result.update(clean_purged_caches(contract, purged))
+    return result
+
+
+def _finish_purge(outcome, contract=None, *, bounded: bool = False):
+    """Delete committed quarantine files; report any residue for explicit cleanup.
+
+    同时撤下钉着这些资产的资料候选（#486）。撤不成不影响删除结果：复核页按路径改挂或剔掉
+    悬空行；处理任务正拿着候选表时，它下一次写表也可能把这几行写回去。
+
+    事务里复核没过、没删的行（`commit_purge`），它们的隔离文件在这里放回原处。
+
+    删隔离件、放回隔离件都带期限，答不上的进 `cleanup_pending`；删空的上级目录交给可终止的
+    子进程（`media_io.remove_directories`）。`bounded`：来源在线判断也交给子进程（只删账本行的
+    那一批用）；不给时在本进程里带期限地问。
+    """
+    _restore_staged_media(outcome.pop("_returned", []))
+    outcome.pop("_items", None)
+    outcome.pop("_codes", None)
+    ids = outcome.pop("_ids", [])
+    candidate_root = getattr(contract, "candidate_root", None)
+    # 只改这本账自己数据目录里的候选件：临时账本配上默认目录时，那是本机真实的候选表。
+    if ids and candidate_root is not None and _managed_cache_root(contract, candidate_root):
+        from .stale_candidates import withdraw_purged_rows
+        try:
+            withdraw_purged_rows(candidate_root, ids)
+        except (OSError, ValueError, csv.Error):
+            LOGGER.exception("Failed to withdraw metadata candidates of deleted assets")
+    from . import media_io
     cleanup_pending = []
     for _original, quarantine in outcome.pop("_staged"):
         try:
-            quarantine.unlink(missing_ok=True)
-            manifest = quarantine.parent / 'restore.json'
-            if quarantine.name == 'content' and manifest.is_file():
-                manifest.unlink()
-                quarantine.parent.rmdir()
+            media_io.bounded(media_io.mount_key(quarantine), _drop_quarantine, quarantine,
+                             timeout=media_io.TIMEOUT_SECONDS)
         except OSError as error:
             cleanup_pending.append({
                 "path": str(quarantine), "reason": error.strerror or str(error),
@@ -684,94 +598,291 @@ def _finish_purge(outcome):
             snapshot.unlink(missing_ok=True)
         except OSError:
             pass
-    source_roots = tuple(root for roots in _online_source_roots().values() for root in roots)
+    parents = outcome.pop("_parents")
     removed_directories: set[Path] = set()
-    for parent in outcome.pop("_parents"):
-        removed_directories.update(_remove_empty_ancestors(parent, source_roots))
+    if parents:
+        source_roots = tuple(root for roots in _online_source_roots(_bounded_online if bounded else None).values()
+                             for root in roots)
+        removed_directories.update(_remove_empty_ancestors_bounded(parents, source_roots))
     outcome["cleanup_pending"] = cleanup_pending
     outcome["empty_dirs_removed"] = len(removed_directories)
     return outcome
 
 
-def purge_assets(connection, rows, *, missing_only: bool = False):
-    """Quarantine media, delete ledger rows, and leave final removal to the caller.
+def _drop_quarantine(quarantine) -> None:
+    quarantine.unlink(missing_ok=True)
+    manifest = quarantine.parent / 'restore.json'
+    if quarantine.name == 'content' and manifest.is_file():
+        manifest.unlink()
+        quarantine.parent.rmdir()
 
-    Renaming beside the source is reversible and stays on the same filesystem. The
-    caller restores the quarantined names if commit fails, then permanently removes
-    them only after the SQLite transaction has committed.
+
+def _purge_media_path(row, online_roots: dict[str, tuple[Path, ...]], *,
+                      missing_only: bool = False, online=root_online) -> Path:
+    """核对永久删除目标的路径映射和来源可读性，失败时拒绝删除。
+
+    `missing_only` 只删账本行：媒体目录已从设置里移除时，这一行不在任何来源根下，
+    所在的盘可读就交给调用方 `stat`，文件确实不在才删。要删媒体文件的仍只认在线来源根。
+    `online(root)` 判断来源根此刻是否可读。
+    """
+    media = row["path"]
+    from .smb_media import resolve
+    if remote := resolve(media):
+        return remote
+    translated = translate_ledger_path(media)
+    if is_unmapped(translated):
+        raise UserOSError("errors.webBatch.pathUnmapped")
+    if PureWindowsPath(str(media)).drive:
+        location = row["location"] if "location" in row.keys() else None
+        if any(within_root(translated, root) and online(root)
+               for root in online_roots.get(location, ())):
+            return translated
+        if missing_only and not _inside_declared_root(translated) and online(Path(translated.anchor)):
+            return translated
+        raise UserOSError("errors.webBatch.storageOffline")
+    return translated
+
+
+def _inside_declared_root(path: Path) -> bool:
+    """路径是否落在设置里任一来源根下，包括此刻离线的根。SMB 根下的行由 `resolve` 先接走。"""
+    from .smb_media import resolve
+    return any(within_root(path, translate_ledger_path(declaration))
+               for declarations in LOCATION_ROOT_DECLARATIONS.values()
+               for declaration in declarations if resolve(declaration) is None)
+
+
+def purge_assets(connection, rows, *, missing_only: bool = False):
+    """删除媒体和账本行，调用方提交后清理隔离文件：`stage_purge` 加 `commit_purge`。
+
+    服务里的删除不走这里：先在写事务外 `stage_purge`，再开事务 `commit_purge`，网盘上逐个
+    stat、改名不占着写锁（`_purge_outside_lock`）。
+    """
+    outcome = stage_purge(rows, missing_only=missing_only)
+    try:
+        commit_purge(connection, outcome)
+    except BaseException:
+        _restore_staged_media(outcome["_staged"])
+        raise
+    return outcome
+
+
+def _blocked(asset_id, path, error: OSError | None = None, *, code: str | None = None) -> dict:
+    """删不掉的一条：`reason` 是 zh-CN 原文；带 code 的原因另给 `reason_code` 与 `reason_params`，
+    界面按它取译文。系统报的错（权限、占用）只有原文。"""
+    item = {"id": asset_id, "path": path}
+    if code is not None:
+        return {**item, "reason": interface_text.text(f"server:{code}"), "reason_code": code, "reason_params": {}}
+    if isinstance(error, UserFacingError):
+        return {**item, "reason": error.message, "reason_code": error.code, "reason_params": dict(error.params)}
+    return {**item, "reason": error.strerror or str(error)}
+
+
+def stage_purge(rows, *, missing_only: bool = False, deferred_direct: list | None = None) -> dict:
+    """在写事务外处理媒体文件：核对路径与来源、stat、同目录隔离。
+
+    本地文件同目录隔离，账本事务失败时恢复。rclone FUSE 直接删除，避免远端改名
+    触发复制；账本事务失败时保留记录供重试，已经删除的远端媒体无法恢复。先删文件再删行
+    的次序不变（`peach-ledger-write`「删除」）。
+
+    网盘上每次 stat 和改名都是网络往返，一批几百个能走上几分钟；放在写事务里，期间播放
+    计数、评分等所有写入都排在后面。这一步不碰账本，`commit_purge` 在事务里复核后再删行。
 
     ``missing_only`` 删的只是账本行：文件还在（或答不上在不在）的行进 ``blocked``。
+    提供 ``deferred_direct`` 时，调用方完成最终复核与备份后再处理必须直接删除的行。
     """
-    purged, blocked, staged, snapshots, parents = [], [], [], [], []
+    if missing_only:
+        return _stage_missing_rows(rows)
+    from . import media_io
+    checked: dict[str, bool] = {}
+
+    def online(root) -> bool:
+        key = str(root)
+        if key not in checked:
+            checked[key] = _online_within_deadline(root)
+        return checked[key]
+    items, blocked = [], []
+    online_roots = None
     for row in rows:
         media = row["path"]
-        if media and missing_only:
-            try:
-                present = translate_ledger_path(media).exists()
-                reason = "文件仍在盘上"
-            except OSError as error:
-                present, reason = True, error.strerror or str(error)
-            if present:
-                blocked.append({"id": row["id"], "path": media, "reason": reason})
-                continue
-        elif media:
-            original = Path(media)
-            try:
-                if original.exists() and not original.is_file():
-                    raise OSError("not a regular file")
-                if original.is_file():
-                    quarantine = _quarantine_media(original, location=row['location'] if 'location' in row.keys() else None)
-                    staged.append((original, quarantine))
-            except OSError as error:
-                blocked.append({"id": row["id"], "path": media,
-                                "reason": error.strerror or str(error)})
-                continue
-        snapshot = row["snapshot_path"]
-        if snapshot:
-            snapshots.append(Path(snapshot))
+        translated = None
         if media:
-            parents.append(Path(media).parent)
-        purged.append(row["id"])
+            try:
+                if online_roots is None and PureWindowsPath(str(media)).drive:
+                    online_roots = _online_source_roots(online)
+                translated = _purge_media_path(row, online_roots or {}, online=online)
+            except OSError as error:
+                blocked.append(_blocked(row["id"], media, error))
+                continue
+        media_stat = None
+        if media:
+            try:
+                media_stat = media_io.bounded(media_io.mount_key(translated), translated.stat)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                blocked.append(_blocked(row["id"], media, error))
+                continue
+        staged = None
+        if media:
+            original = translated
+            key = media_io.mount_key(original)
+            try:
+                if media_stat is not None and not stat.S_ISREG(media_stat.st_mode):
+                    raise OSError("not a regular file")
+                if media_stat is not None:
+                    if _is_rclone_mount(original):
+                        if deferred_direct is not None:
+                            deferred_direct.append(row)
+                            continue
+                        # 删了就收不回来：过了期限才删成的，这一行留着，资源同步下次按已消失处理。
+                        _changed_within_deadline(key, original.unlink, None)
+                    else:
+                        location = row['location'] if 'location' in row.keys() else None
+                        # 撤回可能在循环走到后面几行时才跑：路径要绑定在这一行上。
+                        quarantine = _changed_within_deadline(
+                            key, partial(_quarantine_media, original, location=location),
+                            partial(_restore_one, original))
+                        staged = (original, quarantine)
+            except OSError as error:
+                blocked.append(_blocked(row["id"], media, error))
+                continue
+        items.append(_purge_item(row, translated, staged))
+    return _staged_outcome(items, blocked)
+
+
+def _purge_item(row, translated, staged=None) -> dict:
+    snapshot = row["snapshot_path"]
+    return {"id": row["id"], "path": row["path"], "staged": staged,
+            "snapshot": Path(snapshot) if snapshot else None,
+            "parent": translated.parent if row["path"] else None}
+
+
+def _staged_outcome(items, blocked) -> dict:
+    return {"purged": 0, "blocked": blocked, "_items": items,
+            "_staged": [item["staged"] for item in items if item["staged"]],
+            "_returned": [], "_snapshots": [], "_parents": [], "_ids": [], "_codes": []}
+
+
+def _online_within_deadline(root) -> bool:
+    """根目录此刻可读：本进程里带期限地问（`media_io.bounded`），卡住超过期限算不在线。"""
+    from . import media_io
     try:
-        if purged:
-            marks = ",".join("?" * len(purged))
-            connection.execute(
-                f"UPDATE playlist SET current_asset_id=NULL WHERE current_asset_id IN ({marks})",
-                purged,
-            )
-            connection.execute(
-                f"UPDATE playlist SET source_seed_asset_id=NULL WHERE source_seed_asset_id IN ({marks})",
-                purged,
-            )
-            for table in ASSET_REFERENCE_TABLES:
-                connection.execute(f"DELETE FROM {table} WHERE asset_id IN ({marks})", purged)
-            connection.execute(f"DELETE FROM asset WHERE id IN ({marks})", purged)
-    except BaseException:
-        _restore_staged_media(staged)
-        raise
-    return {
-        "purged": len(purged), "blocked": blocked,
-        "_staged": staged, "_snapshots": snapshots, "_parents": parents,
-    }
+        return bool(media_io.bounded(media_io.mount_key(root),
+                                     lambda: root.is_dir() and root_online(root)))
+    except OSError:
+        return False
+
+
+def _bounded_online(root) -> bool:
+    """在可终止的读取子进程里确认根目录可读；卡住超过期限算不在线。"""
+    from . import media_io
+    try:
+        return bool(media_io.root_online(root))
+    except OSError:
+        return False
+
+
+def _stage_missing_rows(rows) -> dict:
+    """只删账本行的那一批：文件还在、答不上在不在、或问的途中来源掉线的行进 ``blocked``。
+
+    这一批多半来自资源同步的执行，路径都在网盘上。来源在线与文件在不在都交给可终止的读取
+    子进程问（`media_io`）：网盘卡住时只是这几行删不了，整趟照常完成。文件在不在一批一起问，
+    问前问后各确认一次来源在线：问的途中掉线的盘，答的「不在」不作数。
+    """
+    from . import media_io
+    from .smb_media import SmbResource
+    checked: dict[str, bool] = {}
+
+    def online(root) -> bool:
+        key = str(root)
+        if key not in checked:
+            checked[key] = _bounded_online(root)
+        return checked[key]
+    items, blocked, asking = [], [], []
+    online_roots = None
+    for row in rows:
+        media = row["path"]
+        if not media:
+            items.append(_purge_item(row, None))
+            continue
+        try:
+            if online_roots is None and PureWindowsPath(str(media)).drive:
+                online_roots = _online_source_roots(online)
+            asking.append((row, _purge_media_path(row, online_roots or {}, missing_only=True, online=online)))
+        except OSError as error:
+            blocked.append(_blocked(row["id"], media, error))
+    answers = media_io.paths_present([translated for _row, translated in asking]) if asking else []
+    checked.clear()
+    for (row, translated), answer in zip(asking, answers):
+        media = row["path"]
+        if answer is True:
+            blocked.append(_blocked(row["id"], media, code="labels.webBatch.stillOnDisk"))
+        elif answer is None:
+            blocked.append(_blocked(row["id"], media, CodedTimeoutError(
+                errno.ETIMEDOUT, "errors.mediaIo.readTimedOut", filename=str(translated))))
+        elif not isinstance(translated, SmbResource) and not _purge_root_online(row, translated, online):
+            blocked.append(_blocked(row["id"], media, UserOSError("errors.webBatch.storageOffline")))
+        else:
+            items.append(_purge_item(row, translated))
+    return _staged_outcome(items, blocked)
+
+
+def _purge_root_online(row, translated: Path, online) -> bool:
+    """这一行所在的来源根（或来源外那一行所在的盘）此刻还在不在线。"""
+    location = row["location"] if "location" in row.keys() else None
+    for declaration in LOCATION_ROOT_DECLARATIONS.get(location, ()):
+        root = translate_ledger_path(declaration)
+        if within_root(translated, root):
+            return online(root)
+    return online(Path(translated.anchor))
+
+
+def commit_purge(connection, outcome: dict, *, eligible=None) -> None:
+    """在写事务里删 `stage_purge` 处理过的行；先复核每一行。
+
+    隔离与删行之间不再持锁，这段时间里行可能被改：还原出回收站、换了路径、已被别处删掉。
+    `eligible(row)` 是调用方的删除条件（`row` 带 `id,path,disposal,code`），路径必须和隔离
+    时一致。复核不过的行不删，进 `blocked`，它的隔离文件留到提交后由 `_finish_purge` 放回原处。
+    异常时不改 `outcome`，调用方按 `_staged` 恢复全部隔离文件。
+    """
+    items = outcome["_items"]
+    current = {}
+    if items:
+        marks = ",".join("?" * len(items))
+        current = {row["id"]: row for row in connection.execute(
+            f"SELECT id,path,disposal,code FROM asset WHERE id IN ({marks})",
+            [item["id"] for item in items])}
+    kept, returned = [], []
+    for item in items:
+        row = current.get(item["id"])
+        if row is not None and row["path"] == item["path"] and (eligible is None or eligible(row)):
+            kept.append(item)
+        else:
+            returned.append(item)
+    purged = [item["id"] for item in kept]
+    delete_asset_rows(connection, purged)
+    outcome["blocked"].extend(_blocked(item["id"], item["path"], code="labels.webBatch.changedDuringDelete")
+                              for item in returned)
+    outcome.update(
+        purged=len(purged), _ids=purged,
+        _codes=[(item["id"], current[item["id"]]["code"]) for item in kept],
+        _staged=[item["staged"] for item in kept if item["staged"]],
+        _returned=[item["staged"] for item in returned if item["staged"]],
+        _snapshots=[item["snapshot"] for item in kept if item["snapshot"]],
+        _parents=[item["parent"] for item in kept if item["parent"]],
+    )
 
 
 def w_empty_trash(contract: WebContract):
     """永久清空回收站：只处理 disposal='trash' 的资产，其余一律不碰。"""
     contract.cache_bust()
-    outcome = None
-    try:
-        with contract.write_transaction() as connection:
-            rows = connection.execute(
-                "SELECT id,location,path,snapshot_path FROM asset WHERE disposal='trash'",
-            ).fetchall()
-            outcome = purge_assets(connection, rows)
-    except BaseException:
-        if outcome is not None:
-            _restore_staged_media(outcome["_staged"])
-        raise
-    result = {"ok": True, "operation": "empty-trash", **_finish_purge(outcome)}
-    result.update(clean_resource_orphans(contract))
-    return result
+    with contract.read_connection() as connection:
+        rows = [row for row in connection.execute(
+            "SELECT id,location,path,snapshot_path FROM asset WHERE disposal='trash'",
+        ) if not file_browser_trash_path(row['path'])]
+    # 这期间被还原出回收站的，事务里复核时留下，文件放回原处。
+    outcome = _purge_outside_lock(contract, rows, eligible=lambda row: row["disposal"] == "trash")
+    return _purge_receipt(contract, outcome, operation="empty-trash")
 
 
 def _batch_region_value(body) -> str | None:
@@ -796,6 +907,11 @@ def _reject_ineligible_targets(operation: str, rows) -> None:
     """选中集合与操作对不上就拒绝整批，不做部分生效。"""
     if operation in {"restore", "delete"} and any(row["disposal"] not in DISPOSED for row in rows):
         raise ValueError("restore/delete is only allowed for recycle-bin or vanished assets")
+    if operation in {"restore", "delete"} and any(file_browser_trash_path(row['path']) for row in rows):
+        raise UserValueError('api.fileBrowser.restoreInBrowser')
+    # 正在永久删除的那几部文件可能已经删了，还原只会留下空行。
+    if operation == "restore" and being_purged(row["id"] for row in rows):
+        raise UserValueError("errors.webBatch.purgingCannotRestore")
     # 已消失的行文件不在盘上：进回收站再还原就成了在库，只能在孤儿记录里接回或彻底删除。
     if operation == "dispose" and any(row["disposal"] == VANISHED for row in rows):
         raise ValueError("vanished assets cannot be moved to the recycle bin")
@@ -803,6 +919,27 @@ def _reject_ineligible_targets(operation: str, rows) -> None:
             row["location"] not in SCANNABLE_LOCATIONS
             or row["disposal"] is not None for row in rows):
         raise ValueError("junk decisions are only allowed for active physical assets")
+    if operation in {"keep-duplicates", "reconsider-duplicates"} and (
+            len(rows) < 2 or any(row["disposal"] is not None for row in rows)):
+        raise ValueError("duplicate decisions need a whole group of active assets")
+
+
+def _batch_duplicate_groups(body) -> list[list[int]] | None:
+    """「都保留」与「取消保留」一次带几组时的 `groups`：每组至少两份，组间不重叠。"""
+    raw = body.get("groups")
+    if raw is None:
+        return None
+    if body.get("operation") not in {"keep-duplicates", "reconsider-duplicates"}:
+        raise ValueError("groups only apply to duplicate decisions")
+    if not isinstance(raw, list) or not raw or any(not isinstance(group, list) for group in raw):
+        raise TypeError("groups must be a list of id lists")
+    groups = [list(dict.fromkeys(int(item) for item in group)) for group in raw]
+    seen: set[int] = set()
+    for group in groups:
+        if len(group) < 2 or seen & set(group):
+            raise ValueError("duplicate decisions need a whole group of active assets")
+        seen.update(group)
+    return groups
 
 
 def _batch_disposal_reason(body):
@@ -813,6 +950,95 @@ def _batch_disposal_reason(body):
     if reason not in (None, "manual", "junk", "duplicate", "missing"):
         raise ValueError("unsupported disposal reason")
     return reason
+
+
+#: 批量「喜欢」「看过」「稍后看」的撤回：按那一批写入前交回的原值写回去。
+REVERTS = frozenset({"revert-like", "revert-seen", "revert-later"})
+
+
+def _batch_previous(body, ids) -> dict[int, object]:
+    """撤回时带回来的原值，键是资产 id；只认这一批里的 id。"""
+    raw = body.get("previous")
+    if not isinstance(raw, dict):
+        raise TypeError("previous must map asset ids to their earlier values")
+    wanted = set(ids)
+    previous = {int(key): value for key, value in raw.items()}
+    if set(previous) - wanted:
+        raise ValueError("previous lists assets outside this batch")
+    return previous
+
+
+def _snapshot_marks(connection, operation, ids) -> dict:
+    """写入前记下原值，回执交给前端，撤销时原样带回来。"""
+    marks = ",".join("?" * len(ids))
+    if operation == "like":
+        rows = dict(connection.execute(
+            f"SELECT asset_id,liked FROM asset_preference WHERE profile_id=? AND asset_id IN ({marks})",
+            [DEFAULT_PROFILE_ID, *ids]).fetchall())
+        return {"previous": {str(i): rows.get(i) for i in ids}}
+    if operation == "seen":
+        rows = dict(connection.execute(
+            f"SELECT id,feedback FROM asset WHERE id IN ({marks})", ids).fetchall())
+        return {"previous": {str(i): rows.get(i) for i in ids}}
+    if operation == "later":
+        queued = {row[0] for row in connection.execute(
+            f"SELECT asset_id FROM watch_queue WHERE profile_id=? AND asset_id IN ({marks})",
+            [DEFAULT_PROFILE_ID, *ids])}
+        return {"previous": {str(i): i in queued for i in ids}}
+    return {}
+
+
+def _write_revert(connection, operation, previous: dict[int, object]) -> None:
+    """把「喜欢」「看过」「稍后看」写回那一批之前的样子。"""
+    if operation == "revert-like":
+        for asset_id, liked in previous.items():
+            if liked is None:
+                connection.execute("DELETE FROM asset_preference WHERE profile_id=? AND asset_id=?",
+                                   (DEFAULT_PROFILE_ID, asset_id))
+            else:
+                connection.execute(
+                    "UPDATE asset_preference SET liked=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                    "WHERE profile_id=? AND asset_id=?", (1 if liked else 0, DEFAULT_PROFILE_ID, asset_id))
+    elif operation == "revert-seen":
+        for asset_id, feedback in previous.items():
+            if feedback not in (None, "seen", "dislike"):
+                raise ValueError("unsupported feedback value")
+            connection.execute("UPDATE asset SET feedback=? WHERE id=?", (feedback, asset_id))
+    else:
+        dropped = [asset_id for asset_id, queued in previous.items() if not queued]
+        connection.executemany("DELETE FROM watch_queue WHERE profile_id=? AND asset_id=?",
+                               [(DEFAULT_PROFILE_ID, asset_id) for asset_id in dropped])
+
+
+#: 只在 `review_decision` 里记一笔或撤一笔、不碰 asset 行的几种批量操作。
+REVIEW_MARKS = frozenset({"dismiss-junk", "reconsider-junk", "keep-duplicates", "reconsider-duplicates"})
+
+
+def _write_review_mark(connection, operation, ids, now, groups=None):
+    """「不是垃圾」按文件一条；「都保留」按整组一条，键随组员走。`groups` 是一次带上的几组。"""
+    groups = groups or [ids]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    upsert = ("INSERT INTO review_decision(category,item_key,status,note,updated_at) "
+              "VALUES(?,?,'rejected',?,?) ON CONFLICT(category,item_key) DO UPDATE SET "
+              "status='rejected',note=excluded.note,updated_at=excluded.updated_at")
+    remove = "DELETE FROM review_decision WHERE category=? AND item_key=?"
+    if operation == "dismiss-junk":
+        connection.executemany(upsert, [("junk_file", str(i), NOT_JUNK_NOTE, stamp) for i in ids])
+    elif operation == "reconsider-junk":
+        connection.executemany(remove, [("junk_file", str(i)) for i in ids])
+    elif operation == "keep-duplicates":
+        connection.executemany(upsert, [(DUPLICATE_KEEP_CATEGORY, duplicate_group_key(group), KEEP_DUPLICATES_NOTE, stamp)
+                                        for group in groups])
+    else:
+        # 取消保留：这组此刻是靠哪几条记录藏起来的（包含全部当前组员），就撤哪几条。
+        keys = [row[0] for row in connection.execute(
+            "SELECT item_key FROM review_decision WHERE category=?", (DUPLICATE_KEEP_CATEGORY,))]
+        doomed = {duplicate_group_key(group) for group in groups}
+        for key in keys:
+            record = _kept_member_sets([key])
+            if record and any(frozenset(group) <= record[0] for group in groups):
+                doomed.add(key)
+        connection.executemany(remove, [(DUPLICATE_KEEP_CATEGORY, key) for key in sorted(doomed)])
 
 
 def _write_batch_state(connection, rows, operation, now, disposal_reason):
@@ -835,20 +1061,24 @@ def _write_batch_state(connection, rows, operation, now, disposal_reason):
     return {}
 
 
-def w_batch(contract: WebContract, body):
-    """Apply one explicit, reversible marker to a bounded selected set."""
-    raw_ids = body.get("ids")
+def w_batch(contract: WebContract, body, *, limit: int | None = 200):
+    """Apply one explicit, reversible marker to a bounded selected set.
+
+    `limit` 是页面多选一次能交上来的上限；服务端按筛选整批处理的入口（`w_ads_dispose_all`）传 `None`，
+    整批在一个事务里写完。"""
+    groups = _batch_duplicate_groups(body)
+    raw_ids = [asset_id for group in groups for asset_id in group] if groups else body.get("ids")
     if not isinstance(raw_ids, list):
         raise TypeError("ids must be a list")
     ids = list(dict.fromkeys(int(item) for item in raw_ids))
-    if not ids or len(ids) > 200:
+    if not ids or (limit is not None and len(ids) > limit):
         raise ValueError("batch requires 1 to 200 assets")
     operation = body.get("operation")
     if operation not in {
-        "like", "seen", "later", "dispose", "restore", "delete",
-        "dismiss-junk", "reconsider-junk", "region",
+        "like", "seen", "later", "dispose", "restore", "delete", "region", *REVIEW_MARKS, *REVERTS,
     }:
         raise ValueError("unsupported batch operation")
+    previous = _batch_previous(body, ids) if operation in REVERTS else None
     # 产地的取值在这里就要认出来，别等到写库那一步才发现拼错了。
     region_value = _batch_region_value(body) if operation == "region" else None
     disposal_reason = _batch_disposal_reason(body)
@@ -860,72 +1090,95 @@ def w_batch(contract: WebContract, body):
     # 删了多少、有没有半路失败」只有这条记录答得出。不声明互斥——两批不同的资产
     # 各改各的，互斥只会把正常的连续操作挡住。
     run = contract.task_runs.start("batch", trigger="manual", total=len(ids),
-                                   label=BATCH_LABELS.get(operation, operation))
+                                   **batch_progress(operation))
     handle = TaskRunHandle(contract.task_runs, run.id if run else None)
+    from .task_control import bind, Cancelled
     try:
-        with contract.write_transaction() as connection:
-            found = connection.execute(
-                f"SELECT id,path,snapshot_path,disposal,disposal_reason,location FROM asset WHERE id IN ({marks})", ids,
-            ).fetchall()
-            valid_ids = [row["id"] for row in found]
-            if not valid_ids:
-                raise ValueError("assets not found")
-            _reject_ineligible_targets(operation, found)
-            now = time.time()
-            if operation in {"restore", "seen", "dispose"}:
-                state_receipt = _write_batch_state(connection, found, operation, now, disposal_reason)
-            elif operation == "delete":
-                # 已消失的行文件本来就不在了，只删账本行；文件又回到盘上的那几条留着，
-                # 下一轮扫描会把它们接回在库。选中里有一条已消失的，整批都按这条口径删。
-                purge_outcome = purge_assets(
-                    connection, found, missing_only=any(row["disposal"] == VANISHED for row in found))
-            elif operation == "dismiss-junk":
-                connection.executemany(
-                    "INSERT INTO review_decision(category,item_key,status,note,updated_at) "
-                    "VALUES('junk_file',?,'rejected','用户确认不是垃圾',?) "
-                    "ON CONFLICT(category,item_key) DO UPDATE SET "
-                    "status='rejected',note=excluded.note,updated_at=excluded.updated_at",
-                    [(str(asset_id), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)))
-                     for asset_id in valid_ids],
-                )
-            elif operation == "reconsider-junk":
-                connection.executemany(
-                    "DELETE FROM review_decision WHERE category='junk_file' AND item_key=?",
-                    [(str(asset_id),) for asset_id in valid_ids],
-                )
-            elif operation == "region":
-                # 走 `write_owned_fields` 而不是直接 UPDATE：产地是真相字段，用户这一
-                # 笔要压得住后面每一轮刮削与推断，归属列是它唯一的凭据。
-                write_owned_fields(connection, valid_ids,
-                                   {"region": region_value}, USER_MANUAL)
-            elif operation == "later":
-                connection.executemany(
-                    "INSERT OR IGNORE INTO watch_queue(profile_id,asset_id,added_at,source) "
-                    f"VALUES('{DEFAULT_PROFILE_ID}',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'web-batch')",
-                    [(asset_id,) for asset_id in valid_ids],
-                )
-            else:
-                connection.executemany(
-                    "INSERT INTO asset_preference(profile_id,asset_id,liked,reason,source,updated_at) "
-                    f"VALUES('{DEFAULT_PROFILE_ID}',?,1,'','web-batch',strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
-                    "ON CONFLICT(profile_id,asset_id) DO UPDATE SET liked=1,source='web-batch',"
-                    "updated_at=excluded.updated_at",
-                    [(asset_id,) for asset_id in valid_ids],
-                )
-    except BaseException as error:
-        if purge_outcome is not None:
-            _restore_staged_media(purge_outcome["_staged"])
-        handle.finish("failed", error=f"{type(error).__name__}: {error}")
+        with bind(contract.task_runs, handle.run_id):
+            try:
+                if operation == "delete":
+                    purge_outcome, valid_ids = _batch_purge(contract, ids)
+                else:
+                    with contract.write_transaction() as connection:
+                        found = connection.execute(
+                            f"SELECT id,path,snapshot_path,disposal,disposal_reason,location FROM asset WHERE id IN ({marks})", ids,
+                        ).fetchall()
+                        valid_ids = [row["id"] for row in found]
+                        if not valid_ids:
+                            raise ValueError("assets not found")
+                        _reject_ineligible_targets(operation, found)
+                        if groups and operation in REVIEW_MARKS and len(valid_ids) != len(ids):
+                            raise ValueError("duplicate decisions need a whole group of active assets")
+                        state_receipt = _write_batch_operation(
+                            connection, operation, found, valid_ids,
+                            groups=groups, previous=previous,
+                            region_value=region_value, disposal_reason=disposal_reason,
+                        )
+            except BaseException as error:
+                handle.finish("cancelled" if isinstance(error, Cancelled) else "failed",
+                              error="" if isinstance(error, Cancelled) else f"{type(error).__name__}: {error}")
+                raise
+            if purge_outcome is not None:
+                result = _purge_receipt(contract, purge_outcome, operation=operation)
+                handle.finish("succeeded", summary={"operation": operation,
+                                                    "changed": len(valid_ids)})
+                return result
+            handle.finish("succeeded", summary={"operation": operation,
+                                                "changed": len(valid_ids)})
+            return {"ok": True, "operation": operation, "changed": len(valid_ids), **state_receipt}
+    except Cancelled:
+        handle.finish('cancelled', summary={'cancelled_by_user': True})
         raise
-    if purge_outcome is not None:
-        result = {"ok": True, "operation": operation, **_finish_purge(purge_outcome)}
-        result.update(clean_resource_orphans(contract))
-        handle.finish("succeeded", summary={"operation": operation,
-                                            "changed": len(valid_ids)})
-        return result
-    handle.finish("succeeded", summary={"operation": operation,
-                                        "changed": len(valid_ids)})
-    return {"ok": True, "operation": operation, "changed": len(valid_ids), **state_receipt}
+
+
+def _write_batch_operation(connection, operation: str, found, valid_ids: list[int], *,
+                           groups, previous, region_value, disposal_reason) -> dict:
+    """在写事务里按操作写入选中的行，返回撤销要用的状态回执。"""
+    now = time.time()
+    state_receipt = _snapshot_marks(connection, operation, valid_ids)
+    if operation in REVERTS:
+        _write_revert(connection, operation, previous)
+    elif operation in {"restore", "seen", "dispose"}:
+        state_receipt.update(_write_batch_state(connection, found, operation, now, disposal_reason))
+    elif operation in REVIEW_MARKS:
+        _write_review_mark(connection, operation, valid_ids, now, groups)
+    elif operation == "region":
+        # 走 `write_owned_fields` 而不是直接 UPDATE：产地是真相字段，用户这一
+        # 笔要压得住后面每一轮刮削与推断，归属列是它唯一的凭据。
+        write_owned_fields(connection, valid_ids, {"region": region_value}, USER_MANUAL)
+    elif operation == "later":
+        connection.executemany(
+            "INSERT OR IGNORE INTO watch_queue(profile_id,asset_id,added_at,source) "
+            f"VALUES('{DEFAULT_PROFILE_ID}',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'web-batch')",
+            [(asset_id,) for asset_id in valid_ids],
+        )
+    else:
+        connection.executemany(
+            "INSERT INTO asset_preference(profile_id,asset_id,liked,reason,source,updated_at) "
+            f"VALUES('{DEFAULT_PROFILE_ID}',?,1,'','web-batch',strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
+            "ON CONFLICT(profile_id,asset_id) DO UPDATE SET liked=1,source='web-batch',"
+            "updated_at=excluded.updated_at",
+            [(asset_id,) for asset_id in valid_ids],
+        )
+    return state_receipt
+
+
+def _batch_purge(contract: WebContract, ids: list[int]):
+    """批量永久删除：选中的行先读出来，网盘操作在写事务外做，事务里复核仍在回收站或已消失。"""
+    marks = ",".join("?" * len(ids))
+    with contract.read_connection() as connection:
+        found = connection.execute(
+            f"SELECT id,path,snapshot_path,disposal,disposal_reason,location FROM asset WHERE id IN ({marks})", ids,
+        ).fetchall()
+    valid_ids = [row["id"] for row in found]
+    if not valid_ids:
+        raise ValueError("assets not found")
+    _reject_ineligible_targets("delete", found)
+    # 已消失的行文件本来就不在了，只删账本行；文件又回到盘上的那几条留着，
+    # 下一轮扫描会把它们接回在库。选中里有一条已消失的，整批都按这条口径删。
+    outcome = _purge_outside_lock(contract, found, missing_only=any(row["disposal"] == VANISHED for row in found),
+                                  eligible=lambda row: row["disposal"] in DISPOSED)
+    return outcome, valid_ids
 
 
 def _add_large_short_copy_cluster(items: list[dict], clusters: list[list[dict]]):
@@ -985,16 +1238,53 @@ def _duplicate_groups(grouped: dict[str, list[dict]]):
     return groups
 
 
+#: 重复项分组读的账本表。整库十万条视频逐条判番号、按时长聚簇要一两秒，页面每翻一页、每次
+#: 轮询都重来一遍；声明后只在这两张表变了才重算，后台任务的提交先回上一份（ADR-0146）。
+DUPLICATE_TABLES = ("asset", "review_decision")
+
+
 def q_duplicates(contract: WebContract, args):
-    """按番号 + 时长找真重复，也收同番号的大体积短版本。"""
+    """按番号 + 时长找真重复，也收同番号的大体积短版本。`view=kept` 列标过「都保留」的组。"""
     limit = min(max(int(args.get("limit", "60")), 1), 300)
     offset = max(int(args.get("offset", "0")), 0)
+    pending, kept = contract.cached_until_changed(
+        "duplicate-groups", lambda: _duplicate_listing(contract), tables=DUPLICATE_TABLES)
+    groups = kept if args.get("view") == "kept" else pending
+    # 按番号或文件名找一组：任一份文件命中，整组留下；读数跟着筛选后的结果算。
+    needle = str(args.get("q") or "").strip().casefold()
+    if needle:
+        groups = [group for group in groups if any(
+            needle in f"{item.get('code') or ''}\n{item.get('name') or ''}".casefold() for item in group["files"])]
+    window =[{**group, 'files': [dict(item) for item in group['files']]}
+              for group in groups[offset:offset + limit]]
+    for group in window:
+        for item in group['files']:
+            attach_cover_fields(contract, item)
+    return {
+        "total": len(groups),
+        "files": sum(g["count"] for g in groups),
+        "reclaimable": sum(g["reclaimable"] for g in groups),
+        "groups": window,
+        "has_more": offset + limit < len(groups),
+        # 标过「都保留」、当前组员都在保留记录里的组数；待处理那一份的各项不含它们。
+        "kept": len(kept),
+    }
+
+
+def _duplicate_listing(contract: WebContract) -> tuple[list[dict], list[dict]]:
+    """待处理与已保留两份重复组，都按可腾出空间从大到小，各页共用这一份。
+
+    当前组员都在某条保留记录里就算已保留；不在时这组回到待处理，比那条记录多出来的几份标
+    `is_new`，组上记 `new_files`。"""
     with contract.read_connection() as connection:
         rows = connection.execute(
             "SELECT id,code,location,path,name,size,duration,hash,disposal "
             "FROM asset WHERE medium='video' AND code IS NOT NULL AND code<>'' "
             "AND disposal IS NULL"
         ).fetchall()
+        kept_sets = _kept_member_sets(row[0] for row in connection.execute(
+            "SELECT item_key FROM review_decision WHERE category=? AND status='rejected'",
+            (DUPLICATE_KEEP_CATEGORY,)))
 
     grouped: dict[str, list[dict]] = {}
     for row in rows:
@@ -1005,13 +1295,19 @@ def q_duplicates(contract: WebContract, args):
         item["drive"] = str(item.get("path") or "")[:2].upper()
         grouped.setdefault(normalise_code_key(row["code"]), []).append(item)
 
-    groups = _duplicate_groups(grouped)
-    groups.sort(key=lambda g: -g["reclaimable"])
-    window = groups[offset:offset + limit]
-    return {
-        "total": len(groups),
-        "files": sum(g["count"] for g in groups),
-        "reclaimable": sum(g["reclaimable"] for g in groups),
-        "groups": window,
-        "has_more": offset + limit < len(groups),
-    }
+    pending: list[dict] = []
+    kept: list[dict] = []
+    for group in _duplicate_groups(grouped):
+        members = frozenset(int(item["id"]) for item in group["files"])
+        record = _covering_keep(members, kept_sets)
+        if record is not None and members <= record:
+            kept.append(group)
+            continue
+        if record is not None:
+            for item in group["files"]:
+                item["is_new"] = int(item["id"]) not in record
+            group["new_files"] = len(members - record)
+        pending.append(group)
+    pending.sort(key=lambda g: -g["reclaimable"])
+    kept.sort(key=lambda g: -g["reclaimable"])
+    return pending, kept

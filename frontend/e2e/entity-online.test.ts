@@ -39,7 +39,7 @@ describe('创作者在线视图', () => {
         await page.keyboard.press('Escape');
         await page.waitForFunction(() => location.pathname.startsWith('/creators/'));
         await settle(page);
-        assert.equal(await page.locator('[data-entity-state="new"]').getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.locator('[data-entity-state="new"]').getAttribute('aria-checked'), 'true');
         assert.equal(await page.evaluate(() => window.scrollY), scroll);
         const bounds = await layout(page);
         assert.equal(bounds.scrollWidth, bounds.viewportWidth);

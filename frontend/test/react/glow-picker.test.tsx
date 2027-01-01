@@ -53,7 +53,7 @@ async function setup(patch: Partial<GlowSettings['homeGlow']> = {}, accent = 'bl
 }
 
 const pressed = (root: ParentNode, selector: string) =>
-  [...root.querySelectorAll(`${selector}[aria-pressed="true"]`)].map((chip) => chip.getAttribute('aria-label'));
+  [...root.querySelectorAll(`${selector}[aria-checked="true"]`)].map((chip) => chip.getAttribute('aria-label'));
 
 beforeEach(() => {
   localStorage.clear();
@@ -75,7 +75,7 @@ describe('常驻组件', () => {
 describe('两组球', () => {
   it('上面一组是光晕预设，下面一组是十二档强调色，各自按下当前那一档', async () => {
     const { root } = await setup({ preset: 'ash' }, 'teal');
-    const grids = [...root.querySelectorAll('[role="group"]')].map((grid) => grid.getAttribute('aria-label'));
+    const grids = [...root.querySelectorAll('[role="radiogroup"]')].map((grid) => grid.getAttribute('aria-label'));
     expect(grids).toEqual(['光晕', '强调色']);
     expect([...root.querySelectorAll('[data-glow-head]')].map((head) => head.textContent)).toEqual(['光晕重置', '强调色']);
     expect(pressed(root, '[data-glow-preset]')).toEqual(['灰雾']);

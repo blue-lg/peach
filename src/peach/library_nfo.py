@@ -6,6 +6,10 @@ import xml.etree.ElementTree as ET
 
 from .catalog_rules import release_code_from_filename, release_code_from_text, same_release_code
 from .scan import VIDEO
+from .user_messages import UserValueError
+
+
+NFO_PARSER_VERSION = 1
 
 
 def directory_files(directory: Path) -> dict[str, Path]:
@@ -14,6 +18,10 @@ def directory_files(directory: Path) -> dict[str, Path]:
     走 `os.scandir`：Windows 的目录列表自带类型，`is_file()` 不再逐个 stat。网盘挂载上
     一次 stat 就是一趟往返，几百个文件的文件夹用 `iterdir()` 要付几百趟。
     """
+    from .smb_media import SmbResource
+    if isinstance(directory, SmbResource):
+        return {entry.name.casefold(): directory / entry.name for entry in directory.scandir()
+                if not entry.is_dir and not entry.is_symlink}
     with os.scandir(directory) as entries:
         return {entry.name.casefold(): Path(entry.path) for entry in entries if entry.is_file()}
 
@@ -86,17 +94,45 @@ def sidecars(video: Path, files: dict[str, Path] | None = None):
     return SidecarIndex(files).for_video(video)
 
 
+def _nfo_root(raw: bytes):
+    """按原编码解析 XML，仅在解析失败后补全裸 & 的转义。"""
+    # UTF-16 的 & 占两个字节，直接替换单个字节会改变后续字符。
+    if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        document = raw.decode('utf-16')
+    elif raw.startswith((b'<\x00', b' \x00', b'\t\x00', b'\r\x00', b'\n\x00')):
+        document = raw.decode('utf-16-le')
+    elif raw.startswith((b'\x00<', b'\x00 ', b'\x00\t', b'\x00\r', b'\x00\n')):
+        document = raw.decode('utf-16-be')
+    else:
+        document = raw
+    try:
+        return ET.fromstring(document)
+    except ET.ParseError:
+        pattern = (r'(<!\[CDATA\[.*?(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)'
+                   r'|<\?.*?(?:\?>|\Z))'
+                   r'|&(?!(?:amp|lt|gt|apos|quot|#\d+|#x[0-9a-fA-F]+);)')
+        if isinstance(document, str):
+            sanitized = re.sub(pattern, lambda match: match.group(1) or '&amp;',
+                               document, flags=re.DOTALL)
+        else:
+            sanitized = re.sub(pattern.encode('ascii'), lambda match: match.group(1) or b'&amp;',
+                               document, flags=re.DOTALL)
+        return ET.fromstring(sanitized)
+
+
 def read_nfo(path: Path):
     """保留完整原文；拒绝 DTD，并限制 XML 的输入体积。"""
     with path.open('rb') as handle:
         raw = handle.read(1024 * 1024 + 1)
+    from .processing_traffic import record_media_read
+    record_media_read(path, len(raw))
     # XML 的 UTF-16/32 编码包含零字节；声明检查同样覆盖这些编码。
     declarations = raw.replace(b'\x00', b'').upper()
     if len(raw) > 1024 * 1024 or b'<!DOCTYPE' in declarations or b'<!ENTITY' in declarations:
-        raise ValueError('NFO 文件过大或包含实体声明')
-    root = ET.fromstring(raw)
+        raise UserValueError('errors.libraryNfo.tooLargeOrEntities')
+    root = _nfo_root(raw)
     if root.tag not in {'movie', 'episodedetails', 'musicvideo'}:
-        raise ValueError('NFO 不是影片或单集资料')
+        raise UserValueError('errors.libraryNfo.notVideo')
     def text(*keys):
         return next(((root.findtext(key) or '').strip() for key in keys
                      if (root.findtext(key) or '').strip()), '')
@@ -109,7 +145,7 @@ def read_nfo(path: Path):
             identifiers.append(value)
     codes = {code for value in identifiers if (code := release_code_from_text(value or ''))}
     if len(codes) > 1:
-        raise ValueError('NFO 包含多个不同番号')
+        raise UserValueError('errors.libraryNfo.multipleCodes')
     genres = list(dict.fromkeys(node.text.strip() for key in ('genre', 'tag')
                   for node in root.findall(key) if node.text and node.text.strip()))
     payload = dict(id=next(iter(codes), ''), title=text('title', 'localtitle', 'name'),

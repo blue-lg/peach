@@ -5,12 +5,13 @@
  * 862 KB，面板于是显示「— · 0 请求」。HLS 是另一回事，每个分片都是一次独立完成的请求，VHS
  * 自己也报 bandwidth，resource timing 那套口径只对它成立。
  * 渐进源改看缓冲前沿的推进：每秒新推进的秒数 × 平均码率就是字节速率。码率要有文件大小才算得
- * 出来，关注条目的大小由 `/follow-qualities` 回源 HEAD 带回；连上游都不给 content-length 时没有
+ * 出来，关注条目的大小由 `/follow-qualities` 优先读取完整本地缓存，缺少时回源 HEAD；两者都未取得时没有
  * 任何办法把秒换成字节，角标改报还能往前放多久。缓冲吃满后浏览器停拉，增量归零，此时保留上一次
  * 读数而不是跳回 0——那不是速度掉了，是没有在下载。 */
 import { esc, icon, realDuration } from '@peach/legacy/core';
 
 import type { VjsPlayer } from './types';
+import { t } from '../i18n';
 
 export function bufferedAhead(video: HTMLVideoElement): number {
   const at = video.currentTime || 0;
@@ -22,12 +23,18 @@ export function bufferedAhead(video: HTMLVideoElement): number {
 
 /* 缓冲前沿：当前播放位置所在那段缓冲的末端。看的是前沿而不是缓冲区总长——播放时浏览器会驱逐
    播过的部分，总长几乎恒定，拿它当下载量会得出「一直是 0」。 */
-function bufferedFrontier(video: HTMLVideoElement): number {
-  const at = video.currentTime || 0;
-  for (let i = 0; i < video.buffered.length; i++) {
-    if (video.buffered.start(i) <= at + .25 && video.buffered.end(i) >= at) return video.buffered.end(i);
+export function bufferedFrontier(video: HTMLVideoElement): number | null {
+  /* 每读一次 `video.buffered` 都是一份新快照，换源或驱逐时段数会在两次读之间变少，按旧下标取会抛
+     IndexSizeError。先取一份快照再遍历；这一轮读不到就答 null，调用方跳过这一轮。 */
+  const ranges = video.buffered, at = video.currentTime || 0;
+  try {
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= at + .25 && ranges.end(i) >= at) return ranges.end(i);
+    }
+    return ranges.length ? ranges.end(ranges.length - 1) : 0;
+  } catch {
+    return null;
   }
-  return video.buffered.length ? video.buffered.end(video.buffered.length - 1) : 0;
 }
 
 const BUFFER_METER_WINDOW_MS = 3000;
@@ -55,7 +62,9 @@ export function createBufferMeter(bitrate: number): BufferMeter {
     bytes() { return this.bitrate > 0 ? advanced * this.bitrate / 8 : 0 },
     sample(video) {
       if (!video) return bits;
-      const at = performance.now(), frontier = bufferedFrontier(video), ct = video.currentTime || 0;
+      const frontier = bufferedFrontier(video);
+      if (frontier === null) return bits;
+      const at = performance.now(), ct = video.currentTime || 0;
       if (last) {
         const gap = (at - last.at) / 1000;
         /* seek 会把前沿整段挪走，那不是这一秒下载了几十分钟；判据是播放位置自己跳了。 */
@@ -102,9 +111,36 @@ export function playerStatsPlot(samples: number[], kind: 'speed' | 'activity' | 
 /** 统计键、加载速度角标与统计面板。作品详情与关注详情共用这一组；挂载在 Video.js 包住
  *  `<video>` 之前插到它前面，Video.js 一包，`video` 的父级就换成它自己的那层了。 */
 export function playerStatsOverlayHtml(): string {
-  return `<button data-player-stats-button="" id="playerStatsBtn" aria-label="播放统计" title="播放统计" aria-pressed="false" hidden>${icon('chart')}</button>
+  return `<button data-player-stats-button="" id="playerStatsBtn" aria-label="${t('catalog:playerMenu.stats')}" title="${t('catalog:playerMenu.stats')}" aria-pressed="false" hidden>${icon('chart')}</button>
        <div data-player-net="" id="playerNet" role="status" aria-live="polite" hidden></div>
-       <div data-player-stats="" id="playerStats" role="status" hidden></div>`;
+       <div data-player-stats="" id="playerStats" role="region" aria-label="${esc(t('catalog:playerMenu.stats'))}" tabindex="0" hidden>
+         <div data-player-stats-values></div>
+         <section data-player-waterfall aria-labelledby="playerWaterfallHeading">
+           <h3 id="playerWaterfallHeading">${esc(t('catalog:playerStats.requestWaterfall'))}</h3>
+           <div data-player-waterfall-rows></div>
+         </section>
+       </div>`;
+}
+
+export function playerRequestWaterfall(entries: PerformanceResourceTiming[]): string {
+  const recent = entries.filter(entry => Number.isFinite(entry.startTime) && Number.isFinite(entry.duration)
+    && entry.startTime >= 0 && entry.duration >= 0 && new URL(entry.name).origin === location.origin)
+    .sort((left, right) => left.startTime - right.startTime).slice(-8);
+  const start = recent[0]?.startTime;
+  if (start === undefined) return `<p>${esc(t('catalog:playerStats.noCompletedRequests'))}</p>`;
+  const span = Math.max(1, ...recent.map(entry => entry.startTime + entry.duration - start));
+  const millis = (ms: number) => Number(ms.toFixed(1));
+  return `<ol>${recent.map(entry => {
+    const pathname = new URL(entry.name).pathname;
+    const name = pathname.split('/').pop() || pathname;
+    const offset = entry.startTime - start;
+    const status = entry.responseStatus > 0 ? ` · HTTP ${entry.responseStatus}` : '';
+    return `<li>
+      <span title="${esc(pathname)}">${esc(name)}${status}</span>
+      <span data-request-track aria-hidden="true"><i style="inset-inline-start:${100 * offset / span}%;width:${100 * entry.duration / span}%"></i></span>
+      <span>${esc(t('catalog:playerStats.requestTiming', { start: millis(offset), duration: millis(entry.duration) }))}</span>
+    </li>`;
+  }).join('')}</ol>`;
 }
 
 export function streamEntries(id: number, session = ''): PerformanceResourceTiming[] {
@@ -130,7 +166,7 @@ export function playerSpeedBits(player: VjsPlayer | null, id: number, session = 
 }
 
 export function fmtSpeed(bits: number): string {
-  if (!Number.isFinite(bits) || bits <= 0) return '加载中…';
+  if (!Number.isFinite(bits) || bits <= 0) return t('catalog:playerStats.loading');
   const bytes = bits / 8;
   return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB/s` : `${Math.max(1, Math.round(bytes / 1024))} KB/s`;
 }
@@ -139,5 +175,5 @@ export function fmtSpeed(bits: number): string {
  *  ——现在断网还能往前放多久。 */
 export function fmtLoadRate(bits: number, ahead: number): string {
   if (bits > 0) return fmtSpeed(bits);
-  return ahead > 0 ? `已缓冲 ${Math.round(ahead)} 秒` : fmtSpeed(0);
+  return ahead > 0 ? t('catalog:playerStats.buffered', { seconds: Math.round(ahead) }) : fmtSpeed(0);
 }

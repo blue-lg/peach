@@ -37,7 +37,12 @@ jobs:
     needs: workflow-lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # 主线合并提交核对同内容的 PR 运行及其证明制品，需要读取 Actions。
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      base: ${{ steps.plan.outputs.base }}
       matrix: ${{ steps.plan.outputs.matrix }}
       wheel_matrix: ${{ steps.plan.outputs.wheel_matrix }}
       wide: ${{ steps.plan.outputs.wide }}
@@ -47,11 +52,18 @@ jobs:
       vendor: ${{ steps.plan.outputs.vendor }}
       wheel: ${{ steps.plan.outputs.wheel }}
       required_jobs: ${{ steps.plan.outputs.required_jobs }}
+      reused: ${{ steps.plan.outputs.reused }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v10.3.0
+      - name: fork PR 不得用维护者身份提交
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_pr_identity.py --base "$BASE_SHA" --head "$HEAD_SHA"
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -59,8 +71,16 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: uv run --locked --python 3.14 scripts/ci_plan.py --event "$EVENT_NAME" --base "$BASE_SHA"
+      - name: 导出内容与验证计划
+        run: uv run --locked --python 3.14 scripts/ci_test_evidence.py --base '${{ steps.plan.outputs.base }}' --wide '${{ steps.plan.outputs.wide }}' --destination build/ci-proof.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-proof-${{ github.run_attempt }}
+          path: build/ci-proof.json
+          retention-days: 2
 
   frontend-ready:
     name: 前端检查结果
@@ -74,11 +94,12 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           REQUIRED_JOBS: ${{ needs.plan.outputs.required_jobs }}
+          REUSED: ${{ needs.plan.outputs.reused }}
         run: python scripts/ci_plan.py --verify-results --phase frontend
 
   wheel-build:
     needs: [plan, frontend-ready]
-    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' && needs.plan.outputs.wheel == 'true' }}
+    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' && needs.plan.outputs.reused == '' && needs.plan.outputs.wheel == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -86,7 +107,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -128,14 +149,14 @@ jobs:
   python:
     name: ${{ matrix.os }} / Python ${{ matrix.python }} / ${{ matrix.scope }} / ${{ matrix.shard_index }}
     needs: [plan, frontend-ready]
-    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' }}
+    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' && needs.plan.outputs.reused == '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+      BASE_SHA: ${{ needs.plan.outputs.base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -144,33 +165,31 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           check-latest: true
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
-      # `web` 与 `packaging` 域里的 tsc、lint、vitest 和浏览器冒烟在 CI 缺前置条件时判失败
-      # （`tests/support/conditions.py`）。`core` 不含这些用例，其余域都要装齐。
+      # checks 只验收文档与仓库契约；运行时域保留完整工具，未知输入使用全量。
       - uses: actions/setup-node@v7
-        if: matrix.scope != 'core'
+        if: matrix.runtime_tools
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: 安装前端依赖
-        if: matrix.scope != 'core'
+        if: matrix.runtime_tools
         run: npm --prefix frontend ci
       # 抽帧与 AV1 软件解码回归在两端执行；浏览器冒烟的 Chrome 仅在 Windows 装配。
       - name: 安装固定版本 FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
-        if: runner.os == 'Windows' && matrix.scope != 'core'
+        uses: ./.github/actions/setup-ffmpeg
+        if: runner.os == 'Windows' && matrix.runtime_tools
         with:
-          ffmpeg-version: "9.0.1"
-          github-token: ${{ github.token }}
+          ffmpeg-version: "9.1"
       - name: 安装 macOS FFmpeg
-        if: runner.os == 'macOS' && matrix.scope != 'core'
+        if: runner.os == 'macOS' && matrix.runtime_tools
         run: brew install ffmpeg
       - name: 指定 e2e 用的 Chrome
-        if: runner.os == 'Windows' && matrix.scope != 'core'
+        if: runner.os == 'Windows' && matrix.runtime_tools
         shell: pwsh
         run: |
           $peachChrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
@@ -208,7 +227,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: python-${{ matrix.os }}-${{ matrix.scope }}-${{ matrix.shard_index }}
-          path: build/ci-tests.log
+          path: |
+            build/ci-tests.log
+            build/test-history/*.jsonl
           if-no-files-found: ignore
           retention-days: 14
 
@@ -216,7 +237,7 @@ jobs:
     name: island 产物与前端测试
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.frontend == 'true'
+    if: needs.plan.outputs.reused == '' && needs.plan.outputs.frontend == 'true'
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -252,7 +273,7 @@ jobs:
   web-e2e:
     name: 浏览器回归 / ${{ matrix.index }}
     needs: [plan, frontend-ready]
-    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' && needs.plan.outputs.browser == 'true' }}
+    if: ${{ !cancelled() && needs.frontend-ready.result == 'success' && needs.plan.outputs.reused == '' && needs.plan.outputs.browser == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 40
     strategy:
@@ -265,7 +286,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -276,10 +297,9 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - name: 安装固定版本 FFmpeg
-        uses: FedericoCarboni/setup-ffmpeg@v3
+        uses: ./.github/actions/setup-ffmpeg
         with:
-          ffmpeg-version: "9.0.1"
-          github-token: ${{ github.token }}
+          ffmpeg-version: "9.1"
       - name: 指定 e2e 用的 Chrome
         shell: pwsh
         run: |
@@ -295,7 +315,7 @@ jobs:
         shell: pwsh
         run: |
           $peachBrowserFiles = @($env:BROWSER_FILES | ConvertFrom-Json)
-          & .\scripts\test.ps1 -Scope web -Focus $peachBrowserFiles
+          & .\scripts\test.ps1 -Scope web -Focus $peachBrowserFiles -RerunFailures
           if ($LASTEXITCODE -ne 0) { throw '浏览器分片未通过' }
       - name: 保存浏览器测试日志
         if: always()
@@ -307,6 +327,7 @@ jobs:
             build/agent-verification/browser/serve.log
             build/agent-verification/browser/setup-serve.log
             build/agent-verification/browser/network/*.json
+            build/test-history/*.jsonl
           if-no-files-found: ignore
           retention-days: 14
 
@@ -314,7 +335,7 @@ jobs:
     name: 固定前端依赖
     runs-on: ubuntu-latest
     needs: plan
-    if: needs.plan.outputs.vendor == 'true'
+    if: needs.plan.outputs.reused == '' && needs.plan.outputs.vendor == 'true'
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -339,4 +360,5 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           REQUIRED_JOBS: ${{ needs.plan.outputs.required_jobs }}
+          REUSED: ${{ needs.plan.outputs.reused }}
         run: python scripts/ci_plan.py --verify-results

@@ -7,6 +7,7 @@ import {
   avatarFrame, coverAnchor, fitNativeImage, installCardArt, refitNativeImages, settleImage, upgradeCover,
   watchPendingImages,
 } from '../../src/card-art/framing';
+import { coverImage } from '../../src/card-art/markup';
 
 function sized(img: HTMLImageElement, width: number, height: number): HTMLImageElement {
   Object.defineProperty(img, 'naturalWidth', { configurable: true, value: width });
@@ -29,6 +30,18 @@ function mount(html: string): HTMLElement {
 afterEach(() => {
   document.body.replaceChildren();
   vi.useRealTimers();
+});
+
+it('竖版封面仍按手工框显示正封', () => {
+  const html = coverImage({ code: 'PEACH-001', poster_box: {
+    x0: 32, y0: 44, x1: 432, y1: 644, px: [600, 900], method: 'manual',
+  } }, 'big');
+  const host = mount(`<div class="pic">${html}</div>`);
+  const img = sized(host.querySelector('img')!, 600, 900);
+  coverAnchor(img, 3 / 4);
+  expect(img.dataset.frame).toBe('front');
+  expect(img.classList.contains('panel')).toBe(true);
+  expect(img.style.getPropertyValue('--panel-clip')).not.toBe('');
 });
 
 describe('avatarFrame：圆框按人脸放大', () => {
@@ -110,6 +123,20 @@ describe('coverAnchor：封面按自己的宽高比分流', () => {
     const fc2 = cover('/cover?code=FC2-PPV-1', 800, 538);
     coverAnchor(fc2);
     expect(fc2.dataset.frame).toBe('still');
+  });
+
+  it('装好的竖版正封按正封摆，横图的整幅标记、人脸和正封框都不套到它身上', () => {
+    const pair = 'data-cover-front="/cover?front=1&code=START-404" data-cover-whole="/cover?code=START-404"'
+      + ' data-cover-layout="still" data-cx="0.3" data-posterbox="1147 2184 1542 0 2184 1542"';
+    const front = cover('/cover?front=1&code=START-404', 1536, 2184, pair);
+    coverAnchor(front);
+    expect(front.dataset.frame).toBe('front');
+    expect(front.classList.contains('panel')).toBe(false);
+    expect(front.style.getPropertyValue('--cover-x')).toBe('');
+    // 同一元素换回整张横图时，整幅标记照旧生效：不按右缘切。
+    const whole = cover('/cover?code=START-404', 2184, 1542, pair);
+    coverAnchor(whole);
+    expect(whole.dataset.frame).toBe('still');
   });
 
   it('人脸落到可见窗口正中：锚点是 (脸 − 窗口/2) / (1 − 窗口)，夹在 0–100%', () => {
@@ -203,6 +230,22 @@ describe('upgradeCover：派生档不够清楚就换回原件', () => {
     boxOf(sharp, 600, 400);
     upgradeCover(sharp);
     expect(sharp.getAttribute('src')).toBe('/cover?code=B&thumb=1');
+  });
+
+  it('800 那一档不够清楚先换 1600 那一档，版本号留着；模糊底记第一张派生档', () => {
+    const host = mount('<div class="pic"><img class="poster cover" src="/cover?code=A&thumb=2&v=9"></div>');
+    const img = sized(host.querySelector('img')!, 800, 538);
+    boxOf(img, 1000, 672);
+    upgradeCover(img);
+    expect(new URL(img.src).search).toBe('?code=A&thumb=1&v=9');
+    sized(img, 1600, 1076);
+    upgradeCover(img);
+    expect(new URL(img.src).search).toBe('?code=A&thumb=1&v=9');
+    expect(img.dataset.thumbSrc).toContain('/cover?code=A&thumb=2&v=9');
+    const fits = sized(mount('<img class="poster cover" src="/cover?code=B&thumb=2">').querySelector('img')!, 800, 538);
+    boxOf(fits, 333, 224);
+    upgradeCover(fits);
+    expect(fits.getAttribute('src')).toBe('/cover?code=B&thumb=2');
   });
 });
 

@@ -1,76 +1,121 @@
-/* JAV 用户脚本的默认下载渠道与专用令牌。 */
-import { useState } from 'react';
+/* JAV 用户脚本的浏览器配对、默认下载渠道与没搜到资源时是否加入想要。 */
+import { isLocalClient } from '../../core/local-download-clients';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { RiCheckboxBlankCircleFill } from '@remixicon/react';
-import { Button } from '@/components/base/buttons/button';
-import { Input } from '@/components/base/input/input';
+import { SettingsRow } from '@/components/application/settings/settings-rows';
+import { Button, ButtonLink } from '@/components/base/buttons/button';
 import { Select, SelectItem } from '@/components/base/select/select';
+import { Switch } from '@/components/base/switch/switch';
 import { apiGet, apiSend, errorMessage } from '../../api';
-import { LoadingDots } from '../components/loading-dots';
+import { randomId } from '../../core/random-id';
+import { javBrowserSkeleton, rememberShape } from '../../configuration-skeleton';
 import { SourceLabel } from '../components/source-label';
-import { ErrorText, ExternalLink, FieldLabel, Footer, Help, Section, Stack } from './section';
-import { busyProps, useAction } from './use-action';
+import { QueryErrorNote } from '../components/query-error-note';
+import { ErrorText, FieldLabel, Footer, Help, Section, SectionSkeleton, Stack } from './section';
+import { useAction } from './use-action';
+import { UserscriptStatus, userscriptDisplayState } from './userscript-status';
+import { useUserscriptProbe } from './userscript-probe';
+import { t } from '../../i18n';
 
 const URL = '/api/configuration/jav-browser';
 interface State {
-  enabled: boolean; provider: string; available: boolean; token?: string;
+  enabled: boolean; provider: string; available: boolean;
+  active_provider?: string; problems?: string[]; want_on_no_match: boolean;
+  userscript: { version: string; minimum_version: string; install_url: string };
   providers: { key: string; label: string; configured: boolean; target: string }[];
 }
 
-export function JavBrowserSettings({ receipt, refreshKey }: { receipt(message: string): void; refreshKey: string }) {
+export function JavBrowserSettings({ receipt, refreshKey, hasCloud, active }: { receipt(message: string): void; refreshKey: string; hasCloud: boolean; active: boolean }) {
   const query = useQuery({ queryKey: ['jav-browser-settings', refreshKey],
-    queryFn: ({ signal }) => apiGet<State>(URL, signal), refetchOnMount: 'always' });
-  if (query.error) return <ErrorText>{errorMessage(query.error)}</ErrorText>;
-  if (query.isFetching) return <LoadingDots label="正在读取浏览器添加设置" />;
-  return query.data ? <BrowserForm initial={query.data} receipt={receipt} /> : null;
+    queryFn: ({ signal }) => apiGet<State>(URL, signal), enabled: active, refetchOnMount: 'always', refetchOnWindowFocus: 'always' });
+  if (query.error && !query.data) return <QueryErrorNote titleKey="settings:browserAdd.loadFailed" query={query} />;
+  if (query.isFetching && !query.data) return <SectionSkeleton label={t('settings:browserAdd.loading')} html={javBrowserSkeleton} />;
+  return query.data ? <>
+    {query.error ? <QueryErrorNote titleKey="settings:browserAdd.loadFailed" query={query} /> : null}
+    <BrowserForm initial={query.data} receipt={receipt} hasCloud={hasCloud} active={active} />
+  </> : null;
 }
 
-function BrowserForm({ initial, receipt }: { initial: State; receipt(message: string): void }) {
+function BrowserForm({ initial, receipt, hasCloud, active }: { initial: State; receipt(message: string): void; hasCloud: boolean; active: boolean }) {
   const [state, setState] = useState(initial);
-  const [provider, setProvider] = useState(initial.provider);
-  const [token, setToken] = useState('');
   const action = useAction();
-  const save = (kind: 'enable' | 'rotate' | 'disable') => {
-    void action.run(kind, signal => apiSend<State>(URL, { action: kind, provider }, 'POST', signal), result => {
-      const { token: issued = '', ...settings } = result;
-      setState(settings);
-      setToken(issued);
-      receipt(kind === 'disable' ? '已关闭浏览器添加' : '已生成专用令牌');
+  const probe = useUserscriptProbe();
+  const published = useQuery({ queryKey:['jav-browser-public-release'],
+    queryFn: ({ signal }) => apiGet<{ version: string | null }>(URL + '/release', signal), enabled:active, staleTime:60_000, retry:false });
+  const release = { ...state.userscript, version:published.isError ? null : published.data?.version };
+  useEffect(() => { setState(initial); }, [initial]);
+  const channels = state.providers.filter(item => item.configured && item.target);
+  const hasChannels = channels.length > 0;
+  const display = userscriptDisplayState(probe.status, release, state.enabled);
+  useEffect(() => {
+    if (display !== 'checking') rememberShape('javBrowser', { enabled:state.enabled, ready:hasChannels, display, hasCloud });
+  }, [state.enabled, hasChannels, display, hasCloud]);
+  const connect = () => {
+    void action.run('pair', async signal => {
+      const key = 'peach.userscript.browser';
+      const browser = localStorage.getItem(key) || randomId().replaceAll('-', '');
+      localStorage.setItem(key, browser);
+      const { token } = await apiSend<{ token:string }>(URL, { action:'pair', browser }, 'POST', signal);
+      const nonce = randomId();
+      await probe.exchange('pair', nonce, token, signal);
+      await apiSend(URL, { action:'confirm', browser, token }, 'POST', signal);
+      await probe.exchange('save', nonce, token, signal);
+      return apiSend<State>(URL, { action:'activate', browser, token }, 'POST', signal);
+    }, result => { setState(result); probe.retry(); receipt(t('settings:browserAdd.connected')); });
+  };
+  const save = (kind: 'destination' | 'disable', provider = '') => {
+    void action.run(kind, signal => apiSend<State>(URL, { action:kind, provider }, 'POST', signal), result => {
+      setState(result);
+      receipt(kind === 'disable' ? t('settings:browserAdd.turnedOff') : t('settings:shared.settingsSaved'));
     });
   };
-  const ready = state.providers.some(item => item.key === provider && item.configured && item.target);
-  return <Section title="浏览器添加 JAV">
+  /* 开关跟着账本走，切换即保存；失败时退回原值，报错写在本节底部。 */
+  const saveWant = (enabled: boolean) => {
+    if (action.busy) return;
+    setState(current => ({ ...current, want_on_no_match: enabled }));
+    void action.run('want', signal => apiSend('/api/settings', { javBrowserWantOnNoMatch: enabled }, 'POST', signal),
+      () => receipt(t('settings:shared.settingsSaved')),
+      cause => { setState(current => ({ ...current, want_on_no_match: !enabled })); action.setError(errorMessage(cause)); });
+  };
+  const selected = channels.find(item => item.key === state.active_provider);
+  return <Section guide="browser" title={t('settings:javBrowser.title')}>
     <Stack>
-      <div><ExternalLink href="https://sleazyfork.org/zh-CN/scripts/600821">安装 Peach 用户脚本</ExternalLink></div>
-      <div className="flex flex-col gap-1"><FieldLabel>浏览器添加的下载渠道</FieldLabel>
-      <Select aria-label="浏览器添加的下载渠道" selectedKey={provider}
-        onSelectionChange={key => setProvider(String(key))} isDisabled={Boolean(action.busy)}>
-        {state.providers.map(item => <SelectItem key={item.key} id={item.key} textValue={item.label}>
-          <SourceLabel source={item.key} label={item.label} />
-        </SelectItem>)}
-      </Select></div>
-      {!ready ? <Help>请先保存所选网盘的账号和目标目录。</Help> : null}
-      <Input label="Peach 地址" value={window.location.origin} isReadOnly autoComplete="off" />
-      {token ? <>
-        <Input label="浏览器添加专用令牌" type="password" value={token} isReadOnly autoComplete="new-password" />
-        <div><Button variant="secondary" type="button" onClick={() => {
-          void action.run('copy', async () => navigator.clipboard.writeText(token), () => receipt('已复制专用令牌'));
-        }} {...busyProps(action.busy === 'copy')}>复制专用令牌</Button></div>
-      </> : null}
+      <div className="flex min-w-0 flex-col gap-4">
+      <UserscriptStatus enabled={state.enabled} release={release} probe={probe} connect={connect}
+        recheck={() => { probe.retry(); void published.refetch(); }}
+        connecting={action.busy === 'pair'} disabled={!state.available || Boolean(action.busy)} />
+      {!state.available ? <Help>{t('settings:browserAdd.readOnly')}</Help> : null}
+      <Help><span data-copy-key="settings.browserAdd.lookupHelp">{t('settings:browserAdd.lookupHelp')}</span></Help>
+      {hasChannels ? <div className="flex flex-col gap-1"><FieldLabel>{t('settings:browserAdd.channel')}</FieldLabel>
+      <Select aria-label={t('settings:browserAdd.channel')} selectedKey={selected?.key ?? null} placeholder={t('settings:browserAdd.chooseChannel')}
+        onSelectionChange={key => { if (key !== null) save('destination', String(key)); }}
+        isDisabled={!state.available || Boolean(action.busy)}>
+        {channels.map(item => {
+          const label = t(isLocalClient(item.key) ? 'settings:browserAdd.localDestination' : 'settings:browserAdd.cloudDestination', { name:item.label });
+          return <SelectItem key={item.key} id={item.key} textValue={label}><SourceLabel source={item.key} label={label} /></SelectItem>;
+        })}
+      </Select>{selected ? <Help>{t('settings:browserAdd.target', { path:selected.target })}</Help> : null}
+      {state.active_provider && <div><Button variant="secondary" size="small" type="button" disabled={!state.available || Boolean(action.busy)}
+        onClick={() => save('destination')}>{t('settings:browserAdd.clearChannel')}</Button></div>}
+      </div> : null}
+      {!hasChannels ? <div className="flex flex-col gap-2">
+        <Help>{t('settings:browserAdd.needsCloudDrive')}</Help>
+        <div className="flex flex-wrap items-center gap-2">
+          {hasCloud ? <ButtonLink href="#downloads-cloud" variant="secondary" size="small">{t('settings:cloudDownload.title')}</ButtonLink> : null}
+          <ButtonLink href="#downloads-local" variant="secondary" size="small">{t('settings:localDownload.title')}</ButtonLink>
+        </div>
+      </div> : null}
+      {state.problems?.map(problem => <Help key={problem}>{problem}</Help>)}
+      {state.active_provider && !selected
+        ? <Help>{t('settings:browserAdd.channelUnavailable')}</Help> : null}
+      <div><SettingsRow label={t('settings:browserAdd.wantOnNoMatch')} description={t('settings:browserAdd.wantOnNoMatchHelp')}>
+        <Switch aria-label={t('settings:browserAdd.wantOnNoMatch')} isSelected={state.want_on_no_match}
+          isDisabled={Boolean(action.busy) || !state.enabled} onChange={saveWant} />
+      </SettingsRow></div>
+      </div>
       {action.error ? <ErrorText>{action.error}</ErrorText> : null}
     </Stack>
-    <Footer status={<span role="status" className="inline-flex items-center gap-1.5">
-      <span aria-hidden="true" className="inline-flex size-3 items-center justify-center">
-        <RiCheckboxBlankCircleFill className={state.enabled ? 'size-2 text-notification-success-foreground' : 'size-2 text-text-tertiary'} />
-      </span>{state.enabled ? '已启用' : '未启用'}
-    </span>}>
-      {state.enabled ? <Button variant="secondary" type="button" disabled={Boolean(action.busy)}
-        onClick={() => save('disable')}>关闭浏览器添加</Button> : null}
-      <Button type="button" disabled={!state.available || !ready || Boolean(action.busy)}
-        onClick={() => save(state.enabled ? 'rotate' : 'enable')}
-        {...busyProps(action.busy === 'enable' || action.busy === 'rotate')}>
-        {state.enabled ? '更新渠道与令牌' : '启用并生成令牌'}
-      </Button>
-    </Footer>
+    {state.enabled ? <Footer><Button variant="secondary" type="button" disabled={!state.available || Boolean(action.busy)}
+      onClick={() => save('disable')}>{t('settings:javBrowser.disable')}</Button></Footer> : null}
   </Section>;
 }

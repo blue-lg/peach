@@ -8,8 +8,8 @@ import { after, before, describe, it } from 'node:test';
 
 import type { Browser, Page } from 'playwright-core';
 
-import { launch, visit, VIEWPORTS } from './harness.ts';
-import { currentVideo, muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
+import { launch, stubTimelineSheets, visit, VIEWPORTS } from './harness.ts';
+import { assertLandscapeActions, currentVideo, muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
 
 const DESKTOP = VIEWPORTS.find((viewport) => !viewport.mobile)!;
 const MOBILE = VIEWPORTS.find((viewport) => viewport.mobile)!;
@@ -93,6 +93,7 @@ describe('沉浸模式', () => {
       holds.get(wide.id)!.release();
       await settled(page);
       assert.deepEqual(await sample(page), { wide: true, shown: true, slides: [''] });
+      await assertLandscapeActions(page);
       assert.deepEqual(planned, [wide.id]);
 
       await page.dispatchEvent('[data-immerse]', 'wheel', { deltaY: 100 });
@@ -120,6 +121,13 @@ describe('沉浸模式', () => {
       const { wide, tall } = await pickClips(page);
       await pinQueue(page, [tall, wide]);
       await muteVideos(page);
+      await page.evaluate(() => {
+        const key = 'peach.settings.v1';
+        localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key) || '{}'), playbackLoudness: true }));
+      });
+      await page.route(url => url.pathname === '/api/playback-loudness', route =>
+        route.fulfill({ json: { gain_db: 0, status: 'ready' } }));
+      const loudness = page.waitForResponse(reply => new URL(reply.url()).pathname === '/api/playback-loudness');
       const details = new Map<number, number>();
       const plans: { id: number; session: string }[] = [];
       const cancels: string[] = [];
@@ -133,6 +141,7 @@ describe('沉浸模式', () => {
       const landed = (id: number) => page.waitForFunction((want) => location.search === `?id=${want}`, id);
 
       await openImmerse(page, tall.id);
+      assert.equal(new URL((await loudness).url()).searchParams.get('id'), String(tall.id));
       assert.equal(plans[0]?.id, tall.id);
       const depth = await page.evaluate(() => history.length);
       await page.keyboard.press('ArrowDown');
@@ -173,11 +182,21 @@ describe('沉浸模式', () => {
   it('手机 390 宽：竖划换条，横划拖进度（拖动中进度条变粗），同一半区双击快进且不切播放', async () => {
     const opened = await visit(browser, '/', MOBILE);
     const { page } = opened;
+    const refill = Promise.withResolvers<void>();
+    let holdRefill = false;
+    let refillRequested = false;
     try {
       const { wide, tall } = await pickClips(page);
-      await pinQueue(page, [tall, wide]);
+      await page.route(/\/api\/items\?.*sort=rand/, async (route) => {
+        if (holdRefill) {
+          refillRequested = true;
+          await refill.promise;
+        }
+        await route.fulfill({ json: { items: [tall, wide] } });
+      });
       await muteVideos(page);
       await openImmerse(page, tall.id);
+      await page.locator(currentVideo).evaluate((video: HTMLVideoElement) => video.pause());
       const cdp = await page.context().newCDPSession(page);
       const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x = 0, y = 0) =>
         cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
@@ -193,9 +212,16 @@ describe('沉浸模式', () => {
         return { time: video.currentTime, duration: video.duration, paused: video.paused };
       }, currentVideo);
 
-      await drag([195, 640], [195, 300]);
-      await page.waitForFunction((want) => location.search === `?id=${want}`, wide.id);
+      // 首条的位置随抽样变化。向队列里已有的另一条划动，并保持补队列响应挂起。
+      const position = await page.locator('[data-immerse-author] > span').innerText();
+      assert.match(position, /[12]\/2$/);
+      holdRefill = true;
+      if (position.endsWith('1/2')) await drag([195, 640], [195, 300]);
+      else await drag([195, 300], [195, 640]);
+      await page.waitForFunction((want) => location.search === `?id=${want}`, wide.id, { timeout: 10_000 });
       await settledClip(page);
+      assert.ok(refillRequested, '补队列已发起时，队列里已有的下一条仍可出画');
+      refill.resolve();
 
       await page.evaluate((selector) => {
         const video = document.querySelector<HTMLVideoElement>(selector)!;
@@ -218,6 +244,86 @@ describe('沉浸模式', () => {
       const seeked = await media();
       assert.ok(Math.abs(seeked.time - Math.min(seeked.duration, scrubbed.time + 10)) < 0.5, JSON.stringify({ scrubbed, seeked }));
       assert.equal(seeked.paused, true, '双击与随后合成的 click 都不该切播放');
+      assert.deepEqual(opened.problems, [], JSON.stringify(opened.problems));
+    } finally {
+      refill.resolve();
+      await opened.close();
+    }
+  });
+
+  /** 进度条上方那块预览：显没显、相对视口的左右余量、报的时间、取的哪一格。 */
+  const seekPreview = (page: Page) => page.evaluate(() => {
+    const preview = document.querySelector<HTMLElement>('[data-immerse-bar] [data-player-seek-preview]');
+    if (!preview) return null;
+    const box = preview.getBoundingClientRect(), image = preview.querySelector('img');
+    return { hidden: preview.hidden, left: box.left, right: innerWidth - box.right, bottom: innerHeight - box.bottom,
+      time: preview.querySelector('span')!.textContent, src: image?.getAttribute('src') ?? '',
+      cell: image ? [image.style.left, image.style.top] : [] };
+  });
+
+  it('进度条画面预览：桌面悬停按时刻取格、两端整块留在视口里，离开收起；拼图只取一次', async () => {
+    const opened = await visit(browser, '/', DESKTOP);
+    const { page } = opened;
+    try {
+      const { wide } = await pickClips(page);
+      await pinQueue(page, [wide]);
+      await muteVideos(page);
+      // 演示短片 2 秒：0.1 秒一帧共 20 帧，一张拼图。
+      const requested = await stubTimelineSheets(page, { frames: 20, interval: .1 });
+      await openImmerse(page, wide.id);
+      await page.evaluate((selector) => document.querySelector<HTMLVideoElement>(selector)!.pause(), currentVideo);
+      const y = DESKTOP.height - 4, ratio = .65;
+      await page.mouse.move(DESKTOP.width * ratio, y);
+      // 没设 src 的 img 的 `complete` 也是 true，所以等预览自己显出来：它只在拼图那一格加载好之后显示。
+      await page.waitForFunction(() => document.querySelector<HTMLElement>('[data-immerse-bar] [data-player-seek-preview]')?.hidden === false);
+      const middle = await seekPreview(page);
+      assert.equal(middle?.hidden, false, JSON.stringify(middle));
+      assert.equal(middle.src, `/timeline?id=${wide.id}&s=0&source=peach`);
+      const duration = await page.evaluate((selector) => document.querySelector<HTMLVideoElement>(selector)!.duration, currentVideo);
+      const frame = Math.min(19, Math.floor(duration * ratio / .1));
+      assert.deepEqual(middle.cell, [`${-(frame % 10) * 100}%`, `${-Math.floor(frame / 10) * 100}%`], `第 ${frame} 帧`);
+      assert.ok(middle.bottom > 9, `预览要压在悬停加粗到 9px 的进度条上方：${middle.bottom}`);
+      assert.equal(await page.locator('[data-immerse-ui]').evaluate((node) => getComputedStyle(node).visibility), 'hidden',
+        '预览出来时作者与标题要让开');
+      for (const x of [1, DESKTOP.width - 1]) {
+        await page.mouse.move(x, y);
+        const edge = (await seekPreview(page))!;
+        assert.ok(edge.left >= 11.5 && edge.right >= 11.5, `两端要各让出 12px：${JSON.stringify(edge)}`);
+      }
+      await page.mouse.move(DESKTOP.width / 2, DESKTOP.height / 2);
+      assert.equal((await seekPreview(page))?.hidden, true, '离开进度条预览没收起');
+      assert.deepEqual([...requested.entries()], [[0, 1]]);
+      assert.deepEqual(opened.problems, [], JSON.stringify(opened.problems));
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('手机 390 宽：没有预览图时横划仍可定位，不显示空预览或取拼图', async () => {
+    const opened = await visit(browser, '/', MOBILE);
+    const { page } = opened;
+    try {
+      const { tall } = await pickClips(page);
+      await pinQueue(page, [{ ...tall, has_thumb: false }]);
+      await muteVideos(page);
+      await page.route('**/api/timeline?*', route => route.fulfill({ json: null }));
+      const sheets: string[] = [];
+      page.on('request', (request) => { if (new URL(request.url()).pathname === '/timeline') sheets.push(request.url()) });
+      await openImmerse(page, tall.id);
+      await page.evaluate((selector) => document.querySelector<HTMLVideoElement>(selector)!.pause(), currentVideo);
+      const cdp = await page.context().newCDPSession(page);
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x = 0, y = 0) =>
+        cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
+      await touch('touchStart', 100, 400);
+      for (let step = 1; step <= 8; step += 1) await touch('touchMove', 100 + MOBILE.width / 2 * step / 8, 402);
+      const dragging = (await seekPreview(page))!;
+      assert.equal(dragging.hidden, true, '无图时不显示空预览');
+      assert.match(dragging.time, /^0:0[0-2]$/);
+      await touch('touchEnd');
+      const time = await page.evaluate((selector) => document.querySelector<HTMLVideoElement>(selector)!.currentTime, currentVideo);
+      assert.ok(time > 0 && time <= Number(tall.duration), `横划仍然定位：${time}`);
+      assert.equal((await seekPreview(page))?.hidden, true, '抬手预览没收起');
+      assert.deepEqual(sheets, []);
       assert.deepEqual(opened.problems, [], JSON.stringify(opened.problems));
     } finally {
       await opened.close();

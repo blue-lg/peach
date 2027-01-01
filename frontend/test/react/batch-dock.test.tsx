@@ -8,6 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { batchActions, type BatchDockApi, type BatchDockHost, type BatchDockProps } from '../../src/react/batch-dock/batch-dock-api';
+import { assertBulkAction } from '../../src/react/components/bulk-action';
 import type { ShellActions } from '../../src/react/router/shell-actions';
 import { click } from './render';
 
@@ -59,9 +60,10 @@ afterEach(async () => {
 function shellActions(): ShellActions {
   return {
     openItem: vi.fn(), openEntity: vi.fn(), openTag: vi.fn(), openTasteSignal: vi.fn(), navigate: vi.fn(),
+    playSavedFilter: vi.fn(),
     openManage: vi.fn(), managePath: vi.fn(() => ''), openFollow: vi.fn(), receipt: vi.fn(), toast: vi.fn(),
     failure: vi.fn(), revealSource: vi.fn(async () => ''), reopenTutorial: vi.fn(async () => {}),
-    requestConfigurationSection: vi.fn(), routeReview: vi.fn(),
+    routeReview: vi.fn(),
     routeFollowManage: vi.fn(), saveFollowPreference: vi.fn(), srcBadge: () => '', routeIndex: vi.fn(),
     savePeopleLayout: vi.fn(), exitSelectMode: vi.fn(), personAvatar: vi.fn(() => ({ html: '', face: '' })),
     authorAvatar: vi.fn(() => ''), showIndexTags: vi.fn(), openFollowAuthor: vi.fn(), openFollowTag: vi.fn(),
@@ -119,6 +121,20 @@ describe('每种语境的键', () => {
     expect(shape('follow')).toEqual(['保存到数据库', '标记已看', '忽略', '取消']);
   });
 
+  it('每颗写数据的键都声明了确认文案与撤销方式，撤不回的只有彻底删除、保存到数据库与判定产地', () => {
+    const contexts = [['catalog'], ['trash'], ['junk'], ['junk', true], ['follow']] as const;
+    const writes = contexts.flatMap(([context, dismissed]) => batchActions(context, dismissed).filter((action) => action.group !== 'clear'));
+    for (const action of writes) {
+      expect(() => assertBulkAction({ key: action.operation, confirm: action.confirm ? () => action.confirm : undefined,
+        reversal: action.reversal } as Parameters<typeof assertBulkAction>[0]), action.operation).not.toThrow();
+      expect(action.confirm!.body(3), action.operation).toMatch(/3/);
+    }
+    expect(writes.filter((action) => action.reversal === 'irreversible').map((action) => action.operation).sort())
+      .toEqual(['delete', 'region', 'save']);
+    expect(() => assertBulkAction({ key: 'missing', confirm: () => ({ title: '', body: '' }) })).toThrow(/how to undo/);
+    expect(() => assertBulkAction({ key: 'missing', reversal: 'undo' })).toThrow(/confirmation/);
+  });
+
   it('「忽略」用划掉的眼睛，不借「取消」那枚叉', () => {
     const glyph = (operation: string) => batchActions('follow').find((action) => action.operation === operation)!.glyph;
     expect([glyph('ignored'), glyph('clear')]).toEqual(['eye-off', 'x']);
@@ -140,17 +156,25 @@ describe('浮条', () => {
     expect(root.querySelector('[data-batch-scope]')!.getAttribute('data-context')).toBe('junk');
   });
 
+  it('浮条在的时候 body 挂 data-batch-dock-open 给网格让位，选空就摘', async () => {
+    const { render } = await setup();
+    expect(document.body.hasAttribute('data-batch-dock-open')).toBe(false);
+    await render({ count: 2, context: 'catalog', junkDismissed: false });
+    expect(document.body.hasAttribute('data-batch-dock-open')).toBe(true);
+    await render({ count: 0, context: 'catalog', junkDismissed: false });
+    expect(document.body.hasAttribute('data-batch-dock-open')).toBe(false);
+  });
+
   it('上千项的计数带千分位', async () => {
     const { root, render } = await setup();
     await render({ count: 12345, context: 'catalog', junkDismissed: false });
     expect(root.querySelector('[data-selection-dock] [role="status"]')!.textContent).toBe('已选 12,345 项');
   });
 
-  it('危险键挂 data-danger 读全站那份红，每颗键带自己的 sprite 字形', async () => {
+  it('批量操作按钮带各自的 sprite 字形', async () => {
     const { root, render } = await setup();
     await render({ count: 2, context: 'catalog', junkDismissed: false });
     const keys = [...root.querySelectorAll<HTMLButtonElement>('[data-selection-dock] button')];
-    expect(keys.filter((key) => key.hasAttribute('data-danger')).map((key) => key.dataset.batchAction)).toEqual(['dispose']);
     expect(keys.map((key) => key.querySelector('use')?.getAttribute('href')))
       .toEqual(['#i-thumbs-up', '#i-eye', '#i-bookmark-plus', '#i-globe', '#i-trash', '#i-x']);
   });

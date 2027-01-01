@@ -64,6 +64,73 @@ describe('关注详情岛', () => {
     await browser.close();
   });
 
+  for (const viewport of VIEWPORTS) {
+    it(`详情标签选择器进入顶层并在可用空间内滚动（${viewport.name}）`, async () => {
+      const opened = await openDetail(browser, 1002, viewport);
+      try {
+        const { page } = opened;
+        await page.locator('#stage [data-title-tools] [data-follow-tags-edit]').click();
+        await page.locator('#stage [data-tag-plus]').click();
+        const menu = page.locator('#stage [data-tag-picker]');
+        await menu.waitFor({ state: 'visible' });
+        const visible = await menu.evaluate(node => {
+          const r = node.getBoundingClientRect();
+          return { topLayer: node.matches(':popover-open'), top:r.top, bottom:r.bottom, right:r.right,
+            height:r.height, screen:[innerWidth,innerHeight],
+            inside:node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) };
+        });
+        assert.equal(visible.topLayer, true);
+        assert.ok(visible.inside && visible.height > 50 && visible.top >= 0 && visible.bottom <= visible.screen[1]);
+        assert.ok(visible.right <= visible.screen[0]);
+        const appearance = await menu.evaluate(node => {
+          const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--surface)'; node.append(probe);
+          const expected = getComputedStyle(probe).backgroundColor; probe.remove();
+          return { background:getComputedStyle(node).backgroundColor, expected, blur:getComputedStyle(node).backdropFilter,
+            icons:[...node.querySelectorAll('svg')].map(svg => ({ fill:getComputedStyle(svg).fill, stroke:getComputedStyle(svg).stroke })) };
+        });
+        assert.equal(appearance.background, appearance.expected);
+        assert.equal(appearance.blur, 'none');
+        assert.ok(appearance.icons.every(icon => icon.fill === 'none' && icon.stroke !== 'none'));
+        const scrollbar = await menu.locator('[data-tag-body]').evaluate(node => ({
+          hidden:getComputedStyle(node).scrollbarWidth,
+          track:!!node.parentElement?.querySelector('.ovtrack.ov-y'),
+          positioned:getComputedStyle(node.parentElement!).position,
+        }));
+        assert.equal(scrollbar.hidden, 'none');
+        assert.equal(scrollbar.track, true);
+        assert.equal(scrollbar.positioned, 'relative');
+      } finally { await opened.close(); }
+    });
+
+    it(`在线影院模式保留可见播放器和同一媒体节点（${viewport.name}）`, async () => {
+      const opened = await openDetail(browser, 1002, viewport);
+      try {
+        const { page } = opened;
+        const player = page.locator('#stage .video-js');
+        await player.locator('.vjs-peach-bezel').waitFor({ state: 'attached' });
+        const node = await player.elementHandle();
+        const normal = await player.boundingBox();
+        assert.ok(normal && normal.height > 100);
+        await page.locator('#stage [data-player-theater]').dispatchEvent('click');
+        await page.locator('#stage[data-theater]').waitFor();
+        const scroll = page.locator('#stage > [data-stage-scroll]');
+        await page.waitForFunction(() => document.querySelector('#stage > [data-stage-scroll]')?.hasAttribute('data-overlay-scrollbar'));
+        assert.equal(await scroll.evaluate(node => getComputedStyle(node).scrollbarWidth), 'none');
+        assert.equal(await page.locator('#stage > .ovtrack.ov-y').count(), 1);
+        await page.waitForFunction(() => {
+          const region=document.querySelector<HTMLElement>('#stage > [data-stage-scroll]')!;
+          return region.scrollHeight<=region.clientHeight+1 || !document.querySelector<HTMLElement>('#stage > .ovtrack.ov-y')?.hidden;
+        });
+        const cinema = await player.boundingBox();
+        assert.ok(cinema && cinema.height > 100, `影院画面不可见：${JSON.stringify(cinema)}`);
+        assert.equal(await node!.evaluate(element => element === document.querySelector('#stage .video-js')), true);
+        await page.locator('#stage [data-player-theater]').dispatchEvent('click');
+        const restored = await player.boundingBox();
+        assert.ok(restored && Math.abs(restored.height - normal.height) < 2);
+      } finally { await opened.close(); }
+    });
+  }
+
   it('列表点卡进详情：地址换成这一条，不再单条取数；关掉回列表不重取', { timeout: 60_000 }, async () => {
     const opened = await openFollowFeed(browser, '/follow', DESKTOP);
     try {
@@ -72,7 +139,7 @@ describe('关注详情岛', () => {
       await page.locator('[data-follow-item="1002"] [data-follow-open]').click();
       await pathIs(page, '/posts/1002');
       await page.locator(DETAIL_READY).waitFor();
-      assert.equal((await page.locator('#stage [data-follow-detail-name]').innerText()).trim(), '演示更新 1002');
+      assert.equal((await page.locator('#stage [data-follow-detail] [data-detail-title]').innerText()).trim(), '演示更新 1002');
       assert.deepEqual(seen.item, [], '列表缓存里有的这一条又单条取了一次');
       await page.locator('[data-follow-related] [data-follow-item]').first().waitFor();
       const listedBeforeClose = seen.list;
@@ -110,12 +177,12 @@ describe('关注详情岛', () => {
     }
   });
 
-  it('深链进详情只单条取这一条，不挂列表岛；内容到了焦点在关闭键上；刷新时只有浮窗里的骨架', { timeout: 60_000 }, async () => {
-    const opened = await openDetail(browser, DETAIL.collection);
+  for (const viewport of VIEWPORTS) it(`关注详情深链单条取数，刷新时弹窗尺寸保持一致（${viewport.name}）`, { timeout: 60_000 }, async () => {
+    const opened = await openDetail(browser, DETAIL.collection, viewport);
     try {
       const page = opened.page;
       assert.equal(await page.locator('[data-follow-feed]').count(), 0, '深链进详情时挂了列表岛');
-      assert.equal((await page.locator('#stage [data-follow-detail-name]').innerText()).trim(), '合集主条目 5101');
+      assert.equal((await page.locator('#stage [data-follow-detail] [data-detail-title]').innerText()).trim(), '合集主条目 5101');
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'closeStage');
       assert.deepEqual(withoutPlayer(opened.problems), []);
 
@@ -133,18 +200,29 @@ describe('关注详情岛', () => {
         await itemWait;
         await route.fallback();
       });
+      const stage = page.locator('#stage[open]');
+      // 进场动画会缩放浮窗，取动画之外的排版尺寸。
+      const frame = () => stage.evaluate(node => {
+        const { offsetLeft, offsetTop, offsetWidth, offsetHeight } = node as HTMLDialogElement;
+        return [offsetLeft, offsetTop, offsetWidth, offsetHeight];
+      });
+      let pendingBounds;
       try {
         await page.reload({ waitUntil: 'load' });
-        const media = page.locator('#stage [data-skeleton="detail"] [data-stage-media]');
+        const media = stage.locator(':scope > [data-skeleton="detail"] [data-stage-media]');
         await media.waitFor();
+        pendingBounds = await frame();
         const box = await media.boundingBox();
         assert.ok(box && box.height > 120, `详情等待画面高度不足：${JSON.stringify(box)}`);
         assert.equal(await page.locator('#stage [data-skeleton="detail"] [data-stage-side-content]')
           .evaluate((node) => getComputedStyle(node).rowGap), '12px');
+        assert.equal(await page.locator('#stage [data-skeleton="detail"] [data-stage-side-content]')
+          .evaluate((node) => getComputedStyle(node).scrollbarWidth), 'none');
       } finally {
         releaseItem();
       }
       await page.locator(DETAIL_READY).waitFor({ timeout: 15_000 });
+      assert.deepEqual(await frame(), pendingBounds, '骨架切换到详情后浮窗位置或尺寸发生变化');
       assert.equal(await page.evaluate(() => (window as unknown as { detailSkeletonSeen: { outside: boolean } })
         .detailSkeletonSeen.outside), false, '刷新时浮窗外先画了一份详情骨架');
     } finally {
@@ -258,7 +336,7 @@ describe('关注详情岛', () => {
       assert.equal(await queue.locator('[data-follow-media-item="1"]').getAttribute('aria-current'), 'true');
       assert.equal(await page.locator('#stage .video-js').count(), 0, '换成图片后播放器没拆');
       assert.equal(new URL(page.url()).pathname, '/posts/5201');
-      // 当前是图，操作条里多一枚「隐藏这张图」。
+      // 当前是图，标题下方多一枚「隐藏这张图」。
       assert.equal(await page.locator('#stage [data-follow-media-hide="1"]').count(), 1);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
@@ -442,12 +520,21 @@ describe('关注详情岛', () => {
       const opened = await openDetail(browser, DETAIL.long, viewport);
       try {
         const page = opened.page;
+        const title = page.locator('#stage [data-follow-detail] [data-detail-title]');
+        const fold = page.locator('#stage [data-title-tools] [data-title-fold]');
+        await fold.waitFor();
+        const collapsedHeight = await title.evaluate(node => node.getBoundingClientRect().height);
+        await fold.click();
+        assert.equal(await fold.getAttribute('aria-expanded'), 'true');
+        assert.ok(await title.evaluate(node => node.getBoundingClientRect().height) > collapsedHeight);
+        await fold.click();
+        assert.equal(await fold.getAttribute('aria-expanded'), 'false');
         const measure = () => page.evaluate(() => {
           const side = document.querySelector('#stage [data-stage-side-content]')!;
           const summary = document.querySelector<HTMLElement>('#stage [data-follow-detail-summary]')!;
           const lineHeight = parseFloat(getComputedStyle(summary).lineHeight);
           const right = side.getBoundingClientRect().right;
-          const inside = ['[data-follow-detail-name]', '[data-follow-detail-summary]', '[data-follow-media-issue]']
+          const inside = ['[data-detail-title]', '[data-follow-detail-summary]', '[data-follow-media-issue]']
             .map((selector) => document.querySelector(`#stage ${selector}`)!.getBoundingClientRect().right)
             .every((edge) => edge <= right + 1);
           return { lines: summary.clientHeight / lineHeight, inside, scroll: side.scrollWidth, width: side.clientWidth };

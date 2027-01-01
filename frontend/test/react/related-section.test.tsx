@@ -12,6 +12,9 @@ describe('接着看状态', () => {
     await rerender(<RelatedSection wireDrag={wireDrag} empty />);
     expect(host.querySelector('[data-empty-state] h3')?.textContent).toBe('暂无接着看的内容');
     expect(host.querySelector('[data-related-row]')).toBeNull();
+    expect(host.querySelector('a')?.getAttribute('href')).toBe('/');
+    await rerender(<RelatedSection wireDrag={wireDrag} online empty />);
+    expect(host.querySelector('a')?.getAttribute('href')).toBe('/follow');
   });
 
   it('失败显示原因和重试按钮，恢复后显示推荐', async () => {
@@ -20,7 +23,7 @@ describe('接着看状态', () => {
     const { host, rerender } = await mountRoot(<RelatedSection wireDrag={wireDrag} empty error="读取接着看失败" onRetry={retry} />);
     expect(host.textContent).toContain('读取接着看失败');
     expect(host.querySelector('[data-empty-state]')).toBeNull();
-    await click(host.querySelector('[data-note-action]'));
+    await click(host.querySelector('[data-note-action] button'));
     expect(retry).toHaveBeenCalledOnce();
     await rerender(<RelatedSection wireDrag={wireDrag}><span>下一部作品</span></RelatedSection>);
     expect(host.querySelector('[data-related-row]')?.textContent).toBe('下一部作品');

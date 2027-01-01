@@ -53,10 +53,11 @@ export function pending<T>() {
 }
 
 /** React 用自己记下的值判断输入有没有变，只派发事件不经过原生 setter 时它会忽略。 */
-export async function type(input: HTMLInputElement | null | undefined, value: string) {
+export async function type(input: HTMLInputElement | HTMLTextAreaElement | null | undefined, value: string) {
   if (!input) throw new Error('输入框没有画出来');
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
@@ -66,6 +67,24 @@ export const click = (el: Element | null | undefined) => act(async () => {
   (el as HTMLElement).click();
 });
 
+/** 显式按住确认键满两秒，保留调用方的计时器状态。 */
+export async function hold(el: Element | null | undefined) {
+  if (!el) throw new Error('要长按的元素没有画出来');
+  const usingFakeTimers = vi.isFakeTimers();
+  if (!usingFakeTimers) vi.useFakeTimers();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  try {
+    await act(async () => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await vi.advanceTimersByTimeAsync(2000);
+      el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+  } finally {
+    hidden.mockRestore();
+    if (!usingFakeTimers) vi.useRealTimers();
+  }
+}
+
 export const submit = (form: Element | null | undefined) => act(async () => {
   if (!form) throw new Error('表单没有画出来');
   form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -74,6 +93,19 @@ export const submit = (form: Element | null | undefined) => act(async () => {
 /** 按可见文字找按钮。弹出层挂在 `body` 末尾，所以默认从整页找。 */
 export const buttonNamed = (name: string, root: ParentNode = document) =>
   [...root.querySelectorAll('button')].find((button) => button.textContent?.trim() === name) ?? null;
+
+/** 按可见文字找打开着的菜单里的一项（`role="menuitem"`）。 */
+export const menuItemNamed = (name: string, root: ParentNode = document) =>
+  [...root.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')].find((item) => item.textContent?.trim() === name) ?? null;
+
+/** 按可见文字找链接，同样默认从整页找。 */
+export const linkNamed = (name: string, root: ParentNode = document) =>
+  [...root.querySelectorAll('a')].find((link) => link.textContent?.trim() === name) ?? null;
+
+/** 一组动作按文档顺序的名称，按钮与链接都算，纯图标键取 `aria-label`：断言链接在左、主动作在最右用它。 */
+export const actionOrder = (root: ParentNode | null | undefined) =>
+  root ? [...root.querySelectorAll('button, a[href]')]
+    .map((node) => node.textContent?.trim() || node.getAttribute('aria-label') || '') : [];
 
 /** 分区以标题作无障碍名称。 */
 export const section = (root: ParentNode, title: string) =>
@@ -85,6 +117,12 @@ export const switches = (root: ParentNode) => [...root.querySelectorAll<HTMLInpu
 export async function choose(trigger: Element | null | undefined, option: string) {
   await click(trigger);
   await click([...document.querySelectorAll('[role="option"]')].find((node) => node.textContent?.trim() === option));
+}
+
+export async function chooseFilter(trigger: Element | null | undefined, option: string) {
+  await click(trigger);
+  await click([...document.querySelectorAll('[data-filter-option]')]
+    .find(node => node.getAttribute('data-filter-option') === option));
 }
 
 type FetchCall = [string, RequestInit | undefined];

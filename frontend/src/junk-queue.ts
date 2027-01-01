@@ -8,7 +8,10 @@
  * 所以接管那一拍这一行不跳。分类与视图此刻就有答案，只有读数和各类的计数徽标要等数据。 */
 import { esc } from '@peach/legacy/core';
 
-import { islandSummary } from './island-skeleton';
+import { islandGlassRows } from './island-skeleton';
+import { queueControlsSkeletonHtml } from './queue-skeleton';
+import { filterSearchSkeletonHtml } from './filter-controls-skeleton';
+import { t } from './i18n';
 
 export type JunkView = 'pending' | 'dismissed';
 export type JunkKind = '' | 'video' | 'image' | 'archive' | 'audio' | 'url' | 'other';
@@ -17,9 +20,9 @@ export interface JunkRoute { kind: JunkKind; view: JunkView }
 
 /** 分类条上的几项：键、标签、雪碧图字形。键与 `/api/ads?kind=` 的取值一一对应。 */
 export const JUNK_KIND_OPTIONS: readonly (readonly [JunkKind, string, string])[] = [
-  ['', '全部', 'layout-grid'], ['video', '视频', 'play'], ['image', '图片', 'pics'],
-  ['archive', '压缩包', 'file-archive'], ['audio', '音频', 'file-audio'], ['url', '网址', 'globe'],
-  ['other', '其它', 'hard-drive'],
+  ['', t('cleanup:shared.all'), 'layout-grid'], ['video', t('cleanup:junk.kindVideos'), 'play'], ['image', t('cleanup:junk.kindImages'), 'pics'],
+  ['archive', t('cleanup:junk.kindArchives'), 'file-archive'], ['audio', t('cleanup:junk.kindAudio'), 'file-audio'], ['url', t('cleanup:junk.kindUrls'), 'globe'],
+  ['other', t('cleanup:junk.kindOther'), 'hard-drive'],
 ];
 
 /** 认不出的分类一律落回「全部」。 */
@@ -44,24 +47,24 @@ export function junkPath(kind: JunkKind = '', view: JunkView = 'pending'): strin
 /** 分类条末尾那一项：待判断时去「已排除」，已排除时回「待判断」。 */
 export function junkViewLink(view: JunkView): { view: JunkView; label: string; glyph: string; href: string } {
   return view === 'dismissed'
-    ? { view: 'pending', label: '返回待判断', glyph: 'rotate-ccw', href: junkPath('', 'pending') }
-    : { view: 'dismissed', label: '已排除', glyph: 'eye-off', href: junkPath('', 'dismissed') };
+    ? { view: 'pending', label: t('cleanup:junk.backToUndecided'), glyph: 'rotate-ccw', href: junkPath('', 'pending') }
+    : { view: 'dismissed', label: t('cleanup:junk.excluded'), glyph: 'eye-off', href: junkPath('', 'dismissed') };
 }
 
-export const junkSummaryLabel = (view: JunkView) => (view === 'dismissed' ? '已排除' : '待判断');
+export const junkSummaryLabel = (view: JunkView) => (view === 'dismissed' ? t('cleanup:junk.excluded') : t('cleanup:junk.undecided'));
 
 const glyph = (name: string) => `<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+const badgeSkeleton = '<span aria-hidden="true" class="skeleton-sheen inline-block h-3.5 w-4 rounded-md"></span>';
 
-/** 壳在 React 包加载之前铺的计数行：摘要面与分类条，读数与计数徽标留空。滑动玻璃由 island
- *  量着放，这一版里它收着，当前那一类自己垫一块同料的玻璃（`junk-queue.css`）。 */
+/** 壳在 React 包加载之前铺的筛选浮层：分类和查找原位显示，等数据的计数使用骨架。滑动玻璃由 island
+ *  量着放，这一版里没有它，当前那一类自己垫一块同料的玻璃（`junk-queue.css`）。 */
 export function junkCountSkeletonHtml({ kind, view }: JunkRoute): string {
   const links = JUNK_KIND_OPTIONS.map(([key, label, icon]) =>
-    `<a href="${junkPath(key, view)}" data-junk-kind-link="${key}"${key === kind ? ' aria-current="page"' : ''}>${glyph(icon)}${esc(label)}</a>`).join('');
+    `<a href="${junkPath(key, view)}" data-junk-kind-link="${key}"${key === kind ? ' aria-current="page"' : ''}>${glyph(icon)}${esc(label)}${badgeSkeleton}</a>`).join('');
   const other = junkViewLink(view);
-  return `<div class="peach-react" data-junk-count-skeleton=""><div data-junk-count="">`
-    + `<div data-junk-summary="" aria-live="polite">${islandSummary(junkSummaryLabel(view))}</div>`
-    + `<div data-junk-filters-frame="" data-filter-glass="" data-glass-pane=""><span data-view-glide="" aria-hidden="true" hidden></span>`
-    + `<nav data-junk-filters="" aria-label="垃圾文件分类">${links}<i data-junk-divider="" aria-hidden="true"></i>`
-    + `<a href="${other.href}" data-junk-view-link="${other.view}"${view === 'dismissed' ? ' aria-current="page"' : ''}>${glyph(other.glyph)}${other.label}</a>`
-    + `</nav></div></div></div>`;
+  const nav = `<nav data-junk-filters="" aria-label="${esc(t('cleanup:junk.categories'))}">${links}<i data-junk-divider="" aria-hidden="true"></i>`
+    + `<a href="${other.href}" data-junk-view-link="${other.view}"${view === 'dismissed' ? ' aria-current="page"' : ''}>${glyph(other.glyph)}${other.label}${badgeSkeleton}</a></nav>`;
+  return `<div class="peach-react" data-junk-count-skeleton="">`
+    + islandGlassRows({ label: junkSummaryLabel(view), top: nav, attrs: ' data-filter-frame="" data-junk-filters-frame=""',
+      controls: queueControlsSkeletonHtml('junk-files'), search: filterSearchSkeletonHtml(), className: 'mx-auto w-full max-w-board' }) + `</div>`;
 }

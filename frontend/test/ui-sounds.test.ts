@@ -163,6 +163,43 @@ describe('document 监听', () => {
     const sweep = oscillators[0]!.params.frequency!;
     expect(sweep.ramps[0]!.value).toBeGreaterThan(sweep.sets[0]!.value);
   });
+  it('React Aria 开关点在外壳上不派发 change，也按将要变成的那一档响一声；原生 label 不重复响', async () => {
+    setUiSoundsEnabled(true);
+    const root = document.createElement('div');
+    document.body.append(root);
+    wireUiSounds(root);
+    const switchIn = (label: HTMLLabelElement) => {
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('role', 'switch');
+      const face = document.createElement('span');
+      label.append(input, face);
+      root.append(label);
+      return { input, face };
+    };
+    // React Aria 在 label 的按压里自己切换状态，并拦下浏览器把点击转给 input 的默认动作。
+    const aria = document.createElement('label');
+    aria.addEventListener('click', (event) => event.preventDefault());
+    const pressed = switchIn(aria);
+    pressed.face.click();
+    await new Promise((resolve) => setTimeout(resolve));
+    const on = kind('oscillator');
+    expect(on).toHaveLength(1);
+    const rise = on[0]!.params.frequency!;
+    expect(rise.ramps[0]!.value).toBeGreaterThan(rise.sets[0]!.value);
+    nodes().splice(0);
+
+    pressed.input.setAttribute('aria-disabled', 'true');
+    pressed.face.click();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(nodes()).toHaveLength(0);
+
+    const native = switchIn(document.createElement('label'));
+    native.face.click();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(native.input.checked).toBe(true);
+    expect(kind('oscillator')).toHaveLength(1);
+  });
   it('页面在自己那层 stopPropagation 也拦不住这一声', () => {
     setUiSoundsEnabled(true);
     const root = document.createElement('div');

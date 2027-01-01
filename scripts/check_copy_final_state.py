@@ -12,6 +12,10 @@ import re
 import sys
 import tokenize
 
+if str(Path(__file__).resolve().parents[1] / "src") not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from peach.interface_text import dev as t  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 DISABLE_MARKER = "copy-lint-disable-line"
 RULES = json.loads((ROOT / "scripts/copy-rules.json").read_text(encoding="utf-8"))
@@ -28,7 +32,8 @@ class Finding:
     severity: str = "error"
 
     def __str__(self) -> str:
-        return f"{self.path}:{self.line}: {self.severity}: 「{self.term}」 — {self.message}"
+        return t("check_copy_final_state.finding", path=self.path, line=self.line, severity=self.severity,
+                 term=self.term, message=self.message)
 
 
 def _scan_text(path: str, line_no: int, text: str, *, group: str = "prose") -> list[Finding]:
@@ -56,6 +61,8 @@ def scan_lines(path: str, source: str, *, skip_code_fences: bool) -> list[Findin
             continue
         if fence is None:
             found.extend(_scan_text(path, line_no, raw))
+            # 只查 Markdown；源码注释与界面字串不在此列。
+            found.extend(_scan_text(path, line_no, raw, group="doc_terms"))
     return found
 
 
@@ -76,7 +83,7 @@ def scan_python(path: str, source: str) -> list[Finding]:
             if token.type == tokenize.COMMENT:
                 scan(token.string, token.start[0])
     except (tokenize.TokenError, IndentationError, SyntaxError) as error:
-        return [Finding(path, getattr(error, "lineno", None) or 1, "syntax", "无法解析 Python 文案")]
+        return [Finding(path, getattr(error, "lineno", None) or 1, "syntax", t("check_copy_final_state.unparsable"))]
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             scan(node.value, node.lineno, end=node.end_lineno)
@@ -122,8 +129,14 @@ def scan_html(path: str, source: str) -> list[Finding]:
 
 
 def targets(root: Path) -> list[Path]:
-    picked = [root / name for name in ("AGENTS.md", "README.md", "README.en.md")]
-    picked.extend(sorted((root / "docs").glob("*.md")))
+    picked = [root / name for name in ("AGENTS.md", "CONTRIBUTING.md", "CONTRIBUTING.zh-CN.md", "README.md",
+                                       "README.zh-CN.md", "SECURITY.md", "SECURITY.zh-CN.md")]
+    # `docs/` 原位是英文版，`docs/zh-CN/` 是中文源，两边都扫。
+    # 按读者分的四个目录；ADR 与参考快照记录决策经过和取证原文，不在本检查范围。
+    for docs in (root / "docs", root / "docs" / "zh-CN"):
+        picked.extend(sorted(docs.glob("*.md")))
+        for reader in ("guide", "deploy", "dev", "maintain"):
+            picked.extend(sorted((docs / reader).glob("*.md")))
     picked.extend(sorted((root / ".claude/skills").glob("*/SKILL.md")))
     picked.extend(sorted((root / "web").glob("*.html")))
     for directory in ("src", "scripts", "tests"):
@@ -148,13 +161,13 @@ def scan_repo(root: Path = ROOT) -> list[Finding]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=t("check_copy_final_state.description"))
     parser.add_argument("--root", default=str(ROOT))
     findings = scan_repo(Path(parser.parse_args(argv).root).resolve())
     for finding in findings:
         print(finding)
     errors = sum(item.severity == "error" for item in findings)
-    print(f"文案检查：{errors} 处错误，{len(findings) - errors} 处待人工核对。")
+    print(t("check_copy_final_state.summary", errors=errors, review=len(findings) - errors))
     return int(bool(errors))
 
 

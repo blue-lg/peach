@@ -9,6 +9,14 @@ const stub = (name: string) => fileURLToPath(new URL(`./test/stubs/${name}`, imp
 const source = (path: string) => fileURLToPath(new URL(`./src/${path}`, import.meta.url));
 
 export default mergeConfig(base, defineConfig({
+  server: {
+    fs: {
+      allow: [
+        fileURLToPath(new URL('./', import.meta.url)),
+        fileURLToPath(new URL('../resources/assistant-demo-covers/', import.meta.url)),
+      ],
+    },
+  },
   resolve: {
     alias: {
       // 控制器与 React 组件的共享能力指向同一份 TS 源码。
@@ -32,6 +40,7 @@ export default mergeConfig(base, defineConfig({
   test: {
     environment: 'happy-dom',
     include: ['test/**/*.test.ts', 'test/**/*.test.tsx'],
+    setupFiles: ['test/setup-language.ts'],
     // 受限 runner 与本机资源守卫都给整棵测试进程树留固定预算；默认按 CPU 数扩张会耗尽进程槽。
     maxWorkers: 4,
     restoreMocks: true,

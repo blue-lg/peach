@@ -17,18 +17,21 @@
   filter var(--motion-swap),transform var(--motion-swap)}
 .textswap.leaving{opacity:0;filter:blur(2px);transform:translateY(-4px)}
 .textswap.entering{opacity:0;filter:blur(2px);transform:translateY(4px);transition:none}
+/* 异步页头与读数原位换字，基线保持固定。 */
+[data-async-text]>.textswap{transition:opacity var(--motion-swap)}
+[data-async-text]>.textswap:is(.leaving,.entering){filter:none;transform:none}
 
 /* ── 失败的那一下 ──
-   已经有红边表达「这一格不对」，抖动只是把视线拉过去，所以不另加红字、不改边框色，
-   只在原位左右各走一趟再回中。走的是站内那条通用时长与缓动，reduced motion 下归零。
-   `[aria-invalid]` 一挂上就开始走，是纯 CSS 的触发；同一次提交里同一格再报同一个错，
-   属性没变过，这一下就不重放——判据是「这一格刚变成不对」，不是「又提交了一次」。 */
+   抖动只在原位左右各走一趟再回中。走的是站内那条通用时长与缓动，reduced motion 下归零。
+   BoardUI 文本框带着外框一起动，选择框直接移动触发按钮。 */
 @keyframes field-shake{0%{transform:translateX(0)}
   28.57%{transform:translateX(6px)}
   57.14%{transform:translateX(-6px)}
   78.57%{transform:translateX(4px)}
   100%{transform:translateX(0)}}
-:is(input,textarea,select)[aria-invalid="true"]{animation:field-shake var(--board-motion)}
+:is(input,textarea,select)[aria-invalid="true"]:not([data-input-size] *){animation:field-shake var(--board-motion)}
+[data-input-size]>div:has(:is(input,textarea)[aria-invalid="true"]),
+[data-settings-field][data-invalid]>button[aria-haspopup="listbox"]{animation:field-shake var(--board-motion)}
 
 /* ── 作品卡共演头像里指到的那一枚抬起来 ──
    叠放头像本来彼此覆盖，指到的一枚抬起并放大，右侧邻座逐枚朝标题方向让开。全程只动
@@ -53,3 +56,5 @@
    溶解的那一层（`.cleardissolve`）在 `frontend/src/ui-kit/motion.css`；这里只在溶解期间收起
    搜索框自己的占位字，免得旧字往上飘的同时占位字在原处闪出来。 */
 .search input.dissolving::placeholder{opacity:0}
+/* 占位字换一句时也一样：换的那一层在 `frontend/src/ui-kit/motion.css`。 */
+.search input.placeholderrolling::placeholder{opacity:0}

@@ -26,6 +26,7 @@ from peach.field_owners import (
     write_owned_fields,
 )
 from peach.migrations import upgrade
+from support.ledger import fresh_ledger
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
@@ -34,9 +35,7 @@ class FieldOwnerWriteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        database = Path(self.tmp.name).resolve() / "ledger.db"
-        sqlite3.connect(database).close()
-        upgrade(database, MIGRATIONS)
+        database = fresh_ledger(self.tmp.name)
         self.connection = sqlite3.connect(database)
         self.connection.row_factory = sqlite3.Row
         self.addCleanup(self.connection.close)
@@ -209,7 +208,7 @@ class FieldOwnerVocabularyTests(unittest.TestCase):
     def test_owner_labels_say_who_wrote_it(self):
         self.assertEqual(owner_label(USER_MANUAL), "手动填写")
         self.assertEqual(owner_label("review:javbus"), "复核批准 javbus")
-        self.assertEqual(owner_label("auto:r18dev"), "r18dev 免复核落库")
+        self.assertEqual(owner_label("auto:r18dev"), "已自动保存 r18dev 的资料")
         self.assertEqual(owner_label("scan:filename"), "文件名推导")
         self.assertEqual(owner_label("script:clean_names"), "维护脚本 clean_names")
         self.assertEqual(owner_label(""), "")

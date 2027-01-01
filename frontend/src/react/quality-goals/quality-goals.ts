@@ -8,6 +8,7 @@ import { coverUrl } from '@peach/card-art';
 
 import { apiGet } from '../../api';
 import { queryClient } from '../query';
+import type { TableFilters, TableFacets } from '../components/use-table-filters';
 
 /** 上限沿用服务端的 200：`limit` 也钉在 200，再大只会被截。 */
 export const QUALITY_GOALS_URL = '/api/quality-goals?limit=200';
@@ -27,17 +28,25 @@ export interface QualityGoal {
   has_thumb: boolean;
   has_cover: boolean;
   cover_version?: string;
+  performers?: string[];
+  studio?: string | null;
+  release_date?: string | null;
+  /** 所属媒体库，同作品列表；不在任何媒体库里时是空串。 */
+  library_id?: string;
 }
 
 export interface QualityGoalsData {
+  column_facets?: TableFacets;
   total: number;
   items: QualityGoal[];
   offset: number;
   has_more: boolean;
 }
 
-export const fetchQualityGoals = (signal?: AbortSignal) =>
-  apiGet<QualityGoalsData>(QUALITY_GOALS_URL, signal);
+/** `q` 按番号或文件名找一部，由服务端在全部目标里筛，先于列筛选。 */
+export const fetchQualityGoals = (signal?: AbortSignal, filters?: TableFilters, q = '') =>
+  apiGet<QualityGoalsData>(QUALITY_GOALS_URL + (filters ? `&column_filters=${encodeURIComponent(JSON.stringify(filters))}` : '')
+    + (q ? `&q=${encodeURIComponent(q)}` : ''), signal);
 
 /** 首屏：取完数才画。
  *

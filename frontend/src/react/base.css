@@ -5,10 +5,65 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* React Aria 的隐藏输入框绝对定位在所属选项内，随选项一起滚动。
+ * 浏览器聚焦原生输入框时，坐标必须仍在可见标签里。定位工具类可覆盖这条基线。 */
+:where(.peach-react label[data-rac]:has(> span > input:is([type='radio'], [type='checkbox']))) {
+  position: relative;
+}
+
 /* 上游 `--font-sans` 引用 Next.js 字体加载器注入的 `--font-inter`；Peach 的 Inter 由
- * board.css 引入的 `/vendor/inter/` 提供。 */
+ * board.css 引入的 `/vendor/inter/` 提供。
+ *
+ * 上游那串在 Inter 之后直接落到 `system-ui` 与 `sans-serif`，汉字交给系统按区域补字：繁体 Windows
+ * 补的是正黑体，缺的简体字形再由别的字体补上，同一行里混着几套字体。界面文字是简体（`lang="zh-CN"`），
+ * 所以在通用族之前按平台列出简体字体：Windows 雅黑，macOS 苹方，Linux 思源黑体（Noto CJK）。
+ * 与遗留壳的 `--board-font`（`web/board.css`）同一串。 */
 :root {
   --font-inter: "Inter Variable", "Inter";
+  --font-sans: var(--font-inter), "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+    "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", ui-sans-serif, system-ui, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+}
+
+/* 日文片名、简介与别名（`core/text-lang.ts` 按假名标 `lang="ja"`）换日文字体，汉字按日文字形显示。
+ * Windows 用 Yu Gothic UI 与 Meiryo UI：不带 UI 的 Yu Gothic 在 Chrome 里常规字重画成细体。 */
+:lang(ja) {
+  font-family: var(--font-inter), "Yu Gothic UI", "Meiryo UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN",
+    "Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", ui-sans-serif, system-ui, sans-serif;
+}
+
+/* 简介、评论、关注摘要这类成段的馆藏文本：行高放宽，末行不留孤字；中日文两端对齐，英文段落
+ * 不对齐，免得词间拉出大空隙。 */
+.peach-react [data-long-text] {
+  line-height: 1.75;
+  text-wrap: pretty;
+  hanging-punctuation: allow-end;
+}
+.peach-react [data-long-text]:not(:lang(en)) { text-align: justify; }
+
+/* 标题折行时各行等长，末行不剩孤字。只写 `text-wrap-style`：简写会连带改 `text-wrap-mode`，
+ * 把 `truncate` 那类单行省略的标题重新放开折行。
+ * 英文标题字越大字距越紧：20px 及以下不动，往上每大 1px 收 0.05px，最多收 0.022em。
+ * 中日文是方块字，收紧只会挤在一起，所以只认 `:lang(en)`。
+ * 整条包在 `:where()` 里不占优先级，各处自己写的字距与折行照样生效。 */
+:where(h1, h2, h3, h4) { text-wrap-style: balance; }
+:where(h1, h2, h3, h4):where(:lang(en)) { letter-spacing: clamp(-0.022em, calc((20px - 1em) * 0.05), 0px); }
+
+/* 与文字同行的图标画框，按所在文字字号缩放。雪碧图字形在 24 画框里笔画约占 75%，1.2em 让它和
+ * 同排汉字的墨迹一样大。遗留壳 `web/css/01-base.css` 的 `:root` 同名同值。写在这里而不进
+ * `styles.css` 的 `@theme`：独立页面包也用 `SourceMark` 与带字按键，而 `@theme` 变量按用量裁剪。 */
+:root {
+  --icon-inline: 1.2em;
+  /* 标题加一行说明的两行图标位（扫描与采集通知卡）：两行行高之和，随根字号缩放。 */
+  --icon-lead: calc(var(--text-body-medium--line-height, 1.25rem) + var(--text-caption-1-regular--line-height, 1rem));
+}
+
+/* 控件高度四档，用法见 `docs/zh-CN/dev/DESIGN_GUIDELINES.md` 第 11 节；遗留壳 `web/css/01-base.css` 的 `:root` 同名同值。 */
+:root {
+  --control-h-inline: 28px; /* 行内档：标签、标签删除、标题旁的小工具 */
+  --control-h-compact: 32px; /* 紧凑档：行操作、卡片悬浮动作、卡内次级操作、筛选条 */
+  --control-h: 36px; /* 默认档：表单字段与同组按钮、页面与分区操作、页签外框、导航 */
+  --control-h-large: 40px; /* 大档：顶栏搜索与图标键、播放器控制条、首页厂牌胶囊 */
 }
 
 /* 阴影 token 改由 `--elevation-*` 给值。Tailwind v4 为了让 `shadow-<颜色>` 能换色，把
@@ -72,6 +127,8 @@
   -moz-osx-font-smoothing: grayscale;
   font-variant-ligatures: contextual;
   font-kerning: normal;
+  /* 独立页面包不带遗留壳的 `html` 规则（`web/css/01-base.css`），中西文间距在这里再给一次。 */
+  text-autospace: normal;
 }
 
 /* `web/board.css` 在 `:root` 上给同名 token 另定了值，旧样式表排在后面会盖过 theme.css。
@@ -131,7 +188,35 @@
   --card-hover: color-mix(in srgb, var(--color-background-secondary-default) 95%, var(--color-text-primary));
 }
 
-/* 把上面两个值接成 `bg-card-footer`、`bg-card-hover` 两个颜色工具类。必须是 `inline`：普通
+/* 封面、头像、缩略图、照片格在没有图时露出来的那块底。格子摆在哪种面上都有：primary 卡面、表格行、
+ * 悬停行、选中行、secondary 填充面。实色 token 在暗色里互相撞——tertiary 与 primary 同为
+ * neutral-800；遗留层的 `--sunk` 与 `--ground` 明暗两档都落在 secondary——放错一处，格子就和底下
+ * 那层一模一样。这里取半透明的主文字色，叠在哪层上都比那层深（浅色）或亮（暗色）一档，悬停、选中
+ * 跟着走；浅色压白约等于原来的 tertiary（neutral-200）。`:root` 那份给遗留样式表，`.peach-react`
+ * 那份读的是上面重新声明过的文字色。由 `frontend/e2e/media-frame-contrast.test.ts` 守。 */
+:where(:root, .peach-react) {
+  --media-placeholder: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
+}
+
+/* 深浅两档要落在不同层级的面，上游没有一个 token 两档都对，组件里就会写 `dark:` 改底色。
+ * 这几个值替组件切换明暗，组件只写一个工具类。`:root`、`.dark` 那份给渲染到子树外的浮层。
+ * - 分组面：浅色是页面底上的填充面，深色比页面亮一档。组头比组身深一档。
+ * - 分段选中面：深色的 primary 与轨道（tertiary）同为 neutral-800，深色改用悬停那档。
+ * - 透底悬停：盖在图上的小按钮悬停时透出底下的图。深色的悬停色本身带 60% 透明，浅色补同样的 60%。 */
+:where(:root, .peach-react) {
+  --group-surface: var(--color-background-secondary-default);
+  --group-header: var(--color-background-tertiary-default);
+  --segment-selected: var(--color-background-primary-default);
+  --hover-see-through: color-mix(in oklab, var(--color-background-primary-hover) 60%, transparent);
+}
+:where(.dark, .dark .peach-react) {
+  --group-surface: var(--color-background-primary-default);
+  --group-header: var(--color-background-secondary-default);
+  --segment-selected: var(--color-background-primary-hover);
+  --hover-see-through: var(--color-background-primary-hover);
+}
+
+/* 把上面几个值接成 `bg-card-footer`、`bg-card-hover`、`bg-media-placeholder` 颜色工具类。必须是 `inline`：普通
  * `@theme` 把 `--color-card-*: var(--card-*)` 声明在 `:root` 上，那里没有 `--card-*`，
  * 根上就解析成透明再往下继承，React 子树里的真值读不到。`inline` 让工具类在元素上直接写
  * `var(--card-*)`，取到的是 `.peach-react` 里那一份；子树外没有卡片，落回透明。
@@ -141,6 +226,11 @@
 @theme inline {
   --color-card-footer: var(--card-footer, transparent);
   --color-card-hover: var(--card-hover, transparent);
+  --color-media-placeholder: var(--media-placeholder);
+  --color-group-surface: var(--group-surface);
+  --color-group-header: var(--group-header);
+  --color-segment-selected: var(--segment-selected);
+  --color-hover-see-through: var(--hover-see-through);
 }
 
 /* BoardUI 这一族控件共用两档高度：Button 写着 `h-9`／`h-8`，Input 也是 36px／32px。
@@ -171,31 +261,57 @@
  * 悬停与聚焦仍归组件自己那圈 ring，所以这条只认没有这两个状态的那一刻；用 outline 而不是
  * ring，是因为 ring 的 box-shadow 归组件，改写它就会连带盖掉那两个状态。
  * 外壳是 TextField 下那个 React Aria Group（`data-rac`）；它没有 aria-label 时 role 落成
- * presentation，所以不能按 role 认。失败态的框线归下一条，这里让开。 */
-.peach-react [data-input-size] > div[data-rac]:not([data-hovered]):not([data-focus-within]):not([data-invalid]) {
+ * presentation，所以不能按 role 认。无框、玻璃和失败态输入由各自样式处理。 */
+.peach-react [data-input-size]:not(:where([data-input-appearance="plain"], [data-glass-filter-fields] *))
+  > div[data-rac]:not([data-hovered]):not([data-focus-within]):not([data-invalid]) {
   outline: 1px solid var(--color-border-button-default);
   outline-offset: -1px;
 }
 
-/* 输入框的失败态：填充照静止态，只把框线换成 danger 色，聚焦时那圈 ring 也是 danger 色。
- * BoardUI 默认整块铺粉底、下面的原因写红字；Peach 的失败态统一按 Vercel Fieldset 只让框线变色，
- * 原因照常写在框下，用说明文字的颜色。上游副本不改（`boardui/ORIGIN.md`），在这里统一压过去。 */
-.peach-react [data-input-size] > div[data-rac][data-invalid] {
+/* 失败态保留中性填充，框线、焦点和错误提示沿用 BoardUI 的错误色。 */
+.peach-react [data-input-size] > div[data-rac][data-invalid],
+.peach-react [data-settings-field][data-invalid] > button[aria-haspopup="listbox"] {
   background-color: var(--color-background-tertiary-default);
+}
+
+.peach-react [data-input-size] > div[data-rac][data-invalid] {
   color: var(--color-foreground-icon-tertiary);
   outline: 1px solid var(--color-border-error-default);
   outline-offset: -1px;
 }
 
-.peach-react [data-input-size] > div[data-rac][data-invalid][data-focus-within] {
+.peach-react [data-settings-field][data-invalid] > button[aria-haspopup="listbox"] {
+  border-color: var(--color-border-error-default);
+}
+
+.peach-react [data-input-size] > div[data-rac][data-invalid][data-focus-within],
+.peach-react [data-settings-field][data-invalid] > button[aria-haspopup="listbox"]:focus-visible {
   --tw-ring-color: var(--color-border-error-default);
 }
 
-.peach-react [data-input-size] > [slot="errorMessage"] {
-  color: var(--color-text-secondary);
+.peach-react [data-input-size] input[aria-invalid="true"]::placeholder {
+  color: var(--color-text-tertiary);
 }
 
-.peach-react [data-input-size] input[aria-invalid="true"]::placeholder {
+/* BoardUI 的 NumberField 让步进键那一组用 `-me-1` 伸进字段的右内边距，内容层因此横向溢出 4px。
+ * 这里把那 4px 从字段右内边距里扣掉、步进键不再外伸，步进键离框边的距离不变。
+ * 字段内边距 32px 高一档是 6px，36px 高一档是 8px。 */
+.peach-react div[data-rac]:has(> div > span > [slot="increment"]) {
+  padding-inline-end: var(--spacing);
+}
+
+.peach-react div[data-rac][class~="h-8"]:has(> div > span > [slot="increment"]) {
+  padding-inline-end: calc(var(--spacing) * 0.5);
+}
+
+.peach-react div[data-rac] > div > span:has(> [slot="increment"]) {
+  margin-inline-end: 0;
+}
+
+/* BoardUI 的 Input 与 Textarea 聚焦时把占位符提到正文色，空框看着像已经填了值；
+ * 这里让占位符聚焦前后都是同一档浅色。BoardUI 副本不改（ADR-0031）。 */
+.peach-react [data-input-size] input:focus::placeholder,
+.peach-react textarea:focus::placeholder {
   color: var(--color-text-tertiary);
 }
 
@@ -220,4 +336,12 @@
 
 .peach-react :is([class~="overflow-x-auto"], [data-horizontal-scroll])::-webkit-scrollbar {
   display: none;
+}
+
+[data-ai-provider-logo="opencode"]::before {
+  content: '';
+  height: 80%;
+  aspect-ratio: 4 / 5;
+  background-color: currentColor;
+  mask: url('./components/logos/opencode-logo-transparent-light.svg') center / contain no-repeat;
 }

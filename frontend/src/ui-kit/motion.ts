@@ -36,10 +36,13 @@ export function swapText(el:any,text:unknown,{html=false}={}):void{
   if(previous===next&&(el.textContent||'').length)return;
   el.dataset.swapText=next;
   el.classList.add('textswap');
-  if(previous===undefined||previous===next){write();return}
+  if(previous===undefined||previous===next||window.matchMedia('(prefers-reduced-motion: reduce)').matches){
+    el.classList.remove('leaving','entering');write();return;
+  }
   el.classList.remove('entering');
   el.classList.add('leaving');
   const enter=()=>{
+    if(el.dataset.swapText!==next)return;
     el.classList.remove('leaving');
     write();
     el.classList.add('entering');
@@ -90,21 +93,13 @@ export function dissolveValue(input:any,host:any=input&&input.parentElement,
   input.classList.remove('dissolving');
   input.value='';
   if(!text||!input.isConnected)return ()=>{};
-  const box=input.getBoundingClientRect(),frame=host.getBoundingClientRect();
-  if(!box.width)return ()=>{};
-  const ghost=document.createElement('span');
-  ghost.className='cleardissolve';
-  ghost.setAttribute('aria-hidden','true');
+  const ghost=inputGhost(input,host,'cleardissolve');
+  if(!ghost)return ()=>{};
   const value=document.createElement('span');
   value.dataset.dissolveValue='';
   value.textContent=text;
   value.style.transform=`translateX(-${Math.max(0,scrollLeft)}px)`;
   ghost.append(value);
-  const style=getComputedStyle(input);
-  Object.assign(ghost.style,{left:`${box.left-frame.left-host.clientLeft}px`,
-    top:`${box.top-frame.top-host.clientTop}px`,width:`${box.width}px`,height:`${box.height}px`,
-    boxSizing:'border-box',padding:style.padding,font:style.font,lineHeight:style.lineHeight,
-    letterSpacing:style.letterSpacing,textAlign:style.textAlign,direction:style.direction});
   input.classList.add('dissolving');
   host.append(ghost);
   let active=true,timer:ReturnType<typeof setTimeout>|null=null;
@@ -123,14 +118,66 @@ export function dissolveValue(input:any,host:any=input&&input.parentElement,
   return drop;
 }
 
+/** 照输入框此刻的位置、内边距和字体摆一层空的覆盖层，字落在框里同一处；框不可见时是 null。 */
+function inputGhost(input:any,host:any,className:string):HTMLSpanElement|null{
+  const box=input.getBoundingClientRect(),frame=host.getBoundingClientRect();
+  if(!box.width)return null;
+  const ghost=document.createElement('span');
+  ghost.className=className;
+  ghost.setAttribute('aria-hidden','true');
+  const style=getComputedStyle(input);
+  Object.assign(ghost.style,{left:`${box.left-frame.left-host.clientLeft}px`,
+    top:`${box.top-frame.top-host.clientTop}px`,width:`${box.width}px`,height:`${box.height}px`,
+    boxSizing:'border-box',padding:style.padding,font:style.font,lineHeight:style.lineHeight,
+    letterSpacing:style.letterSpacing,textAlign:style.textAlign,direction:style.direction});
+  return ghost;
+}
+
+/**
+ * 输入框的占位字换一句：旧字往上糊掉，新字从下方回到原位，同 `swapText`。
+ *
+ * 占位字是输入框自己画的，做不了动画：这里照它的位置和颜色摆一层，让那一层去换，换的这段
+ * 时间收起框里的占位字，换完摘掉这一层。`placeholder` 当场就改成新的，读屏和回车读到的都是它。
+ * 框里有字、框不可见或要求减弱动效时直接改，不放动画。返回撤销函数：动画中途开始打字就收掉。
+ */
+export function rollPlaceholder(input:any,next:string,host:any=input&&input.parentElement):()=>void{
+  if(!input)return ()=>{};
+  const previous=input.placeholder;
+  host?.querySelectorAll(':scope > .placeholderroll').forEach((node:Element)=>node.remove());
+  input.classList.remove('placeholderrolling');
+  input.placeholder=next;
+  if(!host||!previous||previous===next||input.value||!input.isConnected
+    ||window.matchMedia('(prefers-reduced-motion: reduce)').matches)return ()=>{};
+  const ghost=inputGhost(input,host,'placeholderroll');
+  if(!ghost)return ()=>{};
+  ghost.style.color=getComputedStyle(input,'::placeholder').color;
+  const line=document.createElement('span');
+  ghost.append(line);
+  input.classList.add('placeholderrolling');
+  host.append(ghost);
+  swapText(line,previous);
+  line.getBoundingClientRect();
+  swapText(line,next);
+  let active=true;
+  const drop=()=>{
+    if(!active)return;
+    active=false;
+    clearTimeout(timer);
+    ghost.remove();
+    if(!host.querySelector(':scope > .placeholderroll'))input.classList.remove('placeholderrolling');
+  };
+  /* 退场与进场各一段 `--motion-swap`；`swapText` 自己的兜底是 400ms，这里留足两段再收。 */
+  const timer=setTimeout(drop,900);
+  return drop;
+}
+
 /* 计数徽标上一次是多少。徽标所在的那一排每次筛选都整块重画，节点本身留不住上一个值，
    所以记在这里，键由调用方给的范围加徽标自己的键拼成。 */
 const badgeCounts=new Map<string,string>();
 /**
- * 一排计数徽标里值真变了的那几枚弹一下，其余的不动。
+ * 一排计数徽标里只给值变了的那几枚加淡入。
  *
- * 首次见到某一枚不弹：那是它第一次出现在这个范围里，整排一起弹是一屏烟花，而它要说的
- * 是「这一枚刚变了」。`scope` 区分同一个键在不同排里的计数（顶部筛选条和抽屉各有一份）。
+ * 首次出现直接显示。`scope` 区分同一个键在不同排里的计数。
  */
 export function popBadges(root:any,scope=''):void{
   if(!root)return;
@@ -140,9 +187,9 @@ export function popBadges(root:any,scope=''):void{
     badgeCounts.set(key,next);
     el.classList.add('countbadge');
     if(previous===undefined||previous===next)return;
-    el.classList.add('popped');
+    el.classList.add('fading');
     el.getBoundingClientRect();
-    el.classList.remove('popped');
+    el.classList.remove('fading');
   });
 }
 

@@ -10,6 +10,9 @@ import { apiGet } from '../../api';
 import type { BarRow } from '../charts/bar-card';
 import type { ActivityCounts } from '../charts/heat';
 import { queryClient } from '../query';
+import { t } from '../../i18n';
+import { rememberedPageSize } from '../components/page-size-preferences';
+import { serverLabel } from '../../core/server-text';
 
 export const STATS_URL = '/api/stats';
 /** 整页共用这一个键。 */
@@ -21,12 +24,68 @@ export interface LocationCount { k: string; n: number; bytes: number; videos: nu
 /** 按媒体库分的库存。`name` 是用户给这个库起的名字。 */
 export interface LibraryCount { k: string; name: string; icon: string; videos: number; bytes: number }
 
-/** 一个计数。服务端某一项取不到时回 null，页面读成「未取得」。 */
+/** 一个计数。服务端以 null 标记未知的计数。 */
 export type Count = number | null;
 
 /** 视频的资料归属：分母是 `videos`，其余几项是已经有那一项的条数。 */
 export interface Attribution {
-  videos: number; creator: Count; code: Count; studio: Count; thumb: Count; duration: Count;
+  videos: number; tags: Count; creator: Count; code: Count; studio: Count; thumb: Count; duration: Count;
+}
+
+export const COVERAGE_LABELS = {
+  tags: ['manage:stats.hasContentTags', 'manage:stats.missingContentTags'],
+  thumb: ['manage:stats.framesExtracted', 'manage:stats.missingFrames'],
+  creator: ['manage:stats.hasCreator', 'manage:stats.missingCreator'],
+  code: ['manage:stats.hasCode', 'manage:stats.missingCode'],
+  studio: ['manage:stats.hasLabel', 'manage:stats.missingStudio'],
+  duration: ['manage:stats.durationProbed', 'manage:stats.missingDuration'],
+} as const satisfies Record<Exclude<keyof Attribution, 'videos'>, readonly [string, string]>;
+
+export type CoverageField = keyof typeof COVERAGE_LABELS;
+export type CoverageState = 'present' | 'missing';
+
+/** 统计读数点进首页的地址：来源不设限、不只看有预览图的，首页数出的部数和这里的读数是同一批。 */
+export function catalogHref(filters: Record<string, string>): string {
+  return `/?${new URLSearchParams({ loc: '', thumb: '0', ...filters })}`;
+}
+
+export function statsPath(search: string, changes: Record<string, string | null>): string {
+  const params = new URLSearchParams(search);
+  for (const [key, value] of Object.entries(changes)) {
+    if (value) params.set(key, value);
+    else params.delete(key);
+  }
+  return params.size ? `/stats?${params}` : '/stats';
+}
+
+export function coverageRoute(search: string) {
+  const params = new URLSearchParams(search);
+  const field = params.get('metric');
+  const state = params.get('state') ?? 'present';
+  if (!field || !Object.hasOwn(COVERAGE_LABELS, field) || (state !== 'missing' && state !== 'present')) return null;
+  const rawPage = Number(params.get('page'));
+  const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  const size = Number(params.get('limit'));
+  const limit = [10, 20, 50, 100].includes(size) ? size : rememberedPageSize('stats-coverage');
+  const sort = params.get('sort') ?? '';
+  return { field: field as CoverageField, state: state as CoverageState, page, limit,
+    sort: ['title', 'code', 'location', 'name'].includes(sort) ? sort : '',
+    desc: params.get('dir') === 'desc', q: params.get('q')?.trim() ?? '' };
+}
+
+type CoverageRoute = NonNullable<ReturnType<typeof coverageRoute>>;
+export interface StatsItem {
+  id: number; name: string | null; code: string | null; catalog_title: string | null; location: string; library_id?: string;
+}
+export function statsItemsQuery({ field, state, page, limit, sort, desc, q }: CoverageRoute) {
+  const params = new URLSearchParams({ field, state, page: String(page), limit: String(limit) });
+  if (sort) { params.set('sort', sort); params.set('dir', desc ? 'desc' : 'asc') }
+  if (q) params.set('q', q);
+  return {
+    queryKey: ['stats-items', params.toString()] as const,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      apiGet<{ total: number; page: number; items: StatsItem[] }>(`${STATS_URL}/items?${params}`, signal),
+  };
 }
 
 /** 一个标签来源覆盖了多少条标签、多少个视频。 */
@@ -42,8 +101,8 @@ export interface Consumption {
 /** 按文件类型分的条目数。`k` 是 `video`／`image`／`archive` 这些媒介代号。 */
 export interface MediumCount { k: string; n: number; bytes: number }
 
-/** 视频的一个时长或画质分档。 */
-export interface BandCount { k: string; n: number }
+/** 视频的一个时长或画质分档。`k` 是账本里的取值；要翻译的档带显示名的 `label_code`。 */
+export interface BandCount { k: string; n: number; label_code?: string }
 
 /** 播放过 `k` 次的作品有 `n` 个。 */
 export interface ReplayCount { k: number; n: number }
@@ -54,9 +113,11 @@ export interface RecentPlay {
   duration: number | null; max_reached: number | null; o_count: number; kind: string;
 }
 
-/** 一个存储卷。离线或取不到容量时 `total` 是 null，此时不画使用率。 */
+/** 一个存储卷。离线或取不到容量时 `total` 是 null，此时不画使用率。
+ *  `label` 是服务端按中文渲染好的显示名，配 `label_code` 与 `label_params`。 */
 export interface StorageVolume {
-  kind: string; label: string; root: string | null; online: boolean;
+  kind: string; label: string; label_code?: string | null; label_params?: Record<string, unknown>;
+  root: string | null; online: boolean;
   free: number | null; used: number | null; total: number | null;
 }
 
@@ -89,17 +150,23 @@ export const fetchStats = (signal?: AbortSignal) => apiGet<StatsData>(STATS_URL,
  *
  * 不给 `staleTime`。这一页读的是数据库此刻的样子，每进一次都该重新问一遍；缓存住的话，
  * 扫完一批回来看到的还是进页面之前那个数。 */
-export async function prefetchStats(signal: AbortSignal): Promise<void> {
-  await queryClient.fetchQuery({ queryKey: STATS_KEY, queryFn: () => fetchStats(signal) });
+export async function prefetchStats(signal: AbortSignal, search = ''): Promise<void> {
+  const route = coverageRoute(search);
+  if (route) {
+    const query = statsItemsQuery(route);
+    await queryClient.fetchQuery({ queryKey: query.queryKey, queryFn: () => query.queryFn({ signal }) });
+  } else {
+    await queryClient.fetchQuery({ queryKey: STATS_KEY, queryFn: () => fetchStats(signal) });
+  }
 }
 
 /** 取得了的计数：null、NaN 与无穷都不算。 */
 export const known = (value: Count | undefined): value is number =>
   value != null && Number.isFinite(value);
 
-/** 一个计数的读法：千分位；取不到时读「未取得」。 */
+/** 按千分位显示计数，保留未知状态。 */
 export const fmtCount = (value: Count | undefined): string =>
-  (known(value) ? value.toLocaleString() : '未取得');
+  (known(value) ? value.toLocaleString() : t('manage:shared.unknown'));
 
 /** 整数百分比，夹在 0 到 100 之间。分母是 0 或取不到时读 0，不是 NaN。 */
 export const percentOf = (value: Count | undefined, total: Count | undefined): number =>
@@ -114,12 +181,12 @@ export const percentText = (value: Count | undefined, total: Count | undefined):
 
 /** 累计播放时长：不到一小时读分钟，不到 48 小时读小时，再往上读天。 */
 export const playedFor = (seconds: Count | undefined): string => {
-  if (!known(seconds)) return '未取得';
+  if (!known(seconds)) return t('manage:shared.notFound');
   const value = Math.max(0, seconds);
   if (value >= 48 * 3600) {
-    return `${(value / 86_400).toLocaleString(undefined, { maximumFractionDigits: 1 })} 天`;
+    return t('manage:stats.durationDays', { count: value / 86_400 });
   }
-  return value >= 3600 ? `${(value / 3600).toFixed(1)} 小时` : `${Math.round(value / 60)} 分钟`;
+  return value >= 3600 ? t('manage:stats.durationHours', { count: value / 3600 }) : t('manage:stats.durationMinutes', { count: Math.round(value / 60) });
 };
 
 /** 真实看过的比例：播放秒数占时长，封顶 100%。时长未取得时读 0。 */
@@ -134,9 +201,9 @@ export const reachedShare = (row: RecentPlay): number => (row.max_reached || 0) 
  * 真实看过的比例比到达位置低一大截，说明中间大段是拖过去的——那和从头看到尾是两回事，
  * 一行里只显示一个百分比的话读者分不出来。 */
 export const watchNote = (row: RecentPlay): string => {
-  if (row.kind === 'online') return '在线直接观看';
-  if (watchedShare(row) < reachedShare(row) - 25) return '快进扫过';
-  return row.o_count ? `高潮 ${row.o_count}` : '正常观看';
+  if (row.kind === 'online') return t('manage:stats.watchedOnline');
+  if (watchedShare(row) < reachedShare(row) - 25) return t('manage:stats.skimmed');
+  return row.o_count ? t('manage:stats.climaxNote', { count: row.o_count }) : t('manage:stats.watchedNormally');
 };
 
 /** 点进去的去处。在线追更的条目不在馆藏里，走它自己那条详情路由。 */
@@ -144,7 +211,8 @@ export const playedItemUrl = (row: RecentPlay): string =>
   `${row.kind === 'online' ? '/posts/' : '/assets/'}${row.id}`;
 
 /** 径向图里的一段。`bytes` 是这一段占的体积，图例格子里读成它的大小。 */
-export interface RadialSlice { name: string; value: number; bytes?: number; mark?: string }
+/** `href` 是这一段在首页的筛选地址；尾部并成的「其余 N 项」没有。 */
+export interface RadialSlice { name: string; value: number; bytes?: number; mark?: string; href?: string }
 
 /** 一张径向图最多画几圈：图表色只有六档，第七圈起颜色就和前面的重了。 */
 export const RADIAL_MAX = 6;
@@ -157,7 +225,7 @@ export function radialSlices(rows: RadialSlice[], max = RADIAL_MAX): RadialSlice
   const ranked = [...slices].sort((a, b) => b.value - a.value);
   const rest = ranked.slice(max - 1);
   return [...ranked.slice(0, max - 1), {
-    name: `其余 ${rest.length.toLocaleString()} 项`,
+    name: t('manage:stats.otherItems', { count: rest.length }),
     value: rest.reduce((sum, row) => sum + row.value, 0),
     bytes: rest.reduce((sum, row) => sum + (row.bytes ?? 0), 0),
   }];
@@ -177,8 +245,8 @@ export const radialBarSize = (count: number): number =>
 
 /** 文件类型的显示名。与馆藏里资源卡片的叫法相同。 */
 const MEDIUM_LABEL: Record<string, string> = {
-  video: '视频', image: '图片', illustration: '插画', archive: '压缩包',
-  audio: '音频', account: '账号', other: '其它文件',
+  video: t('manage:processingTraffic.sourceVideos'), image: t('manage:stats.mediumImage'), illustration: t('manage:stats.mediumIllustration'), archive: t('manage:stats.mediumArchive'),
+  audio: t('manage:stats.mediumAudio'), account: t('manage:stats.mediumAccount'), other: t('manage:stats.mediumOther'),
 };
 
 /** 按文件类型分的条目数，多的在前。 */
@@ -188,12 +256,12 @@ export const mediumRows = (rows: MediumCount[]): BarRow[] =>
 
 /** 时长分档的显示名。分界同 `media_probe.context_fields`：300、900、2400 秒。 */
 const LENGTH_LABEL: Record<string, string> = {
-  速食: '<5 分钟', 短: '5–15 分钟', 中: '15–40 分钟', 长: '>40 分钟',
+  quick: t('manage:stats.lengthUnder5'), short: t('manage:stats.length5to15'), medium: t('manage:stats.length15to40'), long: t('manage:stats.lengthOver40'),
 };
 
-/** 时长与画质分档，顺序由服务端给。时长换成分钟区间，画质原样。 */
+/** 时长与画质分档，顺序由服务端给。时长换成分钟区间，画质带 code 的档取译文，其余原样。 */
 export const bandRows = (rows: BandCount[], labels: Record<string, string> = {}): BarRow[] =>
-  rows.map((row) => ({ name: labels[row.k] ?? row.k, value: row.n }));
+  rows.map((row) => ({ name: labels[row.k] ?? serverLabel(row.label_code ?? '', row.k), value: row.n }));
 
 export const lengthRows = (rows: BandCount[]): BarRow[] => bandRows(rows, LENGTH_LABEL);
 

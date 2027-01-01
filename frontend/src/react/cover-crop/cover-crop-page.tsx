@@ -8,29 +8,25 @@
  * 默认框满高贴右缘、按正封宽高比取宽：封套是「背面 | 书脊 | 正面」，人要改的多半
  * 只是折痕落在哪一列。比例可以解锁，因为版式不规整的封套确实存在。
  */
-import { useRef, useState } from 'react';
-import { RiCloseLine } from '@remixicon/react';
+import { useState, type CSSProperties } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { UNSAFE_PortalProvider } from 'react-aria';
-import { Heading } from 'react-aria-components';
 
 import { Button } from '@/components/base/buttons/button';
-import { IconButton } from '@/components/base/buttons/icon-button';
 import { Switch } from '@/components/base/switch/switch';
 
 import { errorMessage } from '../../api';
 import {
-  clampBox, defaultPanelBox, isUsableSize, type CropBox, type CropSize,
+  clampBox, defaultPanelBox, isUsableSize, windowStyle, type CropBox, type CropSize,
 } from '../../crop-geometry';
 import { PANEL_ASPECT } from '../../jav-artwork';
 import type { CoverCropProps } from '../bundle';
-import { ModalFrame, ModalGlyph } from '../components/modal-frame';
+import { ModalFrame, ModalHeader } from '../components/modal-frame';
 import { Note } from '../components/note';
-import { overlayHost } from '../components/overlay-host';
 import { useOverlayScrollbar } from '../components/overlay-scrollbar';
 import { CropFrame } from '../crop/crop-frame';
 import { busyProps } from '../settings/use-action';
 import { sendCoverCrop } from './cover-crop';
+import { t } from '../../i18n';
 
 /** 雪碧图里的 Lucide `crop`。这枚键和旧版工具条的定位、同步删除排在一行，那两枚是
  *  15px、线宽 2 的线条字形；Remix 那枚是填充轮廓，并排看笔画粗一圈。 */
@@ -43,24 +39,23 @@ function CropIcon({ className }: { className: string }) {
   );
 }
 
-export function CoverCrop({ code, coverUrl, box, onSaved }: CoverCropProps) {
+export function CoverCrop({ code, coverUrl, box, onSaved, labelled = false }: CoverCropProps & { labelled?: boolean }) {
   const [open, setOpen] = useState(false);
-  const anchor = useRef<HTMLButtonElement>(null);
+  const trigger = { type: 'button' as const, 'aria-haspopup': 'dialog' as const, 'data-cover-crop': '',
+    'aria-label': t('catalog:coverCrop.cropFor', { code }), title: t('catalog:coverCrop.buttonTip'),
+    onClick: () => setOpen(true) };
   return (
     <>
-      <button ref={anchor} type="button" aria-haspopup="dialog" data-cover-crop
-        aria-label={`裁剪 ${code} 的封面`} title="裁剪封面：框出正封那一块"
-        onClick={() => setOpen(true)}
+      {labelled ? <Button variant="secondary" size="small" {...trigger}>
+        <span data-copy-key="catalog.coverCrop.title">{t('catalog:coverCrop.title')}</span>
+      </Button> : <button {...trigger}
         className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-secondary outline-none transition-colors hover:bg-background-primary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring">
         <CropIcon className="size-3.75" />
-      </button>
-      {/* 详情页是 `showModal()` 开的原生 dialog，弹层要挂进同一层才盖得住它。 */}
-      <UNSAFE_PortalProvider getContainer={() => overlayHost(anchor.current)}>
-        <ModalFrame isOpen={open} onOpenChange={setOpen} width="cover-crop" label="裁剪封面">
-          <CropBody code={code} coverUrl={coverUrl} box={box} onSaved={onSaved}
-            close={() => setOpen(false)} />
-        </ModalFrame>
-      </UNSAFE_PortalProvider>
+      </button>}
+      <ModalFrame isOpen={open} onOpenChange={setOpen} width="cover-crop" label={t('catalog:coverCrop.title')}>
+        <CropBody code={code} coverUrl={coverUrl} box={box} onSaved={onSaved}
+          close={() => setOpen(false)} />
+      </ModalFrame>
     </>
   );
 }
@@ -87,39 +82,45 @@ function CropBody({ code, coverUrl, box: saved, onSaved, close }: CoverCropProps
   }
 
   const busy = submit.isPending;
+  const previewRatio = box ? (box.x1 - box.x0) / (box.y1 - box.y0) : PANEL_ASPECT;
+  const preview = size && box ? windowStyle(box, size) : null;
   return (
     <>
-      <div className="flex shrink-0 items-start gap-4 p-5">
-        <ModalGlyph><CropIcon className="size-6" /></ModalGlyph>
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <Heading slot="title" className="text-title-3-semibold text-text-primary">裁剪封面</Heading>
-          <p className="text-body-2-regular text-text-secondary">
-            {code}：框出正封那一块，封面原图不动。拖动方框移动，滚轮或角上那枚方块改大小。
-          </p>
-          {submit.error ? <Note tone="error">{errorMessage(submit.error)}</Note> : null}
+      <ModalHeader title={t('catalog:coverCrop.title')} description={<>{code}{t('catalog:coverCrop.hint')}</>} onClose={close} />
+      <div ref={frame} data-modal-body="footer" data-modal-content="" className="flex flex-1 flex-col items-center gap-4 overflow-y-auto">
+        {submit.error ? <Note tone="error">{errorMessage(submit.error)}</Note> : null}
+        <div className="flex w-full min-w-0 flex-col items-center justify-center gap-4 sm:flex-row">
+          <div className="flex min-w-0 justify-center">
+            <CropFrame src={coverUrl} aspect={locked ? PANEL_ASPECT : null} box={box} size={size}
+              label={t('catalog:coverCrop.frameLabel', { code })}
+              onSize={(next) => { if (isUsableSize(next)) ready(next) }}
+              onBox={setBox} />
+          </div>
+          {preview ? <figure className="flex shrink-0 items-center gap-2 sm:flex-col">
+            <div data-crop-preview="" className="relative aspect-(--crop-ratio) w-(--crop-preview-width) overflow-hidden rounded-sm bg-background-secondary-default"
+              style={{ '--crop-ratio': previewRatio,
+                '--crop-preview-width': `min(clamp(56px, 12vw, 132px), calc(clamp(72px, 18vw, 192px) * ${previewRatio}))` } as CSSProperties}>
+              <img alt="" src={coverUrl} draggable={false} className="absolute max-w-none left-(--crop-left) top-(--crop-top) w-(--crop-width) h-(--crop-height)"
+                style={{ '--crop-left': preview.left, '--crop-top': preview.top, '--crop-width': preview.width, '--crop-height': preview.height } as CSSProperties} />
+            </div>
+            <figcaption className="text-caption-1-regular text-text-secondary" data-copy-key="catalog.coverCrop.preview">{t('catalog:coverCrop.preview')}</figcaption>
+          </figure> : null}
         </div>
-        <IconButton icon={RiCloseLine} size="small" aria-label="关闭" onClick={close} />
       </div>
-      <div ref={frame} className="flex min-h-0 flex-1 flex-col items-center gap-4 overflow-y-auto border-t border-separator-border px-5 py-4">
-        <CropFrame src={coverUrl} aspect={locked ? PANEL_ASPECT : null} box={box} size={size}
-          label={`${code} 的正封取景框`}
-          onSize={(next) => { if (isUsableSize(next)) ready(next) }}
-          onBox={setBox} />
-      </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-separator-border p-5">
+      <footer data-modal-footer="spread">
         <Switch isSelected={locked} onChange={(next) => {
           setLocked(next);
           if (next && box && size) setBox(clampBox(box, size, PANEL_ASPECT));
         }}>
-          <span className="text-body-2-regular text-text-secondary">锁定正封比例</span>
+          <span className="text-body-2-regular text-text-secondary">{t('catalog:coverCrop.lockRatio')}</span>
         </Switch>
         <div className="flex flex-1 flex-wrap items-center justify-end gap-3">
           <Button variant="secondary" {...busyProps(busy)}
-            onClick={() => { if (!busy) submit.mutate(null) }}>恢复默认</Button>
+            onClick={() => { if (!busy) submit.mutate(null) }}>{t('catalog:shared.reset')}</Button>
           <Button disabled={!box || !size} {...busyProps(busy)}
-            onClick={() => { if (box && !busy) submit.mutate(box) }}>用这一块</Button>
+            onClick={() => { if (box && !busy) submit.mutate(box) }}>{t('catalog:avatarPicker.useArea')}</Button>
         </div>
-      </div>
+      </footer>
     </>
   );
 }

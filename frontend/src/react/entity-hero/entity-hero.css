@@ -1,17 +1,17 @@
-/* 实体资料页的资料卡（`entity-hero-page.tsx`、`hero-pop.tsx`、`name-picker.tsx`）。
+/* 实体资料页的资料卡（`entity-hero-page.tsx`、`hero-pop.tsx`、`profile-editor.tsx`）。
  *
  * 取值同这块迁到 React 之前壳里那一版：`web/css/07-entity.css` 的资料卡一族加 Board 覆盖层
  * （`web/board.css` 的 `.entityhero` 那几条与首页头像格那套共享规则），以及
  * `web/css/19-immersive.css` 760px 以下的单列居中。骨架（`entitySkeletonHtml`）仍用旧类名画，
  * 它的几何写在旧样式表里；这里的每一个尺寸都要和它对得上，骨架换成真卡时高度才不跳。
  *
- * 选择器全用 `data-*`：旧样式表不分层、排在后面，写旧类名会被接管。颜色读遗留层的 `--ground`、
- * `--ink`、`--muted`、`--hover` 这组：它们在 `:root` 上按 Board 的值算好再继承进来，而
- * `.peach-react` 上重新声明的 `--color-*` 是上游 theme.css 的值，读那一组会和骨架、和页面上
- * 其余部分差一档。字体同理，取 Board 正文那一副（`--board-body`），CJK 才落在同一款字上。 */
+ * 选择器全用 `data-*`：旧样式表不分层、排在后面，写旧类名会被接管。颜色、字阶与圆角读 Board token；
+ * 骨架读的遗留变量在 `:root` 上接到同一批 token（`web/board.css`，三种主题选择都接），
+ * 两边读到的是同一个值。 */
 
 /* ── 卡 ──
- * 一块 --ground 底、18px 圆角、不描边的卡。`overflow:hidden` 让底带的直角被卡的圆角裁掉。 */
+ * 一块 `--color-background-secondary-default` 底、16px 圆角、不描边的卡。`overflow:hidden` 让底带的直角
+ * 被卡的圆角裁掉。骨架 `.entityhero`（`web/board.css`）取同一档圆角。 */
 .peach-react [data-entity-card] {
   display: flex;
   flex-direction: column;
@@ -19,15 +19,15 @@
   max-width: 100%;
   margin: 0 0 22px;
   overflow: hidden;
-  border-radius: 18px;
-  background: var(--ground);
-  color: var(--ink);
-  font: var(--board-body);
+  border-radius: var(--radius-2xl);
+  background: var(--color-background-secondary-default);
+  color: var(--color-text-primary);
+  font: 400 var(--text-body-regular)/var(--text-body-regular--line-height) var(--font-sans);
   letter-spacing: 0;
 }
 /* 全站焦点环（`01-base.css`）把 React 子树排除在外，这里自己画同一副。 */
 .peach-react [data-entity-card] :is(a, button, [tabindex]):focus-visible {
-  outline: 2px solid var(--tungsten);
+  outline: 2px solid var(--color-border-focus-ring);
   outline-offset: 2px;
 }
 
@@ -89,14 +89,14 @@
   aspect-ratio: 1;
   overflow: hidden;
   border-radius: 50%;
-  background: var(--overlay-5);
-  color: var(--muted);
-  font-size: var(--fs-4xl);
+  background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
+  color: var(--color-text-secondary);
+  font-size: var(--text-display-2-regular);
 }
-.peach-react [data-entity-portrait="square"] { border-radius: var(--floating-radius); }
+.peach-react [data-entity-portrait="square"] { border-radius: var(--radius-floating); }
 .peach-react [data-entity-portrait] > span { grid-area: 1 / 1; }
 /* 首字母只是取不到图时的垫底，有图就让位；兜底链把 img 摘掉后 `:has` 不再匹配，它自己回来。 */
-.peach-react [data-entity-portrait]:has(img) > span { display: none; }
+.peach-react [data-entity-portrait]:has(img:not([hidden])) > span { display: none; }
 /* 预检给每张图的 `max-width:100%` 要放开：人脸放大往图上写的宽常常超过框宽（`avatarFrame`）。 */
 .peach-react [data-entity-portrait] img {
   position: absolute;
@@ -126,43 +126,33 @@
 
 /* ── 身份 ── */
 .peach-react [data-entity-identity] { min-width: 0; max-width: 100%; }
-/* 统称选择器贴着标题：它改的就是标题上那个名字，隔开就看不出改的是哪一个。 */
 .peach-react [data-entity-title] {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
   margin: 0 0 9px;
 }
+/* 「正在补全」夹在标题和身份行之间，上下都隔标题下的那 9px。 */
+.peach-react [data-entity-identity] > [data-pending-work] { margin-bottom: 9px; }
 .peach-react [data-entity-title] h2 {
   margin: 0;
-  font-size: 24px;
+  font-size: var(--text-title-1-regular);
   font-weight: 500;
   line-height: 32px;
   letter-spacing: 0;
   overflow-wrap: anywhere;
 }
-.peach-react [data-namepick-toggle] svg,
-.peach-react [data-namepick-menu] svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
 /* 名字下面那一行。分类在最左侧，各项带图标；装不下就整项换行。 */
 .peach-react [data-entity-alias] {
   margin-bottom: 0;
-  color: var(--muted);
-  font-size: 14px;
-  line-height: 20px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-body-regular);
+  line-height: var(--text-body-regular--line-height);
   overflow-wrap: anywhere;
 }
-.peach-react [data-entity-alias] b { color: var(--ink); font-weight: inherit; }
+.peach-react [data-entity-alias] b { color: var(--color-text-primary); font-weight: inherit; }
 .peach-react [data-entity-alias="meta"] {
   display: flex;
   flex-wrap: wrap;
@@ -174,10 +164,10 @@
 .peach-react [data-meta-item="names"] { flex-wrap: wrap; }
 .peach-react [data-meta-item] > svg,
 .peach-react [data-entity-facts] dt svg {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-inline);
+  height: var(--icon-inline);
   flex: none;
-  color: var(--muted);
+  color: var(--color-text-secondary);
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -186,64 +176,70 @@
 }
 .peach-react [data-alias-names] > span + span::before {
   margin: 0 6px;
-  color: var(--muted);
+  color: var(--color-text-secondary);
   content: "·";
 }
 /* 事务所与所属片商是站内去处，同旧 `.entitylink`：钨蓝字，悬停换墨色。 */
 .peach-react [data-entity-alias] a {
-  color: var(--tungsten);
+  color: var(--color-border-focus-ring);
   text-decoration: none;
   cursor: pointer;
 }
-.peach-react [data-entity-alias] a:hover { color: var(--ink); }
+.peach-react [data-entity-alias] a:hover { color: var(--color-text-primary); }
+/* 名册计数切的是本页视图，用按钮；字色与悬停同站内去处，数字仍是墨色加粗。 */
+.peach-react [data-hero-roster] {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-border-focus-ring);
+  font: inherit;
+  cursor: pointer;
+}
+.peach-react [data-hero-roster][data-hovered] { color: var(--color-text-primary); }
 
 /* ── 「+N」与它的浮层 ── */
 .peach-react [data-hero-more] {
   height: 22px;
   margin-left: 4px;
   padding: 0 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--color-border-button-default);
   border-radius: var(--pill-radius);
   background: transparent;
-  color: var(--ink);
+  color: var(--color-text-primary);
   font: inherit;
-  font-size: var(--fs-xs);
+  font-size: var(--text-caption-1-regular);
   cursor: pointer;
 }
 .peach-react [data-hero-more]:is(:hover, [aria-expanded="true"]) {
-  background: color-mix(in srgb, var(--ink) 8%, var(--ground));
+  background: color-mix(in srgb, var(--color-text-primary) 8%, var(--color-background-secondary-default));
 }
 /* 标签那一格的「+N」排在标签的流里，间距归 flex 的 gap。 */
 .peach-react [data-hero-more="fact"] { margin-left: 0; }
 /* 盒子同锚定菜单（`.popmenu` 加 Board 那条浮层外观）：底色、描边、16px 圆角、投影与开合动效。
- * 浏览器给 `[popover]` 的居中盒子在这里拆掉，位置由 `placePop` 按视口算。 */
+ * 外层是 React Aria 的 Popover，位置和可用高度由它算，盒子跟着它的 max-height 滚。 */
 .peach-react [data-hero-pop] {
-  position: fixed;
-  inset: auto;
-  z-index: var(--layer-popover);
   display: grid;
   gap: 8px;
   box-sizing: border-box;
   width: max-content;
   max-width: min(440px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
+  max-height: inherit;
   margin: 0;
   padding: 12px 14px;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--surface);
+  border: 1px solid var(--color-border-button-default);
+  border-radius: var(--radius-2xl);
+  background: var(--color-background-primary-default);
   box-shadow: var(--elevation-dropdown);
-  color: var(--ink);
-  font-size: var(--fs-sm);
+  color: var(--color-text-primary);
+  font-size: var(--text-body-2-regular);
   line-height: 1.5;
   text-align: left;
   transform-origin: top left;
   animation: board-menu-in 0.15s ease-out backwards;
 }
-.peach-react [data-hero-pop]:not(:popover-open) { display: none; }
 .peach-react [data-hero-pop-head] { margin: 0; font-weight: 500; }
 .peach-react [data-hero-pop] dl {
   display: grid;
@@ -251,7 +247,7 @@
   gap: 6px 14px;
   margin: 0;
 }
-.peach-react [data-hero-pop] dt { color: var(--muted); white-space: nowrap; }
+.peach-react [data-hero-pop] dt { color: var(--color-text-secondary); white-space: nowrap; }
 .peach-react [data-hero-pop] dd {
   display: grid;
   gap: 4px;
@@ -262,7 +258,7 @@
 .peach-react [data-hero-pop] dd[data-wide] { grid-column: 1 / -1; }
 /* 一个名字一行，读音小一档排在名字下面。 */
 .peach-react [data-pop-name] { display: grid; }
-.peach-react [data-hero-pop] small { color: var(--muted); font-size: var(--fs-xs); line-height: 1.4; }
+.peach-react [data-hero-pop] small { color: var(--color-text-secondary); font-size: var(--text-caption-1-regular); line-height: 1.4; }
 
 /* ── 资料表 ── */
 .peach-react [data-entity-facts] {
@@ -275,8 +271,8 @@
   min-width: 0;
   margin: 0;
   padding: 2px 0 2px 24px;
-  border-left: 1px solid var(--line-soft);
-  font-size: var(--fs-sm);
+  border-left: 1px solid var(--color-separator-border);
+  font-size: var(--text-body-2-regular);
   line-height: 22px;
   text-align: left;
 }
@@ -284,7 +280,7 @@
 #index:not([data-hero-wide]) .peach-react [data-entity-facts] {
   grid-column: 1 / -1;
   padding: 14px 0 0;
-  border-top: 1px solid var(--line-soft);
+  border-top: 1px solid var(--color-separator-border);
   border-left: 0;
 }
 .peach-react [data-entity-facts] dt {
@@ -292,12 +288,12 @@
   align-items: center;
   align-self: start;
   gap: 6px;
-  color: var(--muted);
+  color: var(--color-text-secondary);
   white-space: nowrap;
 }
-.peach-react [data-entity-facts] dd { min-width: 0; margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.peach-react [data-entity-facts] dd { min-width: 0; margin: 0; color: var(--color-text-primary); overflow-wrap: anywhere; }
 .peach-react [data-entity-facts] :is([data-fact-tone="num"], dd[data-fact="num"]) { font-variant-numeric: tabular-nums; }
-.peach-react [data-entity-facts] [data-fact-tone="sub"] { color: var(--muted); }
+.peach-react [data-entity-facts] [data-fact-tone="sub"] { color: var(--color-text-secondary); }
 .peach-react [data-entity-facts] dd[data-fact="clip"] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 站上的标签只是读数，不是这一页的筛选（那排在下面的筛选条里），所以是标签的脸、不接点击。 */
 .peach-react :is(dd[data-fact="tags"], [data-fact-tags]) { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -308,11 +304,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   padding: 0 var(--tag-pad-x);
-  border: 1px solid var(--line);
+  border: 1px solid var(--color-border-button-default);
   border-radius: var(--tag-radius);
   background: var(--tag-fill);
-  color: var(--ink-2);
-  font-size: var(--fs-xs);
+  color: var(--color-text-secondary);
+  font-size: var(--text-caption-1-regular);
   line-height: 20px;
   white-space: nowrap;
 }
@@ -340,23 +336,23 @@
   min-height: 0;
   padding: 0 12px 0 8px;
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  border: 1px solid var(--color-border-button-default);
+  border-radius: var(--radius-2lg);
   background: transparent;
   box-shadow: none;
-  color: var(--ink);
-  font-size: 13px;
+  color: var(--color-text-primary);
+  font-size: var(--text-body-2-regular);
   font-weight: 400;
   text-decoration: none;
 }
 .peach-react [data-entity-card] [data-entity-links] > a[data-link]:hover {
-  border-color: var(--line);
-  background: color-mix(in srgb, var(--ink) 8%, var(--ground));
+  border-color: var(--color-border-button-default);
+  background: color-mix(in srgb, var(--color-text-primary) 8%, var(--color-background-secondary-default));
   text-decoration: none;
 }
 .peach-react [data-entity-card] [data-entity-links] > :is([data-link="private"], [data-link="gone"]) {
   border-style: dashed;
-  color: var(--muted);
+  color: var(--color-text-secondary);
 }
 /* 纯图标的链接收成正方形，没有文字就不给文字留位置。 */
 .peach-react [data-entity-card] [data-entity-links] > :is([data-link="icon"], [data-link="gone"]) {
@@ -376,7 +372,7 @@
   width: 20px;
   height: 20px;
   overflow: hidden;
-  border-radius: var(--badge-radius);
+  border-radius: var(--radius-sm);
   background: transparent;
 }
 .peach-react [data-link-icon] svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; }
@@ -387,7 +383,7 @@
   width: 100%;
   height: 100%;
   max-width: none;
-  background: var(--sunk);
+  background: var(--media-placeholder);
   object-fit: cover;
 }
 /* 品牌标记是填充字形，不吃上面那套描边；它自己画满整个圆盘。 */
@@ -414,24 +410,24 @@
   margin: -4px -8px;
   padding: 4px 8px;
   border: 0;
-  border-radius: var(--control-radius);
+  border-radius: var(--radius-2lg);
   background: transparent;
   box-shadow: none;
-  color: var(--ink);
+  color: var(--color-text-primary);
   font-weight: 500;
   text-decoration: none;
 }
 .peach-react [data-entity-card] [data-entry-marks] > a[data-entry-mark]:hover {
-  background: color-mix(in srgb, var(--ink) 8%, var(--ground));
+  background: color-mix(in srgb, var(--color-text-primary) 8%, var(--color-background-secondary-default));
   text-decoration: none;
 }
 /* 两枚标识按字母的高度对齐，不按外框：只定高，宽度由 viewBox 的比例推出来。 */
 .peach-react [data-entry-mark] svg { width: auto; height: 22px; }
-.peach-react [data-entry-ordinal] { color: var(--muted); font-size: var(--fs-sm); }
+.peach-react [data-entry-ordinal] { color: var(--color-text-secondary); font-size: var(--text-body-2-regular); }
 /* MISSAV 那枚的规则照它站上那套：Halant 500、`MISS` 跟页面墨色、`AV` 用它的粉。 */
 .peach-react [data-missav-mark] {
   font-family: Halant, Georgia, "Times New Roman", serif;
-  font-size: var(--fs-xl);
+  font-size: var(--text-title-2-regular);
   font-weight: 500;
   line-height: 22px;
   letter-spacing: 0.01em;
@@ -440,56 +436,24 @@
 .peach-react [data-missav-mark] > span:last-child { color: #FE628E; }
 
 /* 「订阅新作」：一枚 RSS 图标，关着跟页面墨色并慢慢呼吸，订上了换成订阅橙。 */
-@keyframes entryfeed-breathe { 0%, 100% { color: var(--ink); } 50% { color: var(--feed-mark); } }
+@keyframes entryfeed-breathe { 0%, 100% { color: var(--color-text-primary); } 50% { color: var(--feed-mark); } }
 .peach-react [data-entry-feed] {
   position: relative;
   display: inline-flex;
   align-items: center;
   margin: -4px;
   padding: 4px;
-  border-radius: var(--control-radius);
-  color: var(--ink);
+  border-radius: var(--radius-2lg);
+  color: var(--color-text-primary);
   cursor: pointer;
 }
-.peach-react [data-entry-feed]:hover { background: color-mix(in srgb, var(--ink) 8%, var(--ground)); }
+.peach-react [data-entry-feed]:hover { background: color-mix(in srgb, var(--color-text-primary) 8%, var(--color-background-secondary-default)); }
 .peach-react [data-entry-feed]:has(:checked) { color: var(--feed-mark); }
-.peach-react [data-entry-feed]:has(:focus-visible) { outline: 2px solid var(--tungsten); outline-offset: 2px; }
+.peach-react [data-entry-feed]:has(:focus-visible) { outline: 2px solid var(--color-border-focus-ring); outline-offset: 2px; }
 .peach-react [data-entry-feed]:has([aria-busy="true"]) { opacity: 0.6; cursor: progress; }
 .peach-react [data-entry-feed] > svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; }
 .peach-react [data-entry-feed]:not(:has(:checked)) { animation: entryfeed-breathe 2.4s ease-in-out infinite; }
 .peach-react [data-entry-feed]:not(:has(:checked)):is(:hover, :has(:focus-visible)) { animation: none; color: var(--feed-mark); }
-.peach-react [data-entity-feed] {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  border: 0;
-  white-space: nowrap;
-}
-/* 说明走 Tooltip（Geist 实测：最宽 250px、内边距 8／6px、13px 字、1.3 行高），进顶层，
- * 位置由 `placePop` 按视口算。 */
-.peach-react [data-entry-feed-tip] {
-  position: fixed;
-  inset: auto;
-  z-index: var(--layer-tooltip);
-  width: max-content;
-  max-width: 250px;
-  margin: 0;
-  padding: 6px 8px;
-  overflow: visible;
-  border: 0;
-  border-radius: var(--surface-radius);
-  background: var(--ink);
-  color: var(--ground);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-  line-height: 1.3;
-  white-space: normal;
-  pointer-events: none;
-}
 
 /* ── 卡底：同台艺人 ──
  * 横滚的一条轨道，这一排是谁由 aria-label 说。每一枚就是首页那枚女优头像（`board.css`「首页顶部
@@ -500,8 +464,8 @@
   gap: 16px;
   min-width: 0;
   padding: 12px 20px;
-  border-top: 1px solid var(--line-soft);
-  background: var(--board-card-foot);
+  border-top: 1px solid var(--color-separator-border);
+  background: var(--card-footer);
 }
 .peach-react [data-related-people] {
   display: flex;
@@ -527,17 +491,17 @@
   height: auto;
   padding: 6px 4px;
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   background: transparent;
-  color: var(--muted);
-  font: var(--board-body-medium);
+  color: var(--color-text-secondary);
+  font: 500 var(--text-body-medium)/var(--text-body-medium--line-height) var(--font-sans);
   text-align: center;
   white-space: nowrap;
   cursor: pointer;
   transition: transform var(--lift-motion, var(--board-motion)), scale calc(var(--spring-press-ms) * 1ms) var(--spring-press),
     background-color 0.2s ease-out, color 0.2s ease-out;
 }
-.peach-react [data-related-people] > button:hover { background: var(--hover); color: var(--ink); }
+.peach-react [data-related-people] > button:hover { background: var(--color-background-primary-hover); color: var(--color-text-primary); }
 .peach-react [data-related-people] > button:active { scale: 0.96; transition: scale 0.06s ease-out; }
 .peach-react [data-hero-ring] {
   position: relative;
@@ -548,9 +512,9 @@
   margin: 0;
   overflow: hidden;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--ink) 10%, var(--surface));
-  color: var(--muted);
-  font: 600 18px/24px var(--board-font);
+  background: color-mix(in srgb, var(--color-text-primary) 10%, var(--color-background-primary-default));
+  color: var(--color-text-secondary);
+  font: 600 var(--text-title-3-regular)/var(--text-title-3-regular--line-height) var(--font-sans);
 }
 .peach-react [data-hero-ring] > span {
   position: absolute;
@@ -576,49 +540,10 @@
   max-width: 100%;
   overflow: hidden;
   color: inherit;
-  font: var(--board-caption);
+  font: 400 var(--text-caption-1-regular)/var(--text-caption-1-regular--line-height) var(--font-sans);
   text-align: center;
   text-overflow: ellipsis;
 }
-
-/* ── 名字与别名菜单 ──
- * 面板本身是 BoardUI 的菜单面；菜单项同旧锚定菜单那一行：36px 高、10px 圆角、次级字色，悬停
- * 抬一档底色。勾只给当前统称，未选中那几行也占着同样宽度的位置，切换时整列文字不横跳。 */
-.peach-react [data-namepick-menu] {
-  width: min(260px, calc(100vw - 16px));
-  font: var(--board-body);
-  letter-spacing: 0;
-}
-.peach-react [data-namepick-list],
-.peach-react [data-namepick-list] > section { display: grid; gap: 2px; outline: none; }
-.peach-react [data-namepick-menu] [role^="menuitem"] {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 36px;
-  padding: 8px;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--muted);
-  text-align: left;
-  overflow-wrap: anywhere;
-  outline: none;
-  cursor: pointer;
-}
-.peach-react [data-namepick-menu] [role^="menuitem"]:is([data-hovered], [data-focus-visible]) {
-  background: var(--hover);
-  color: var(--ink);
-}
-.peach-react [data-namepick-menu] [role="menuitemradio"] svg { visibility: hidden; }
-.peach-react [data-namepick-menu] [aria-checked="true"] {
-  background: color-mix(in srgb, var(--ink) 10%, var(--surface));
-  color: var(--ink);
-}
-.peach-react [data-namepick-menu] [aria-checked="true"] svg { visibility: visible; }
-.peach-react [data-namepick-rule] { height: 0; margin: 4px 1px; border: 0; border-top: 1px solid var(--border-10); }
 
 /* ── 窄屏 ──
  * 单列居中，头像在名字上方（参考 beeg 的资料页）。 */
@@ -630,16 +555,14 @@
     padding: 16px;
     text-align: center;
   }
-  /* 单列时没有「右边那列有多高」可跟，尺寸钉住 96px；写在外层自己身上才压得过按行数给的那一档，
-   * 换头像加号的宿主跟着同一个变量叠在圆框上。 */
   .peach-react [data-entity-portrait-wrap] { --portrait-size: 96px; }
   .peach-react [data-entity-portrait] { width: 96px; }
   .peach-react [data-entity-identity] { width: 100%; }
   .peach-react [data-entity-foot] { padding: 10px 16px; }
-  .peach-react [data-entity-title] { justify-content: center; }
+  .peach-react :is([data-entity-title], [data-entity-identity] > [data-pending-work]) { justify-content: center; }
   /* 这枚开关紧挨着名字，画的仍是 32px，命中区由一层伸出去、不着墨的方块补到 44px。 */
-  .peach-react [data-namepick-toggle] { position: relative; }
-  .peach-react [data-namepick-toggle]::after {
+  .peach-react [data-entity-title] [data-profile-edit-open] { position: relative; }
+  .peach-react [data-entity-title] [data-profile-edit-open]::after {
     position: absolute;
     top: 50%;
     left: 50%;
@@ -648,7 +571,6 @@
     content: "";
     transform: translate(-50%, -50%);
   }
-  .peach-react [data-namepick-menu] [role^="menuitem"] { min-height: 44px; }
   .peach-react [data-entity-alias] { margin-bottom: 10px; }
   .peach-react :is([data-entity-alias="meta"], [data-meta-item="names"]) { justify-content: center; }
   /* 外链窄屏下横滚，不换行。居中写 `safe center`：装不下时贴左，溢出的那几条才滑得到。滚动的
@@ -671,4 +593,7 @@
   .peach-react [data-entity-links]::-webkit-scrollbar { display: none; }
   .peach-react [data-entity-card] [data-entity-links] > * { flex: none; }
   .peach-react [data-entry-marks] { justify-content: center; }
+}
+@media (width >= 40rem) {
+  .peach-react [data-profile-source-field] { flex-basis: calc((100% - var(--spacing) * 3) / 2); }
 }

@@ -1,6 +1,7 @@
 """公开快照的发行边界、磁盘复用和并发原子读取。"""
 from datetime import date, datetime, timezone
 import tempfile
+import json
 from pathlib import Path
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 from peach.jav_cache import DAY, PublicSnapshots, cache_fresh, cache_lifetime, stable_after
 from peach.javdb_public import PublicAPI, PublicSourceUnavailable, public_cache_scope, cache_checked_at
+from peach.metadata import relayed
 
 
 def stamp(day):
@@ -20,25 +22,78 @@ class PublicationCacheTests(unittest.TestCase):
     def api(self, root, now):
         return PublicAPI(cache_root=root, wallclock=lambda: now[0], clock=lambda: now[0], sleeper=lambda _: None)
 
+    def test_legacy_rule_snapshot_is_not_reused_or_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = PublicSnapshots(Path(directory).resolve(), clock=lambda: 100)
+            store.save('movie:EXM-001', {'id':'Exact'}, '2020-01-01')
+            path = store.path('movie:EXM-001')
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            saved['version'] = 1
+            path.write_text(json.dumps(saved), encoding='utf-8')
+            self.assertIsNone(store.load('movie:EXM-001'))
+            self.assertTrue(path.is_file())
+
     def test_public_api_reuses_movie_comments_and_resources_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             now = [stamp('2026-10-13')]
             api = self.api(root, now)
-            movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2020-01-01'}
-            api._cached('movie:EXM-001', lambda: movie)
+            movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2020-01-01', 'javdb_rule': 2}
+            api._cached('movie-id:EXM-001', lambda: ['Exact'])
+            api._cached('movie:EXM-001:Exact', lambda: movie)
             api._rows = Mock(side_effect=[[{'id': 'review'}], [{'hash': 'resource'}]])
             self.assertEqual(api.reviews('EXM-001', 1), [{'id': 'review'}])
             self.assertEqual(api.magnets('EXM-001'), [{'hash': 'resource'}])
             now[0] = stamp('2030-01-01')
             reader = self.api(root, now)
-            reader._rows = Mock(side_effect=AssertionError('缓存读取不得触发来源'))
+            reader._rows = Mock(return_value=[{'id': 'Exact', 'number': 'EXM-001'}])
             with public_cache_scope(root):
                 self.assertEqual(reader.movie('EXM-001'), movie)
                 self.assertEqual(reader.reviews('EXM-001', 1), [{'id': 'review'}])
                 self.assertEqual(cache_checked_at('reviews:'), stamp('2026-10-13'))
                 self.assertEqual(reader.magnets('EXM-001'), [{'hash': 'resource'}])
+            # 番号认出的作品 id 找到就固定，重启后不再重搜。
             reader._rows.assert_not_called()
+
+    def test_complete_work_fetched_after_release_stays_as_local_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            now = [stamp('2026-10-13')]
+            api = self.api(root, now)
+            movie = {'id': 'Exact', 'number': 'EXM-001', 'title': 'T', 'cover_url': 'https://c/x.jpg',
+                     'release_date': '2026-10-10'}
+            fetch = Mock(return_value=movie)
+            api._cached('movie:EXM-001:Exact', fetch)
+            partial = Mock(return_value={**movie, 'cover_url': ''})
+            api._cached('movie:EXM-002:Other', partial)
+            now[0] = stamp('2026-10-20')
+            restarted = self.api(root, now)
+            self.assertEqual(restarted._cached('movie:EXM-001:Exact', fetch), movie)
+            restarted._cached('movie:EXM-002:Other', partial)
+            self.assertEqual((fetch.call_count, partial.call_count), (1, 2))
+            # 磁链、评论不跟着固定。
+            magnets = Mock(return_value=[{'hash': 'resource'}])
+            restarted._cached('magnets:Exact', magnets, released='2026-10-10')
+            now[0] += DAY
+            self.api(root, now)._cached('magnets:Exact', magnets, released='2026-10-10')
+            self.assertEqual(magnets.call_count, 2)
+
+    def test_complete_work_fetched_before_release_is_fetched_again_on_release_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            now = [stamp('2026-10-13')]
+            movie = {'id': 'Exact', 'number': 'EXM-001', 'title': 'T', 'cover_url': 'https://c/x.jpg',
+                     'release_date': '2026-10-17'}
+            fetch = Mock(return_value=movie)
+            self.api(root, now)._cached('movie:EXM-001:Exact', fetch)
+            now[0] = stamp('2026-10-16')
+            self.api(root, now)._cached('movie:EXM-001:Exact', fetch)
+            self.assertEqual(fetch.call_count, 1)
+            now[0] = stamp('2026-10-17')
+            self.api(root, now)._cached('movie:EXM-001:Exact', fetch)
+            now[0] = stamp('2027-03-01')
+            self.api(root, now)._cached('movie:EXM-001:Exact', fetch)
+            self.assertEqual(fetch.call_count, 2)
 
     def test_daily_refresh_and_failed_manual_refresh_keep_good_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,7 +112,7 @@ class PublicationCacheTests(unittest.TestCase):
             path = api._store().path('reviews:Exact:1')
             before = path.read_bytes()
             restarted = self.api(root, now)
-            unavailable = Mock(side_effect=PublicSourceUnavailable('来源未取得'))
+            unavailable = Mock(side_effect=PublicSourceUnavailable('errors.javdbPublic.unavailable'))
             with public_cache_scope(root) as reads:
                 self.assertEqual(restarted._cached('reviews:Exact:1', unavailable, refresh=True), ['second'])
                 self.assertEqual(restarted._cached('reviews:Exact:1', unavailable), ['second'])
@@ -88,9 +143,10 @@ class PublicationCacheTests(unittest.TestCase):
             root = Path(directory).resolve()
             now = [stamp('2026-10-13')]
             api = self.api(root, now)
-            movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2020-01-01',
+            movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2020-01-01', 'javdb_rule': 2,
                      'cover_url': 'https://tp.spfcas.com/cover.jpg?token=temporary'}
-            api._cached('movie:EXM-001', lambda: movie)
+            api._cached('movie-id:EXM-001', lambda: ['Exact'])
+            api._cached('movie:EXM-001:Exact', lambda: movie)
             api._rows = Mock(return_value=[{'id': 'Exact', 'number': 'EXM-001'}])
             api._json = Mock(return_value={'movie': {**movie, 'cover_url': 'https://tp.spfcas.com/current.jpg'}})
             now[0] += DAY
@@ -108,8 +164,11 @@ class PublicationCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             now = [stamp('2026-10-13')]
-            movie = {'number': 'EXM-001', 'release_date': '2020-01-01', 'tags': [], 'score': 4, 'duration': 120}
-            self.api(root / 'jav-public', now)._cached('movie:EXM-001', lambda: movie)
+            movie = {'id': 'Exact', 'number': 'EXM-001', 'release_date': '2020-01-01', 'tags': [],
+                     'score': 4, 'duration': 120, 'javdb_rule': 2}
+            writer = self.api(root / 'jav-public', now)
+            writer._cached('movie-id:EXM-001', lambda: ['Exact'])
+            writer._cached('movie:EXM-001:Exact', lambda: movie)
             now[0] += 10 * DAY
             reader = self.api(root / 'jav-public', now)
             metadata = DiscoveryMetadata(root / 'metadata.json', api=reader, clock=lambda: now[0])
@@ -160,7 +219,8 @@ class PublicationCacheTests(unittest.TestCase):
 
     def test_unavailable_source_with_empty_message_still_obeys_failure_cooldown(self):
         api = PublicAPI()
-        fetch = Mock(side_effect=PublicSourceUnavailable())
+        # 来源答复的原文就是空串：冷却照样记下。
+        fetch = Mock(side_effect=PublicSourceUnavailable(*relayed('')))
         for _ in range(2):
             with self.assertRaises(PublicSourceUnavailable):
                 api._cached('reviews:Exact:1', fetch)

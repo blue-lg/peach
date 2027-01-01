@@ -56,7 +56,7 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(qualities("ABC-123 UHD", [], "ABC-123")["resolution"], 2160)
         self.assertEqual(qualities("[HD Uncensored] ABC-123", [], "ABC-123")["resolution"], 0)
 
-    def search(self, content, *, rows=None, code="ABC-123", filters=None, blocked=()):
+    def search(self, content, *, rows=None, code="ABC-123", filters=None, blocked=(), priority=None):
         self.requests = []
 
         def respond(request):
@@ -66,7 +66,17 @@ class SearchTests(unittest.TestCase):
             return httpx.Response(200, text=CAPS if request.url.params["t"] == "caps" else content)
 
         search = Search(transport=httpx.MockTransport(respond))
-        return search.run(rows or [ROW], code, filters or Filters(), blocked)
+        return search.run(rows or [ROW], code, filters or Filters(), blocked, priority=priority)
+
+    def test_priority_keeps_a_matching_version_beyond_the_usual_limit(self):
+        from peach.magnet_chain import edition_rank
+
+        preferred = "c" * 40
+        content = feed(*(item(title="ABC-123 4K", info_hash=f"{index:040x}") for index in range(1, 7)),
+                       item(title="ABC-123-LTX 720p", info_hash=preferred))
+        self.assertNotIn(preferred, [row["info_hash"] for row in self.search(content)["items"]])
+        selected = self.search(content, priority=lambda row: edition_rank(row, "ABC-123", ("uncensored-crack",)))
+        self.assertEqual(selected["items"][0]["info_hash"], preferred)
 
     def test_caps_then_search_and_private_tracker_is_not_returned(self):
         result = self.search(feed(item()))
@@ -135,10 +145,34 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(self.requests[1].url.params["q"], "1234567")
         self.assertEqual(len(result["items"]), 1)
 
+    def test_a_product_code_with_a_trailing_letter_is_searched_and_keeps_its_letter(self):
+        """`DANDY-851C` 这类带尾字母的商品番号能查；不带尾字母的另一部作品照旧筛掉。"""
+        result = self.search(feed(item(title="DANDY-851 1080p"), item(title="DANDY-851C 1080p")), code="DANDY-851C")
+        self.assertEqual([row["name"] for row in result["items"]], ["DANDY-851C 1080p"])
+        self.assertEqual(result["rejected"], {"code": 1})
+
     def test_filters_reject_different_code_zero_seeders_size_and_blocked_hash(self):
         result = self.search(feed(item(title="ABC-124"), item(seeders=0), item(size=1), item()),
                              filters=Filters(min_size=100), blocked=[HASH])
         self.assertEqual(result["items"], [])
+
+    def test_when_nothing_passes_the_filters_the_reasons_are_counted(self):
+        result = self.search(feed(item(title="ABC-124"), item(title="ABC-125"), item(seeders=0), item(size=1)),
+                             filters=Filters(min_size=100))
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["rejected"], {"code": 2, "seeders": 1, "size": 1})
+        self.assertEqual(result["warnings"],
+                         ["索引器返回了 4 条结果，都没通过筛选：番号不符 2 条、体积不在区间 1 条、没有人做种 1 条"])
+        # 那句带 code，列表参数里每段也是带 code 的一句，英文界面按 code 拼出英文（ADR-0159）。
+        from peach import interface_text
+        params = result["warning_params"][0]
+        counts = ", ".join(interface_text.text(f"server:{part['code']}", {
+            **part["params"], "reason": interface_text.text(f"server:{part['params']['reason']['code']}", language="en")},
+            language="en") for part in params["counts"])
+        self.assertEqual(interface_text.text(f"server:{result['warning_codes'][0]}", {**params, "counts": counts},
+                                             language="en"),
+                         "Indexers returned 4 results, but none passed the filters: "
+                         "code mismatch: 2, size out of range: 1, no seeders: 1")
 
     def test_quality_goal_precedes_size_and_only_five_candidates_are_returned(self):
         rows = [item(title=f"ABC-123 1080p {'中字' if at == 6 else ''}",
@@ -249,3 +283,10 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "配置读不出来") as error:
             self.settings.public()
         self.assertNotIn(ROW["api_key"], str(error.exception))
+
+    def test_unnamed_indexers_share_a_host_and_clear_only_one_saved_key(self):
+        rows = [{**ROW, "name": ""}, {**ROW, "key": "two", "name": "", "url": "http://indexer.test/other"}]
+        saved = self.settings.save({"indexers": rows})["indexers"]
+        self.assertEqual([row["name"] for row in saved], ["indexer.test", "indexer.test/other"])
+        self.settings.save({"action": "remove_api_key", "key": "two"})
+        self.assertEqual([row["api_key"] for row in self.settings.load()], [ROW["api_key"], ""])

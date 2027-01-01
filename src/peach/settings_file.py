@@ -17,7 +17,7 @@ Peach 数据目录的发现刻意**不**依赖设置文件内容——设置文�
 
 读用标准库 `tomllib`（Python 3.11+ 只读），写用本模块自带的最小序列化器。设置文件里
 出现的值只有字符串、布尔、整数和字符串表这四种，为这点需求引入 `tomli-w`／`tomlkit`
-不值得——依赖策略要求每个外部模块都精确固定版本并有归属（`docs/REUSE.md`）。
+不值得——依赖策略要求每个外部模块都精确固定版本并有归属（`docs/zh-CN/dev/DEPENDENCY_POLICY.md`）。
 """
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
-from . import distribution
+from . import distribution, interface_text
+from .project_root import PROJECT_ROOT, _project_root  # noqa: F401  # 调用方仍从这里导入
+from .user_messages import UserFacingError, nested_message
 
 #: 设置文件名。位置固定为 Peach 数据目录下，不做多候选路径搜索。
 SETTINGS_FILENAME = "config.toml"
@@ -47,11 +49,7 @@ DIRECTORY_KEYS = (
 #: 值是数据库 asset.path 中保存的目录前缀；各系统均使用 Windows 格式。
 #: 一个来源有多个目录时写数组；[media.mounts] 按同一顺序保存本机实际目录。
 #: peach.platform 在读取文件前转换路径（ADR-0023 勘误）。
-DEFAULT_LOCATION_ROOTS: dict[str, tuple[str, ...]] = {
-    "local": (r"R:\media",),
-    "115": ("B:/",),
-    "pikpak": ("A:/",),
-}
+DEFAULT_LOCATION_ROOTS: dict[str, tuple[str, ...]] = {}
 
 #: `[media]` 下按子表保存路径、媒体库与读取策略，没有标量键。第一阶段的 `[media] R = '...'` 是盘符键，
 #: 键空间和 location ID 不同，静默接受只会让整台机器脱盘，所以要显式报升级提示。
@@ -59,25 +57,13 @@ _LOCATIONS_KEY = "locations"
 _MOUNTS_KEY = "mounts"
 
 
-class SettingsFileError(RuntimeError):
+class SettingsFileError(UserFacingError, RuntimeError):
     """设置文件存在但读不出来。
 
     消息必须带文件路径；`tomllib` 的语法错误自带行列号，一并转述。Peach 数据目录的发现不看
     文件内容，所以出错后仍然知道账本在哪：调用方退回内建默认并显式拒绝提供服务，
     而不是拿一份半生不熟的配置去跑。
     """
-
-
-def _project_root(module_file: str = __file__, bundle_root: str | None = None) -> Path:
-    """资源来自源码树、wheel 内的资源目录或 PyInstaller 的 `_MEIPASS`。"""
-    packaged = Path(module_file).resolve().parent / "_resources"
-    if bundle_root is None and packaged.is_dir():
-        return packaged
-    return (Path(bundle_root) if bundle_root is not None
-            else Path(module_file).resolve().parents[2])
-
-
-PROJECT_ROOT = _project_root(bundle_root=getattr(sys, "_MEIPASS", None))
 
 
 def _search_anchor(
@@ -119,28 +105,39 @@ def _bootstrap_data_root(
         return candidate, (candidate / SETTINGS_FILENAME).is_file()
     for parent in project_root.parents[:_SEARCH_DEPTH]:
         candidate = parent / DATA_ROOT_DIRNAME
-        if candidate.is_dir():
+        if candidate.is_dir() or relocation_record(candidate).is_file():
             return candidate, True
     return project_root.parent / DATA_ROOT_DIRNAME, False
+
+
+def relocation_record(root: Path) -> Path:
+    """迁移中断时，数据目录本身可能还没有建回来。恢复记录放在目录外。"""
+    root = root.resolve()
+    return root.with_name(f".{root.name}.peach-relocation.json") if root.name else root / ".peach-relocation.json"
 
 
 def _selected_data_root(root: Path) -> Path:
     """读取本机首次设置保存的位置；最多跟随八次，并拒绝循环与相对路径。"""
     visited = {root}
     for _ in range(9):
+        recovery = relocation_record(root)
+        if recovery.is_file():
+            from .data_storage import recover_relocation
+            root = recover_relocation(root, recovery)
         locator = root / "state" / DATA_ROOT_LOCATION
         try:
             text = locator.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             return root
         except (OSError, UnicodeError) as exc:
-            raise SettingsFileError(f"无法读取数据目录位置：{locator}：{exc}") from exc
+            raise SettingsFileError("errors.settingsFile.locatorUnreadable",
+                                    {"locator": str(locator), "error": str(exc)}) from exc
         selected = Path(text)
         if not text or not selected.is_absolute() or selected in visited:
-            raise SettingsFileError(f"数据目录位置无效或循环：{locator}")
+            raise SettingsFileError("errors.settingsFile.locatorInvalid", {"locator": str(locator)})
         visited.add(selected)
         root = selected
-    raise SettingsFileError("数据目录位置的跳转次数超过八次")
+    raise SettingsFileError("errors.settingsFile.locatorTooDeep")
 
 
 def discover_data_root(
@@ -230,7 +227,9 @@ class PeachConfig:
     library_names: dict[str, str] = field(default_factory=dict)
     library_icons: dict[str, str] = field(default_factory=dict)
     media_costs: dict[str, str] = field(default_factory=dict)
-    #: `asset.location` -> 数据库中的目录前缀，至少一个。
+    library_catalog: dict[str, dict[str, str]] = field(default_factory=dict)
+    storage_roots: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: `asset.location` -> 用户声明的数据库目录前缀；未添加媒体目录时为空。
     locations: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: dict(DEFAULT_LOCATION_ROOTS))
     server: ServerSettings = ServerSettings()
@@ -266,37 +265,38 @@ class PeachConfig:
 
 # --------------------------------------------------------------------------- 读取
 
-def _fail(path: Path, detail: str) -> SettingsFileError:
-    return SettingsFileError(f"设置文件读不出来：{path}：{detail}")
+def _fail(path: Path, code: str, **params: object) -> SettingsFileError:
+    """设置文件读不出来：每条原因一个 code，模板都以「设置文件读不出来：{{path}}：」开头。"""
+    return SettingsFileError(code, {"path": str(path), **params})
 
 
 def _read_document(path: Path) -> dict:
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise _fail(path, str(exc)) from exc
+        raise _fail(path, "errors.settingsFile.unreadable", error=str(exc)) from exc
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise _fail(path, f"不是 UTF-8 编码（{exc}）") from exc
+        raise _fail(path, "errors.settingsFile.notUtf8", error=str(exc)) from exc
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         # tomllib 的消息自带 `at line N, column M`，直接转述比自己数行可靠。
-        raise _fail(path, f"TOML 语法错误：{exc}") from exc
+        raise _fail(path, "errors.settingsFile.tomlSyntax", error=str(exc)) from exc
 
 
 def _table(document: dict, key: str, path: Path) -> dict:
     value = document.get(key, {})
     if not isinstance(value, dict):
-        raise _fail(path, f"`{key}` 必须是一个表（[{key}]）")
+        raise _fail(path, "errors.settingsFile.notTable", key=key)
     return value
 
 
 def _string(table: dict, key: str, default: str, path: Path, prefix: str) -> str:
     value = table.get(key, default)
     if not isinstance(value, str):
-        raise _fail(path, f"`{prefix}{key}` 必须是字符串")
+        raise _fail(path, "errors.settingsFile.notString", key=prefix + key)
     return value
 
 
@@ -304,14 +304,14 @@ def _integer(table: dict, key: str, default: int, path: Path, prefix: str) -> in
     value = table.get(key, default)
     # bool 是 int 的子类，端口写成 true 必须报错而不是静默变成 1。
     if isinstance(value, bool) or not isinstance(value, int):
-        raise _fail(path, f"`{prefix}{key}` 必须是整数")
+        raise _fail(path, "errors.settingsFile.notInteger", key=prefix + key)
     return value
 
 
 def _boolean(table: dict, key: str, default: bool, path: Path, prefix: str) -> bool:
     value = table.get(key, default)
     if not isinstance(value, bool):
-        raise _fail(path, f"`{prefix}{key}` 必须是 true 或 false")
+        raise _fail(path, "errors.settingsFile.notBoolean", key=prefix + key)
     return value
 
 
@@ -319,12 +319,12 @@ def _string_map(table: dict, path: Path, prefix: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for key, value in table.items():
         if not isinstance(value, str):
-            raise _fail(path, f"`{prefix}{key}` 必须是字符串")
+            raise _fail(path, "errors.settingsFile.notString", key=prefix + key)
         result[key] = value
     return result
 
 
-def _root_map(table: dict, path: Path, prefix: str) -> dict[str, tuple[str, ...]]:
+def _root_map(table: dict, path: Path, prefix: str, *, allow_empty: bool = False) -> dict[str, tuple[str, ...]]:
     """`[media.locations]` / `[media.mounts]` 的值：一个字符串，或一个字符串数组。
 
     单个来源常常只有一个目录，写成字符串最好读；第二块硬盘加进来时改成数组即可。
@@ -336,11 +336,12 @@ def _root_map(table: dict, path: Path, prefix: str) -> dict[str, tuple[str, ...]
             result[key] = (value,) if value else ()
             continue
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise _fail(path, f"`{prefix}{key}` 必须是字符串，或者字符串数组")
-        if any(not item for item in value):
-            raise _fail(path, f"`{prefix}{key}` 的数组里不能有空串")
-        if len(set(value)) != len(value):
-            raise _fail(path, f"`{prefix}{key}` 的数组里有重复的路径")
+            raise _fail(path, "errors.settingsFile.notStringOrArray", key=prefix + key)
+        if not allow_empty and any(not item for item in value):
+            raise _fail(path, "errors.settingsFile.emptyArrayItem", key=prefix + key)
+        filled = [item for item in value if item] if allow_empty else value
+        if len(set(filled)) != len(filled):
+            raise _fail(path, "errors.settingsFile.duplicatePaths", key=prefix + key)
         result[key] = tuple(value)
     return result
 
@@ -353,46 +354,32 @@ def _merge(
         _table(document, "directories", path), path, "directories.")
     unknown = sorted(set(directories) - set(DIRECTORY_KEYS))
     if unknown:
-        raise _fail(path, "`directories` 里有不认识的键：" + "、".join(unknown))
+        raise _fail(path, "errors.settingsFile.unknownDirectories", keys=unknown)
 
     media = _table(document, "media", path)
-    stray = sorted(set(media) - {_LOCATIONS_KEY, _MOUNTS_KEY, "libraries", "library_icons", "costs"})
+    stray = sorted(set(media) - {_LOCATIONS_KEY, _MOUNTS_KEY, "libraries", "library_icons", "costs", "library_catalog", "storage_roots"})
     if stray:
         # 第一阶段的 `[media] R = '/Volumes/Media'`。键空间从盘符换成了 location ID，
         # 把它当未知键忽略等于「所有来源都没挂」——整台机器安静地进脱盘模式。
-        raise _fail(path, (
-            "`[media]` 下不再接受盘符键：" + "、".join(stray)
-            + "。改写成 `[media.mounts] <location-id> = <本机路径>`，"
-            "ID 取 `[media.locations]` 中已配置的来源键，"
-            "路径填写该来源的本机媒体目录，例如 "
-            "`local = '/mnt/media'`"
-        ))
-    # 文件里写了 `[media.locations]` 就以它为准：`peach init` 的问答只声明用户给过的
-    # 来源，内建默认那三个示例盘符不能从旁边混进来，否则陌生人的机器上会多出两个
-    # 永远脱盘的来源。没写这张表才退回内建默认。
+        raise _fail(path, "errors.settingsFile.driveLetterKeys", keys=stray)
+    # 来源只取用户声明；未填写路径表时没有媒体目录。
     if _LOCATIONS_KEY in media:
         locations = _root_map(_table(media, _LOCATIONS_KEY, path), path, "media.locations.")
         empty = sorted(key for key, roots in locations.items() if not roots)
         if empty:
-            raise _fail(path, "`[media.locations]` 中这些媒体来源没有配置目录前缀：" + "、".join(empty))
+            raise _fail(path, "errors.settingsFile.locationsWithoutPrefix", keys=empty)
     else:
         locations = dict(DEFAULT_LOCATION_ROOTS)
-    mounts = _root_map(_table(media, _MOUNTS_KEY, path), path, "media.mounts.")
+    mounts = _root_map(_table(media, _MOUNTS_KEY, path), path, "media.mounts.", allow_empty="storage_roots" in media)
     unknown_mounts = sorted(set(mounts) - set(locations))
     if unknown_mounts:
         # 打错一个 ID 却静默忽略，同样是安静地脱盘。
-        raise _fail(path, (
-            "`[media.mounts]` 里有没在 `[media.locations]` 声明过的来源："
-            + "、".join(unknown_mounts)
-        ))
+        raise _fail(path, "errors.settingsFile.undeclaredMounts", keys=unknown_mounts)
     for key, points in mounts.items():
         # 媒体目录按顺序对应数据库路径前缀，数目不一致时拒绝保存。
         if points and len(points) != len(locations[key]):
-            raise _fail(path, (
-                f"`[media.mounts] {key}` 配置了 {len(points)} 个媒体目录，"
-                f"但 `[media.locations] {key}` 配置了 {len(locations[key])} 个数据库路径前缀；"
-                "两边按顺序一一对应，要么数目相同，要么整项留空"
-            ))
+            raise _fail(path, "errors.settingsFile.mountCountMismatch", key=key, mounts=len(points),
+                        prefixes=len(locations[key]))
 
     server_table = _table(document, "server", path)
     fallback = ServerSettings()
@@ -441,7 +428,7 @@ def _merge(
 
     media_costs = _string_map(_table(media, "costs", path), path, "media.costs.")
     if any(cost not in {"free", "metered"} for cost in media_costs.values()):
-        raise _fail(path, "`[media.costs]` 只接受 free 或 metered")
+        raise _fail(path, "errors.settingsFile.costInvalid")
     config = PeachConfig(
         data_root=data_root, path=path, present=present, data_root_found=found,
         directories=directories, mounts=mounts, locations=locations,
@@ -450,6 +437,17 @@ def _merge(
         media_costs=media_costs,
         server=server, replication=replication, tunnel=tunnel,
     )
+    from . import media_identity
+    if "storage_roots" in media or "library_catalog" in media:
+        try:
+            libraries = {key: _string_map(value, path, "media.library_catalog.")
+                         for key, value in _table(media, "library_catalog", path).items()}
+            roots = {key: _string_map(value, path, "media.storage_roots.")
+                     for key, value in _table(media, "storage_roots", path).items()}
+            media_identity.validate_catalog(libraries, roots)
+            config = media_identity.project(config, libraries, roots)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _fail(path, "errors.settingsFile.identityInvalid", error=nested_message(exc)) from exc
     return _apply_environment(config, environ)
 
 
@@ -583,72 +581,41 @@ def _render_pairs(pairs: dict[str, object]) -> list[str]:
     return [f"{_render_key(key)} = {_render_value(value)}" for key, value in pairs.items()]
 
 
-def render(config: PeachConfig) -> str:
-    """把设置渲染成带注释的 TOML。注释是给人读的，`load_config` 不依赖它们。"""
-    lines = [
-        "# Peach 设置文件。优先级：环境变量 > 本文件 > 程序默认值；手动修改后重启服务生效。",
-        "# 本文件保存在 Peach 数据目录中；该目录由 PEACH_DATA_ROOT 或项目旁的 peach-data 决定。",
-        "# Docker：本文件位于 /data/config.toml；将 /data 放在数据卷中，重建容器时保留该卷。",
-        "# Docker 中的 /media 是容器内的媒体目录，宿主机目录由 Compose 挂载到这里。",
-        "# Docker 部署说明：https://github.com/peach-mitao/peach/blob/master/docs/DOCKER.md",
-        f"# 生成入口：peach init（Peach 数据目录：{config.data_root}）",
-        "",
-        "[directories]",
-        "# Peach 数据目录下的子目录，例如 database、logs；省略时使用同名目录。",
-        "# 也可填写绝对路径。Docker 中相对目录位于 /data 下；其他目录需要单独挂载并保留数据。",
-    ]
+def render(config: PeachConfig, *, language: str | None = None) -> str:
+    """把设置渲染成带注释的 TOML。注释是给人读的，`load_config` 不依赖它们；
+    语言默认跟这台电脑（`interface_text.local_language`）。"""
+    from . import media_identity
+    libraries, roots = media_identity.catalog(config)
+    # 读取时会拒绝的身份不写出，免得一次保存让下次启动读不回配置。
+    try:
+        media_identity.validate_catalog(libraries, roots)
+    except ValueError as exc:
+        raise SettingsFileError("errors.settingsFile.identityInvalidOnSave", {"error": nested_message(exc)}) from exc
+    language = language or interface_text.local_language()
+
+    def comment(name: str, **params: object) -> list[str]:
+        # 注释跟这台电脑的语言（同命令行）；资源里一段一句，这里逐行加注释符。
+        text = interface_text.text(f"server:labels.settingsFile.comment.{name}", params, language)
+        return [f"# {line}" for line in text.splitlines()]
+
+    lines = [*comment("header", dataRoot=config.data_root), "", "[directories]", *comment("directories")]
     lines += _render_pairs({key: config.directories[key]
                             for key in DIRECTORY_KEYS if key in config.directories})
-    lines += [
-        "",
-        "[media.locations]",
-        "# 通常在网页的媒体目录中填写实际目录即可；Peach 保存时自动维护本表和 [media.mounts]。",
-        "# 以下说明供手动编辑配置参考；已有影片按本表查找文件，改成不匹配的值会使影片无法读取。",
-        "# local、115、pikpak 等键表示媒体来源；值是数据库中影片路径的目录前缀。",
-        "# Peach 数据库在所有系统上都保存 Windows 格式的路径，例如 R:\\media\\a.mp4。",
-        "# 因此 Docker / Linux / macOS 也使用本表；R:\\media 无需在这些系统上实际存在。",
-        "# 例：本表 local = 'R:\\media'，[media.mounts] local = '/media'。",
-        "# Peach 会把数据库中的 R:\\media\\a.mp4 转换为 /media/a.mp4，再读取文件。",
-        "# 本表必须匹配数据库中的路径；Docker / Linux / macOS 搬动实际目录时保留本表，修改 [media.mounts]。",
-        "# Windows 示例：local = ['D:\\Videos', 'E:\\Movies']，直接使用本机媒体目录。",
-    ]
+    lines += ["", "[media.locations]", *comment("locations")]
     lines += _render_roots(dict(config.locations))
-    lines += [
-        "",
-        "[media.libraries]",
-        "# [media.locations] 中的目录前缀 -> 界面显示的媒体库名称；不写时取目录名。",
-        "# 多个目录使用相同名称时，在界面中显示为同一个媒体库。",
-    ]
+    lines += ["", "[media.libraries]", *comment("libraries")]
     lines += [f"{_render_value(root)} = {_render_value(name)}" for root, name in config.library_names.items()]
-    lines += [
-        "",
-        "[media.library_icons]",
-        "# [media.locations] 中的目录前缀 -> 媒体库图标。取值是 peach.media_libraries.LIBRARY_ICONS 里的图标名，",
-        "# 不认识的值忽略：只含一个来源的馆藏回落到该来源的图标，跨来源的用 database。",
-    ]
+    lines += ["", "[media.library_icons]", *comment("libraryIcons")]
     lines += [f"{_render_value(root)} = {_render_value(icon)}" for root, icon in config.library_icons.items()]
-    lines += ["", "[media.costs]", "# [media.locations] 中的目录前缀 -> 代理流量保护。free 关闭，metered 开启。"]
+    lines += ["", "[media.costs]", *comment("costs")]
     lines += [f"{_render_value(root)} = {_render_value(cost)}" for root, cost in config.media_costs.items()]
-    lines += [
-        "",
-        "[media.mounts]",
-        "# 与 [media.locations] 使用相同的媒体来源键；值是 Peach 实际读取文件的目录。",
-        "# Docker 填容器内路径，例如 local = '/media'；宿主机目录在 Compose 的 volumes 中配置。",
-        "# Linux / macOS 也使用本机绝对路径，例如 /mnt/media 或 /Volumes/Media。",
-        "# 一个来源有多个目录时，两表都写数组，目录数量和顺序必须相同。",
-        "# Docker / Linux / macOS 必须提供实际目录，否则无法读取该来源的媒体文件；媒体记录仍保留。",
-        "# Windows 直接读取 [media.locations] 中的目录，无需填写本表。",
-    ]
+    lines += ["", "[media.mounts]", *comment("mounts")]
     lines += _render_roots(dict(config.mounts))
-    lines += [
-        "",
-        "[server]",
-        "# Docker 服务固定监听 0.0.0.0:8900；宿主机访问地址与端口由 Compose 配置。",
-        "# 此处 host、port 用于直接运行 peach serve；Docker 入口参数优先。",
-        "# mdns_name 在局域网里必须唯一：两台机器同名会互相抢占。",
-        "# review_writer_origin 是允许修改数据库的设备的地址；只读设备通过它获取待确认资料。",
-        "# 留空表示本机不显示另一台设备的待确认资料。",
-    ]
+    for key, value in libraries.items():
+        lines += ["", f"[media.library_catalog.{_render_key(key)}]", *_render_pairs(value)]
+    for key, value in roots.items():
+        lines += ["", f"[media.storage_roots.{_render_key(key)}]", *_render_pairs(value)]
+    lines += ["", "[server]", *comment("server")]
     lines += _render_pairs({
         "host": config.server.host,
         "port": config.server.port,
@@ -656,15 +623,7 @@ def render(config: PeachConfig) -> str:
         "review_writer_origin": config.server.review_writer_origin,
         "review_writer_proxy": config.server.review_writer_proxy,
     })
-    lines += [
-        "",
-        "[replication]",
-        "# 两台电脑之间的数据库复制设置（ADR-0017）；只有一台允许修改数据库，另一台只读。",
-        "# 单机与独立 Docker 部署保持 enabled = false。",
-        "# 关闭时不启动同步观察器、不探测 SMB；桌面托盘不显示 Ledger 菜单项。",
-        "# shared_root 是两台电脑交换数据库副本的目录；留空时使用 Peach 数据目录旁的 peach-sync。",
-        "# smb_* 用于连接另一台电脑的共享目录；留空时不连接共享目录。",
-    ]
+    lines += ["", "[replication]", *comment("replication")]
     lines += _render_pairs({
         "enabled": config.replication.enabled,
         "shared_root": config.replication.shared_root,
@@ -672,15 +631,7 @@ def render(config: PeachConfig) -> str:
         "smb_share": config.replication.smb_share,
         "smb_user": config.replication.smb_user,
     })
-    lines += [
-        "",
-        "[tunnel]",
-        "# Cloudflare Tunnel 默认关闭；打开前必须先设置访问密码。",
-        "# binary 留空时按内置包、PEACH_CLOUDFLARED 和 PATH 的顺序寻找 cloudflared。",
-        "# mode = \"quick\" 是随机地址的临时链接；\"named\" 用自建命名隧道，只在源码开发",
-        "# 环境可用，需要 hostname（Cloudflare 后台绑定的公开主机名）和 token（隧道令牌）。",
-        "# token 是凭据：这个文件是它唯一的存放处，不要复制到别处，也不要提交进 Git。",
-    ]
+    lines += ["", "[tunnel]", *comment("tunnel")]
     lines += _render_pairs({
         "enabled": config.tunnel.enabled,
         "binary": config.tunnel.binary,
@@ -695,10 +646,49 @@ def write(config: PeachConfig, *, force: bool = False) -> Path:
     """把设置写到 `config.path`。已存在且没给 `force` 就拒绝，不悄悄覆盖。"""
     path = config.path
     if path.exists() and not force:
-        raise SettingsFileError(f"设置文件已存在，加 --force 才覆盖：{path}")
+        raise SettingsFileError("errors.settingsFile.fileExists", {"path": str(path)})
     path.parent.mkdir(parents=True, exist_ok=True)
+    keep_pre_identity_backup(path)
     path.write_text(render(config), encoding="utf-8")
     return path
+
+
+def keep_pre_identity_backup(path: Path) -> None:
+    """身份表第一次落盘前留下原文件，与显式升级同名；已有备份不覆盖。
+
+    `render` 总会写出身份表（ADR-0115：首次保存即持久化），所以任何一次保存都可能是那次升级；
+    `config.previous.toml` 每次保存都被覆盖，留不住升级前的样子。
+    """
+    if not path.is_file():
+        return
+    original = path.read_bytes()
+    try:
+        if tomllib.loads(original.decode("utf-8")).get("media", {}).get("storage_roots"):
+            return
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return
+    try:
+        with path.with_suffix(".pre-media-identity.toml").open("xb") as target:
+            target.write(original)
+    except FileExistsError:
+        pass
+
+
+def upgrade_media_identity(config: PeachConfig, *, apply: bool = False) -> PeachConfig:
+    """显式升级配置身份；预演不写文件，不访问账本。"""
+    from . import media_identity
+    from .fsutil import atomic_write_text
+    prepared = media_identity.project(config)
+    media_identity.validate_catalog(prepared.library_catalog, prepared.storage_roots)
+    if apply and not config.storage_roots:
+        if not config.present:
+            raise SettingsFileError("api.configuration.setupRequired")
+        backup = config.path.with_suffix(".pre-media-identity.toml")
+        # 排他备份防止覆盖上一次升级前的配置。
+        with backup.open("xb") as target:
+            target.write(config.path.read_bytes())
+        atomic_write_text(config.path, render(prepared))
+    return prepared
 
 
 def capture_existing(
@@ -730,8 +720,19 @@ def capture_existing(
         replication = replace(replication, shared_root=str(config.shared_root))
     if not replication.smb_share:
         replication = replace(replication, smb_share=config.smb_share)
-    return replace(
+    prepared = replace(
         config, server=server, replication=replication,
         directories={key: config.directories.get(key, key) for key in DIRECTORY_KEYS},
         mounts=dict(mounts) if mounts is not None else dict(config.mounts),
     )
+    if config.storage_roots and mounts is not None:
+        from . import media_identity
+        libraries, roots = media_identity.catalog(config)
+        for value in roots.values():
+            location = value["location"]
+            index = config.locations[location].index(value["root"])
+            points = mounts.get(location, ())
+            value["mount"] = str(points[index]) if index < len(points) else ""
+        media_identity.validate_catalog(libraries, roots)
+        return media_identity.project(prepared, libraries, roots)
+    return prepared

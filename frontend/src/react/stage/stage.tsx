@@ -14,12 +14,15 @@
  * 跑完；那一条已经换走（原地换条或重开）或舞台已经收起就不报。 */
 import { useLayoutEffect, useRef, useSyncExternalStore, type MouseEvent, type PointerEvent } from 'react';
 import { flushSync } from 'react-dom';
+import { UNSAFE_PortalProvider } from 'react-aria';
 
 import { detailPosterUrl, releaseHoverPreviews } from '@peach/card-art';
 import { fitSkeleton, revealTexts } from '@peach/legacy/ui';
 
 import { detailSkeletonBody } from '../../board-skeleton';
+import { revealCardCover, takeCardCover } from '../jav-detail/card-cover-entry';
 import { applyTheaterMode, closePlayerMenu, type PlayerResume } from '../../player';
+import { adoptToasts, overlayHost, topOverlay } from '../components/overlay-host';
 import { followItemKey, prefetchFollowDetail, type FollowDetailActions, type FollowDetailProps } from '../follow-detail/follow-detail';
 import { FollowDetailPage } from '../follow-detail/follow-detail-page';
 import { chooseItem, itemKey, prefetchItemDetail, queueKey, type DetailQueue, type ItemDetailActions, type ItemDetailProps } from '../item-detail/item-detail';
@@ -29,7 +32,8 @@ import { queryClient } from '../query';
 import { JavDetailPage } from '../jav-detail/jav-detail-page';
 import { Miniplayer } from './miniplayer';
 import * as player from './stage-player';
-import type { StageApi, StageHost, StagePatch, StageRequest } from './stage-api';
+import type { StageApi, StageHost, StagePatch, StageRequest, StageReturnPosition } from './stage-api';
+import { t } from '../../i18n';
 
 type Phase = 'skeleton' | 'reveal' | 'content';
 
@@ -45,10 +49,12 @@ interface View {
   /* 骨架 → 淡出（骨架抬成 `[data-stage-fade]` 一层，内容同时清晰起来）→ 内容。取得比显示门槛快时跳过
      中间那一段：从未露面的骨架不该再演一次退场。 */
   phase: Phase;
+  cover?: string;
 }
 
 let host: StageHost | null = null;
 let view: View | null = null;
+let pageReturn: StageReturnPosition | null = null;
 const listeners = new Set<() => void>();
 let generation = 0;
 let controller: AbortController | null = null;
@@ -65,7 +71,7 @@ const stageDialog = (): HTMLDialogElement | null => {
 };
 
 function stageHost(): StageHost {
-  if (!host) throw new Error('舞台还没有接上宿主（configureStage）');
+  if (!host) throw new Error(t('catalog:stagePlayer.stageHostMissing'));
   return host;
 }
 
@@ -93,7 +99,7 @@ function StageTree({ view: current }: { view: View | null }) {
 }
 
 const DetailSkeleton = () => (
-  <div data-skeleton="detail" role="status" aria-label="正在读取作品详情" dangerouslySetInnerHTML={{ __html: detailSkeletonBody() }} />
+  <div data-skeleton="detail" role="status" aria-label={t('catalog:stagePlayer.loadingDetails')} dangerouslySetInnerHTML={{ __html: detailSkeletonBody() }} />
 );
 
 /* 点浮窗外面就退出。原生模态里「外面」还是这个 dialog 自己——遮罩归它，落在遮罩上的事件 target
@@ -107,14 +113,26 @@ function outside(event: MouseEvent | PointerEvent): boolean {
   return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
 }
 
+function requestEscape(): void {
+  const dialog = stageDialog();
+  const layer = dialog && topOverlay(dialog);
+  if (!layer) { requestClose(); return }
+  layer.focus({ preventScroll: true });
+  layer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+}
+
 function StageDialog({ view: current }: { view: View }) {
   const ref = useRef<HTMLDialogElement>(null);
-  /* 原生 `cancel`（Escape 之外的关闭请求，例如安卓返回手势）与关闭键走同一条路。Escape 本身在
-     keydown 上就处理掉了：那里 `preventDefault` 之后浏览器不再派 `cancel`。 */
+  /* 全局键盘入口与浮窗共用 requestEscape，在 keydown 上 preventDefault，避免焦点在 body 时
+     绕过弹层判断。原生 cancel 保留给其他关闭请求；不可取消的事件不能阻止浏览器关闭浮窗。 */
   useLayoutEffect(() => {
     const dialog = ref.current!;
     // 文件选择框的 cancel 会冒泡；详情只处理自己的关闭请求。
-    const cancel = (event: Event) => { if (event.target === dialog) { event.preventDefault(); requestClose() } };
+    const cancel = (event: Event) => {
+      if (event.target !== dialog) return;
+      event.preventDefault();
+      requestEscape();
+    };
     dialog.addEventListener('cancel', cancel);
     return () => dialog.removeEventListener('cancel', cancel);
   }, []);
@@ -123,15 +141,18 @@ function StageDialog({ view: current }: { view: View }) {
      自己按条目给 `Detail` 换键，队列取数留在外层不重来。 */
   const body = content.kind === 'item'
     ? <ItemDetailPage {...content.props} />
-    : content.kind === 'jav' ? <JavDetailPage key={content.props.code} {...content.props} />
+    : content.kind === 'jav' ? <JavDetailPage key={content.props.code} {...content.props} cardCover={current.cover} />
     : <FollowDetailPage key={content.props.id} {...content.props} />;
   return (
-    <dialog ref={ref} id="stage" data-stage="" data-stage-kind={content.kind} aria-label="作品详情"
+    <dialog ref={ref} id="stage" data-stage="" data-stage-kind={content.kind} data-cover-entry={current.cover ? '' : undefined} aria-label={t('catalog:stagePlayer.detailsLabel')}
       onKeyDown={(event) => {
         /* 里层弹层（标签搜索框、右键菜单）先处理 Escape 并 `preventDefault`，这一下就不再关浮窗。 */
         if (event.key !== 'Escape' || event.defaultPrevented) return;
+        /* React 事件按组件树冒泡：详情里开出、挂在 body 的模态框（编辑资料）按 Escape 也会冒到这里，
+           那一下归浏览器关那一层，舞台不接。 */
+        if (!event.currentTarget.contains(event.target as Node)) return;
         event.preventDefault();
-        requestClose();
+        requestEscape();
       }}
       onPointerDown={(event) => { dismissArmed = outside(event) }}
       onClick={(event) => { if (dismissArmed && outside(event)) requestClose() }}>
@@ -140,8 +161,12 @@ function StageDialog({ view: current }: { view: View }) {
       {phase === 'skeleton' ? null : (
         /* 窄屏下滚的是 `[data-stage-scroll]`，全站那条覆盖式滚动条挂在它的兄弟位置（`<dialog>` 在顶层，
            轨道挂到它外面会落进遮罩底下）；「接着看」是 `[data-stage-grid]` 的兄弟，也得一起装进来。里面那层
-           `.peach-react` 不占盒子，token 与 Preflight 从它开始作用。 */
-        <div key="content" data-stage-scroll=""><div className="peach-react">{body}</div></div>
+           `.peach-react` 不占盒子，token 与 Preflight 从它开始作用。
+           详情里打开的弹层、下拉与气泡（查找资源、裁剪封面、推荐理由）一律挂进这个 dialog：落在 `body`
+           上会被顶层的浮窗整个盖住，判据见 `overlay-host.ts`。 */
+        <div key="content" data-stage-scroll=""><div className="peach-react">
+          <UNSAFE_PortalProvider getContainer={() => overlayHost(ref.current)}>{body}</UNSAFE_PortalProvider>
+        </div></div>
       )}
     </dialog>
   );
@@ -181,7 +206,7 @@ function contentFor(request: StageRequest): Content {
       present: (item, queue) => {
         const performers = item.performers as string[] | undefined;
         player.setStageMeta({ kind: 'item', item, title: String(item.title || item.name || ''),
-          sub: String(performers?.[0] || item.creator || '未归属') });
+          sub: String(performers?.[0] || item.creator || t('catalog:shared.uncredited')) });
         toggleStageModes(settings().ambientMode, settings().theaterMode);
         queueMicrotask(() => { if (live()) base.present(item, queue) });
       },
@@ -233,7 +258,11 @@ function swappable(kind: StageRequest['kind']): HTMLDialogElement | null {
   return dialog;
 }
 
-async function open(request: StageRequest): Promise<void> {
+async function open(request: StageRequest, returnPosition?: StageReturnPosition | null): Promise<void> {
+  pageReturn ??= returnPosition ?? null;
+  if (!pageReturn && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    pageReturn = { left:window.scrollX, top:window.scrollY, anchor:document.activeElement };
+  }
   const current = swappable(request.kind);
   if (current) { await swap(request, current); return }
   if (view) dispose({ miniplayer: false });
@@ -246,25 +275,30 @@ async function open(request: StageRequest): Promise<void> {
   else player.prepareStageFor(request.kind, request.id ?? Number.NaN);
   const content = contentFor(request);
   view = { generation: mine, request, content, phase: 'skeleton' };
-  const waiting = content.kind === 'item' ? prefetchItemDetail(content.props, abort.signal)
+  // 查询错误留在缓存，由详情呈现原因与重试。旧图快照可能晚于请求返回。
+  const waiting = (content.kind === 'item' ? prefetchItemDetail(content.props, abort.signal)
     : content.kind === 'jav' ? prefetchJavDetail(content.props, abort.signal)
-    : prefetchFollowDetail(content.props, abort.signal);
-  if (mine !== generation || view?.request !== request) { await waiting.catch(() => {}); return }
+    : prefetchFollowDetail(content.props, abort.signal)).catch(() => {});
+  if (mine !== generation || view?.request !== request) { await waiting; return }
   const cached = cachedContent(content);
-  view = { ...view, phase: cached ? 'content' : 'skeleton' };
-  paint();
+  const card = request.kind === 'jav' ? takeCardCover(request.code) : undefined;
+  const origin = cached ? card : undefined;
+  view = { ...view, phase: cached ? 'content' : 'skeleton', cover: origin?.src };
+  const show = () => {
+    if (mine !== generation || abort.signal.aborted) return;
+    paint();
+    const dialog = stageDialog();
+    if (!dialog) return;
+    if (!cached) fitSkeleton(dialog);
+    document.body.setAttribute('data-detail-open', '');
+    if (!dialog.open) dialog.showModal();
+    adoptToasts(dialog);
+  };
+  if (origin) await revealCardCover(origin.box, show);
+  else show();
   const dialog = stageDialog();
-  if (!dialog) { await waiting.catch(() => {}); return }
-  if (!cached) fitSkeleton(dialog);
-  document.body.setAttribute('data-detail-open', '');
-  if (!dialog.open) dialog.showModal();
-  try {
-    await waiting;
-  } catch {
-    // 中止就是用户已经走开。其余失败照画：原因和重试的节律都在详情自己手里。
-    if (abort.signal.aborted) return;
-  }
-  if (mine !== generation || !view) return;
+  await waiting;
+  if (!dialog || abort.signal.aborted || mine !== generation || !view) return;
   if (cached) return;
   /* 还没到显示门槛就已经取完：直接落内容，隐藏中的占位从未被人看见。 */
   const direct = !!dialog.querySelector('.skeleton-awaiting');
@@ -300,6 +334,11 @@ async function swap(request: StageRequest, dialog: HTMLDialogElement): Promise<v
   controller = abort;
   dismissArmed = false;
   const content = contentFor(request);
+  if (view && content.kind === 'jav' && !cachedContent(content)) {
+    view = { ...view, request, content, phase: 'skeleton', cover: undefined };
+    paint();
+    fitSkeleton(dialog);
+  }
   try {
     if (content.kind === 'item') await prefetchItemDetail(content.props, abort.signal);
     else if (content.kind === 'jav') await prefetchJavDetail(content.props, abort.signal);
@@ -312,7 +351,7 @@ async function swap(request: StageRequest, dialog: HTMLDialogElement): Promise<v
   else player.prepareStageFor(request.kind, request.id ?? Number.NaN);
   releaseHoverPreviews(dialog);
   closePlayerMenu();
-  view = { ...view, request, content, phase: 'content' };
+  view = { ...view, request, content, phase: 'content', cover: undefined };
   paint();
   /* 首次揭示还没走完就换了条：淡出那一层已经卸下，等不到它的 transitionend，模糊要当场摘掉。 */
   dialog.removeAttribute('data-stage-reveal');
@@ -330,6 +369,8 @@ async function swap(request: StageRequest, dialog: HTMLDialogElement): Promise<v
 /* 详情浮窗的退场跟设置弹层同一条：`data-closing` 让 `board-dialog-out` 和遮罩淡出演完，再拆。等待有
    上限：`animation` 被别的规则关掉时 animationend 不会来。 */
 function exit(): Promise<void> {
+  /* 退场动画的透明度会带着 dialog 里的 Toast 一起淡掉；先放回 body，让它随浮窗淡出露出来。 */
+  adoptToasts(null);
   const dialog = stageDialog();
   if (!dialog?.open || dialog.hasAttribute('data-closing') || matchMedia('(prefers-reduced-motion: reduce)').matches) {
     return Promise.resolve();
@@ -355,8 +396,9 @@ function dispose({ miniplayer = true }: { miniplayer?: boolean } = {}): void {
   const dialog = stageDialog();
   // 舞台拆掉之前收起挂在舞台里的悬停预览（「接着看」那一排的卡）。
   if (dialog) releaseHoverPreviews(dialog);
-  // 右键菜单开着时挪进了舞台：先放回 body，别跟着浮窗一起被卸掉。
+  // 右键菜单开着时挪进了舞台、Toast 栈打开时就挪了进来：先放回 body，别跟着浮窗一起被卸掉。
   closePlayerMenu();
+  adoptToasts(null);
   if (dialog?.open) dialog.close();
   view = null;
   closeRequested = false;
@@ -364,6 +406,16 @@ function dispose({ miniplayer = true }: { miniplayer?: boolean } = {}): void {
   paint();
   player.setStageMeta(null);
   document.body.removeAttribute('data-detail-open');
+  const returning = pageReturn;
+  pageReturn = null;
+  const restorePosition = () => {
+    if (!view && returning?.anchor.isConnected && returning.anchor.getClientRects().length) {
+      window.scrollTo({ left:returning.left, top:returning.top, behavior:'instant' });
+    }
+  };
+  restorePosition();
+  // 背景列表接管布局后的滚动锚定也回到打开详情时的位置。
+  requestAnimationFrame(restorePosition);
 }
 
 function update(patch: StagePatch): void {
@@ -387,13 +439,13 @@ function repaintPoster(): void {
 }
 
 const api: StageApi = {
-  open, update, exit, dispose, requestClose, repaintPoster,
+  open, update, exit, dispose, requestClose, requestEscape, repaintPoster,
   isOpen: () => !!view,
   showing: () => (view && swappable(view.content.kind) ? view.content.kind : null),
   activeVideo: () => player.activeStageVideo(),
   mountWallPlayer: player.mountWallPlayer,
   toggleTheater: () => { if (view) applyTheaterMode(!stageHost().player.settings().theaterMode) },
-  toggleMiniplayer: () => player.toggleMiniplayer(),
+  togglePictureInPicture: () => player.togglePictureInPicture(),
   closeMiniplayer: () => player.closeMiniplayer(),
   miniplayerActive: () => player.miniplayerActive(),
   miniplayerTakesCard: (item) => player.miniplayerTakesCard(item),

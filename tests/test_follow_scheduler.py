@@ -31,10 +31,38 @@ class FollowScheduleStoreTests(unittest.TestCase):
 
 
 class FollowUpdateSchedulerTests(unittest.TestCase):
+    def test_restart_preserves_failed_checks_and_the_backoff_deadline(self):
+        failure = lambda: {'checked': 1, 'results': [{'ok': False}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            first = FollowUpdateScheduler(Path(temporary), failure, available=True)
+            first.start()
+            try:
+                first._run()
+                first._run()
+                previous = first.status()
+            finally:
+                first.stop()
+            second = FollowUpdateScheduler(Path(temporary), failure, available=True)
+            second.start()
+            try:
+                current = second.status()
+                self.assertEqual(current['consecutive_failures'], 2)
+                self.assertEqual(current['last_error'], previous['last_error'])
+                self.assertEqual(current['failing_since'], previous['failing_since'])
+                self.assertEqual(current['next_run_at'], previous['next_run_at'])
+                second.run_check = lambda: {'checked': 1, 'results': [{'ok': True}]}
+                second._run()
+            finally:
+                second.stop()
+            third = FollowUpdateScheduler(Path(temporary), failure, available=True)
+            self.assertEqual(third.status()['consecutive_failures'], 0)
+            self.assertIsNone(third.status()['last_error'])
+            self.assertIsNone(third.status()['failing_since'])
+
     def test_installation_reservation_skips_the_tick_without_recording_a_failure(self):
         from peach.update_tasks import UpdateBusy
         def blocked():
-            raise UpdateBusy('正在安装')
+            raise UpdateBusy('errors.updateTasks.installInProgress')
         with tempfile.TemporaryDirectory() as temporary:
             scheduler = FollowUpdateScheduler(Path(temporary), blocked, available=True)
             with self.assertNoLogs('peach', level='ERROR'):
@@ -93,7 +121,7 @@ class FollowUpdateSchedulerTests(unittest.TestCase):
     def test_consecutive_failures_back_off_and_a_good_run_resets_them(self):
         outcomes = [
             {"ok": True, "checked": 1, "results": [{"ok": False, "added": 0}]},
-            RuntimeError("上游断了"),
+            RuntimeError("upstream closed the connection"),
             {"ok": True, "checked": 1, "results": [{"ok": True, "added": 2}]},
         ]
 
@@ -115,18 +143,67 @@ class FollowUpdateSchedulerTests(unittest.TestCase):
                              min(interval * MAX_BACKOFF_FACTOR,
                                  MAX_INTERVAL_MINUTES))
             scheduler._run()
-            self.assertEqual(scheduler.status()["consecutive_failures"], 1)
+            first = scheduler.status()
+            self.assertEqual(first["consecutive_failures"], 1)
+            self.assertEqual(first["failing_since"], first["last_started_at"])
             with self.assertLogs("peach.follow_scheduler", level="ERROR") as captured:
                 scheduler._run()
-            self.assertIn("上游断了", "\n".join(captured.output))
+            self.assertIn("upstream closed the connection", "\n".join(captured.output))
             status = scheduler.status()
             self.assertEqual(status["consecutive_failures"], 2)
-            self.assertEqual(status["last_error"], "上游断了")
+            self.assertEqual(status["last_error"], "upstream closed the connection")
+            # 连续失败的起点停在第一轮，不跟着每一轮往后挪。
+            self.assertEqual(status["failing_since"], first["failing_since"])
             scheduler._run()
             status = scheduler.status()
             self.assertEqual(status["consecutive_failures"], 0)
             self.assertIsNone(status["last_error"])
+            self.assertIsNone(status["failing_since"])
             self.assertEqual(status["last_added"], 2)
+
+    def test_run_now_runs_the_scheduled_job_and_settles_its_failure(self):
+        import threading
+        finished = threading.Event()
+        outcomes = [{"ok": True, "checked": 1, "results": [{"ok": False}]},
+                    {"ok": True, "checked": 1, "results": [{"ok": True, "added": 1}]}]
+
+        def run_check():
+            return outcomes.pop(0)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            scheduler = FollowUpdateScheduler(Path(temporary), run_check, available=True)
+            self.addCleanup(scheduler.stop)
+            with self.assertRaises(ValueError):
+                scheduler.run_now()
+            scheduler._run()
+            self.assertEqual(scheduler.status()["last_error"], "1 个来源检查失败")
+            original = scheduler._run
+
+            def tracked():
+                original()
+                finished.set()
+            scheduler._run = tracked
+            scheduler.start()
+            # 提前标成运行中，读状态的人不会在调度线程领走之前再看到旧的失败。
+            self.assertTrue(scheduler.run_now()["running"])
+            self.assertTrue(finished.wait(10))
+            status = scheduler.status()
+            self.assertEqual((status["running"], status["last_error"], status["consecutive_failures"]),
+                             (False, None, 0))
+            self.assertIsNotNone(status["next_run_at"])
+
+    def test_run_now_is_refused_without_a_running_job(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            reader = FollowUpdateScheduler(Path(temporary), lambda: {"ok": True}, available=False)
+            with self.assertRaises(ValueError):
+                reader.run_now()
+            writer = FollowUpdateScheduler(Path(temporary), lambda: {"ok": True}, available=True)
+            self.addCleanup(writer.stop)
+            writer.start()
+            writer.update(enabled=False, interval_minutes=60)
+            with self.assertRaises(ValueError):
+                writer.run_now()
+            self.assertFalse(writer.status()["running"])
 
     def test_backoff_pushes_the_next_run_past_the_plain_interval(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -146,6 +223,53 @@ class FollowUpdateSchedulerTests(unittest.TestCase):
             self.assertIsNotNone(next_run)
             self.assertGreater(datetime.fromisoformat(next_run), planned,
                                "连续失败后应当推后，而不是照原间隔继续敲上游")
+
+    def test_a_tick_shorter_than_the_period_runs_often_and_backs_off_from_the_tick(self):
+        """订阅源：设置里的间隔是每个源的周期，调度按更短的一跳看谁到期（ADR-0134）。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            scheduler = FollowUpdateScheduler(
+                Path(temporary), lambda: {"ok": True, "checked": 0, "results": []},
+                available=True, default=FollowScheduleConfig(True, 360), tick_minutes=30)
+            self.addCleanup(scheduler.stop)
+            before = datetime.now(timezone.utc)
+            scheduler.start()
+            status = scheduler.status()
+            self.assertEqual(status["interval_minutes"], 360)
+            self.assertLess(datetime.fromisoformat(status["next_run_at"]),
+                            before + timedelta(minutes=31))
+            self.assertEqual(scheduler.backoff_minutes(2), 60)
+
+    def test_an_idle_tick_keeps_the_last_failure_on_record(self):
+        """没有到期源的一跳什么也没做：上一轮的失败、连续失败计数和上次运行时间都留着。"""
+        outcomes = [{"ok": True, "checked": 1, "results": [{"ok": False, "added": 0}]},
+                    {"ok": True, "idle": True, "checked": 0, "results": []}]
+        with tempfile.TemporaryDirectory() as temporary:
+            scheduler = FollowUpdateScheduler(Path(temporary), lambda: outcomes.pop(0),
+                                              available=True, tick_minutes=30)
+            scheduler._run()
+            failed = scheduler.status()
+            scheduler._run()
+            status = scheduler.status()
+            self.assertEqual(status["last_error"], "1 个来源检查失败")
+            self.assertEqual(status["consecutive_failures"], 1)
+            self.assertEqual((status["last_started_at"], status["last_finished_at"], status["last_checked"]),
+                             (failed["last_started_at"], failed["last_finished_at"], 1))
+            self.assertFalse(status["running"])
+
+    def test_a_round_still_running_at_the_wait_limit_is_neither_success_nor_failure(self):
+        """等满期限这一轮还没跑完（多半被暂停了）：调度线程先回来，不按成功结算掉上一轮的失败，也不退避。"""
+        outcomes = [{"ok": True, "checked": 1, "results": [{"ok": False, "added": 0}]},
+                    {"ok": True, "status": "running", "checked": 0, "results": []}]
+        with tempfile.TemporaryDirectory() as temporary:
+            scheduler = FollowUpdateScheduler(Path(temporary), lambda: outcomes.pop(0), available=True)
+            scheduler._run()
+            failed = scheduler.status()
+            scheduler._run()
+            status = scheduler.status()
+            self.assertEqual((status["last_error"], status["consecutive_failures"]), ("1 个来源检查失败", 1))
+            self.assertEqual((status["last_finished_at"], status["last_checked"]), (failed["last_finished_at"], 1))
+            self.assertIsNotNone(status["last_started_at"])
+            self.assertFalse(status["running"])
 
     def test_reader_never_starts_or_accepts_schedule_changes(self):
         with tempfile.TemporaryDirectory() as temporary:

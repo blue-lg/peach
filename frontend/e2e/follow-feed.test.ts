@@ -8,7 +8,7 @@ import { after, before, describe, it } from 'node:test';
 import type { Browser, Page } from 'playwright-core';
 
 import { FIRST, MORE, openFollowFeed } from './follow-fixture.ts';
-import { launch, layout, VIEWPORTS } from './harness.ts';
+import { launch, layout, settle, VIEWPORTS } from './harness.ts';
 
 const DESKTOP = VIEWPORTS.find((viewport) => !viewport.mobile)!;
 const MOBILE = VIEWPORTS.find((viewport) => viewport.mobile)!;
@@ -42,15 +42,15 @@ describe('关注页岛', () => {
         const page = opened.page;
         const payload = await page.evaluate(async () => (await fetch('/api/follow')).json());
         let revision = 1;
-        await page.route((url) => url.pathname === '/api/tasks', route => route.fulfill({ json: {
-          available: true, running: [{ id: 1, status: 'running', task_key: 'follow-check' }],
-          finished: [], skipped: [], result_versions: { follow: String(revision) },
+        await page.route((url) => url.pathname === '/api/result-updates', route => route.fulfill({ json: {
+          busy: true,
+          result_versions: { follow: String(revision) },
         } }));
         await page.route((url) => url.pathname === '/api/follow' && !url.searchParams.has('item'), route =>
           route.fulfill({ json: { ...payload, groups: payload.groups.map((group: typeof FIRST[number]) =>
             group.primary.id === 1000 && revision > 1 ? { ...group, primary: { ...group.primary,
               title: '任务运行中已确认的标题' } } : group) } }));
-        const baseline = page.waitForResponse(url => new URL(url.url()).pathname === '/api/tasks');
+        const baseline = page.waitForResponse(url => new URL(url.url()).pathname === '/api/result-updates');
         await page.reload({ waitUntil: 'load' });
         await baseline;
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -90,7 +90,8 @@ describe('关注页岛', () => {
         } }));
         await page.route((url) => url.pathname === '/api/items', (route) =>
           route.fulfill({ json: { items: [], total: 0, has_more: false } }));
-        await page.reload({ waitUntil: 'networkidle' });
+        await page.reload({ waitUntil: 'load' });
+        await settle(page);
         assert.equal(await page.getByRole('searchbox', { name: '搜索创作者' }).count(), 0);
         const author = page.locator('[data-follow-authors] a[data-follow-author="name:kou"]');
         assert.equal(await author.count(), 1);
@@ -136,8 +137,8 @@ describe('关注页岛', () => {
         });
         await page.waitForTimeout(100);
         const pairs = await page.evaluate(() => [
-          ['[data-view-glide=""]', '[data-follow-filter][aria-pressed="true"]'],
-          ['[data-view-glide="round"]', '[data-media-view][aria-pressed="true"]'],
+          ['[data-view-glide=""]', '[data-follow-filter][aria-checked="true"]'],
+          ['[data-view-glide="round"]', '[data-media-view][aria-checked="true"]'],
         ].map(([glass, key]) => {
           const host = document.querySelector('[data-follow-filter-glass]')!;
           const rect = (selector: string) => {
@@ -153,13 +154,23 @@ describe('关注页岛', () => {
             assert.ok(Math.abs(pair.glass[side] - pair.key[side]) <= 1, JSON.stringify(pair));
           }
         }
-        const animations = await page.locator('[data-follow-filter-glass] [data-view-glide=""]').evaluate(async (node) => {
-          node.animate([{ translate: '0px 0px' }, { translate: '100px 0px' }], { duration: 10_000 });
+        /* 在跑的位移由玻璃自己的滑动发起：指针移到相邻那一枚键上，玻璃滑过去。滑动动画由
+           `moveGlidePane` 自己记着撤，所以要走真的悬停，不在节点上另挂动画。窗口改尺寸后重量，
+           那段位移得被掐掉，不能继续把玻璃从新落点拽走。用例的浏览器默认减少动态，滑动不起，这里放开。 */
+        await page.emulateMedia({ reducedMotion: 'no-preference' });
+        const animations = await page.locator('[data-follow-filter-glass]').evaluate(async (host) => {
+          const glass = host.querySelector<HTMLElement>('[data-view-glide=""]')!;
+          const keys = [...host.querySelectorAll<HTMLElement>('[data-follow-filter]')];
+          const at = keys.findIndex((key) => key.getAttribute('aria-checked') === 'true');
+          const neighbour = keys[at + 1] ?? keys[at - 1]!;
+          neighbour.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+          const moving = glass.getAnimations().length;
           window.dispatchEvent(new Event('resize'));
           await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          return node.getAnimations().length;
+          return { moving, left: glass.getAnimations().length };
         });
-        assert.equal(animations, 0, '重新落位后仍有动画覆盖玻璃位置');
+        assert.ok(animations.moving > 0, `悬停相邻的键没有起滑动：${JSON.stringify(animations)}`);
+        assert.equal(animations.left, 0, '重新落位后仍有动画覆盖玻璃位置');
         assert.deepEqual(opened.problems, []);
       } finally { await opened.close(); }
     });
@@ -208,7 +219,8 @@ describe('关注页岛', () => {
     });
     await page.route((url) => url.pathname === '/api/follow' && !url.searchParams.has('item'),
       (route) => route.fulfill({ json: payload }));
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload({ waitUntil: 'load' });
+    await settle(page);
     return opened;
   };
 
@@ -241,6 +253,7 @@ describe('关注页岛', () => {
         const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
         return {
           collection: [getComputedStyle(collection).opacity, getComputedStyle(collection).visibility],
+          collectionRadius: getComputedStyle(collection).borderTopRightRadius,
           actions: getComputedStyle(actions).opacity,
           hitCollection: hit?.closest('[data-follow-collection]') === collection,
           /* 计数与操作键都贴封面右上角那一格，上沿与右沿相对封面格的偏移。 */
@@ -253,6 +266,8 @@ describe('关注页岛', () => {
       assert.deepEqual(rest.collection, ['1', 'visible'], '不悬停时合并计数没有显示');
       assert.equal(rest.actions, '0', '不悬停时操作键已经露出来');
       assert.equal(rest.hitCollection, true, '不悬停时合并计数接不到指针');
+      assert.deepEqual(rest.collectionCorner, [6, 6]);
+      assert.equal(rest.collectionRadius, '8px');
 
       await card.locator('[data-follow-open]').hover();
       const hovered = await read();
@@ -278,8 +293,8 @@ describe('关注页岛', () => {
     const opened = await openFollowFeed(browser, '/follow', DESKTOP);
     try {
       const page = opened.page;
-      assert.equal(await page.locator('[data-follow-filter=""]').getAttribute('aria-pressed'), 'true');
-      assert.equal(await page.locator('[data-follow-filter="new"]').getAttribute('aria-pressed'), 'false');
+      assert.equal(await page.locator('[data-follow-filter=""]').getAttribute('aria-checked'), 'true');
+      assert.equal(await page.locator('[data-follow-filter="new"]').getAttribute('aria-checked'), 'false');
       const tops = await page.evaluate(() => ['[data-follow-head]', '[data-follow-authors]', '[data-follow-works]',
         '[data-follow-filter-glass]', '[data-follow-list]']
         .map((selector) => document.querySelector(selector)?.getBoundingClientRect().top ?? null));
@@ -326,7 +341,7 @@ describe('关注页岛', () => {
       assert.equal(first.length, 6);
       await page.locator('[data-follow-filter="new"]').click();
       await searchIs(page, '?status=new');
-      await page.locator('[data-follow-filter="new"][aria-pressed="true"]').waitFor();
+      await page.locator('[data-follow-filter="new"][aria-checked="true"]').waitFor();
       assert.deepEqual(await authorOrder(page), first, '换状态之后创作者那一排重新洗了');
       const shuffled = page.waitForResponse(response => {
         const url = new URL(response.url());
@@ -355,11 +370,12 @@ describe('关注页岛', () => {
       await searchIs(page, '?author=name%3Amira');
       await page.locator('button[data-follow-work="zelda"]').click();
       await searchIs(page, '?author=name%3Amira&work=zelda');
-      await page.locator('button[data-follow-tag="loop"]').click();
+      await page.locator('[data-table-column-filter="follow-tags"]').click();
+      await page.locator('[data-filter-option="loop"]').click();
       await searchIs(page, '?author=name%3Amira&tag=loop&work=zelda');
       const drops = await page.locator('[data-follow-drop]').evaluateAll((buttons) =>
         buttons.map((button) => (button as HTMLElement).dataset.followDropKind));
-      assert.deepEqual(drops, ['创作者', '题材', '标签'], `组合条的条件不对：${JSON.stringify(drops)}`);
+      assert.deepEqual(drops, ['creator', 'franchise', 'tag'], `组合条的条件不对：${JSON.stringify(drops)}`);
       const [readout, combo, list] = await page.evaluate(() => ['[data-follow-readout]', '[data-follow-combo]',
         '[data-follow-list-body]'].map((selector) => document.querySelector(selector)!.getBoundingClientRect()));
       assert.ok(readout!.bottom <= combo!.top + 1 && combo!.bottom <= list!.top + 1,
@@ -371,6 +387,45 @@ describe('关注页岛', () => {
       await page.locator('button[data-follow-author="name:mira"]').click();
       await searchIs(page, '?work=zelda');
       assert.deepEqual(opened.problems, []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('排序菜单在悬停其它方向时仍标出当前方向', { timeout: 60_000 }, async () => {
+    const opened = await openFollowFeed(browser, '/follow', DESKTOP);
+    try {
+      const { page } = opened;
+      await page.locator('[data-follow-sort="new"]').click();
+      const menu = page.locator('[data-sort-direction-menu]');
+      const asc = menu.locator('[data-filter-option="asc"]');
+      const desc = menu.locator('[data-filter-option="desc"]');
+      await asc.hover();
+      const [first, second] = await Promise.all([asc.boundingBox(), desc.boundingBox()]);
+      assert.ok(first && second && second.y > first.y + first.height);
+      assert.equal(await desc.getAttribute('aria-checked'), 'true');
+      assert.ok(await desc.locator('svg').isVisible());
+      assert.equal(await asc.locator('svg').count(), 0);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('排序请求在途时列表显示骨架，完成后恢复卡片', { timeout: 60_000 }, async () => {
+    const opened = await openFollowFeed(browser, '/follow', DESKTOP);
+    try {
+      const { page, stub } = opened;
+      stub.hold = url => url.searchParams.get('sort') === 'hot';
+      const requested = page.waitForRequest(request => new URL(request.url()).searchParams.get('sort') === 'hot'
+        && new URL(request.url()).pathname === '/api/follow');
+      await page.locator('[data-follow-sort="hot"]').click();
+      await page.locator('[data-filter-option="desc"]').click();
+      await requested;
+      const list = page.locator('[data-follow-list-body] [data-content-current]');
+      assert.equal(await list.evaluate(node => (node as HTMLElement).inert), true);
+      assert.ok(await page.locator('[data-follow-list-body] [data-content-skeleton]').isVisible());
+      await stub.release();
+      await page.locator('[data-follow-list-body] [data-content-current]:not([inert]) [data-follow-item]').first().waitFor();
     } finally {
       await opened.close();
     }
@@ -388,11 +443,12 @@ describe('关注页岛', () => {
         authors: document.querySelectorAll('button[data-follow-author]').length,
         glass: !!document.querySelector('[data-follow-filter-glass]'),
         wholePage: !!document.querySelector('#stats .followauthors'),
-        skeletons: document.querySelectorAll('[data-skeleton]').length,
+        skeletons: [...document.querySelectorAll('[data-skeleton]')]
+          .filter(node => !node.closest('[data-content-skeleton][aria-hidden="true"]')).length,
       }));
       assert.deepEqual(during, { head: true, authors: 6, glass: true, wholePage: false, skeletons: 1 });
       await opened.stub.release();
-      await page.locator('[data-follow-list-body] [data-skeleton]').waitFor({ state: 'detached', timeout: 10_000 });
+      await page.locator('[data-follow-list-body] [data-skeleton]').waitFor({ state: 'hidden', timeout: 10_000 });
       await page.locator(CARDS).first().waitFor();
       assert.deepEqual(opened.problems, []);
     } finally {
@@ -478,7 +534,8 @@ describe('关注页岛', () => {
           (route) => route.fulfill({ json: payload }));
         // 只读服务拒绝尺寸回写时，当前卡片仍使用浏览器取得的尺寸。
         await page.route('**/api/follow/image-dims', (route) => route.fulfill({ status: 409, json: { ok: false } }));
-        await page.reload({ waitUntil: 'networkidle' });
+        await page.reload({ waitUntil: 'load' });
+        await settle(page);
         const image = page.locator('[data-follow-wall] [data-media-pic] > img').first();
         await image.waitFor();
         await image.evaluate(async (node: HTMLImageElement) => { await node.decode() });

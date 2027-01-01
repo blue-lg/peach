@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
+import sys
+
+if str(Path(__file__).resolve().parents[1] / "src") not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from peach.interface_text import dev as t  # noqa: E402
 
 from .check_readme_impact import git, trailers, unpublished
 
@@ -11,8 +17,21 @@ from .check_readme_impact import git, trailers, unpublished
 VENDORS = {
     "Claude Code": "noreply@anthropic.com",
     "Codex": "noreply@openai.com",
-    "opencode": "noreply@opencode.ai",
+    "opencode": "219766164+opencode-agent[bot]@users.noreply.github.com",
+    "ZCode": "noreply@z.ai",
+    "MiMo": "noreply@xiaomi.com",
 }
+
+#: 采纳社区提交时保留当时有效的共同署名。
+LEGACY_COMMUNITY_MAILS = {"opencode": "noreply@opencode.ai"}
+
+#: 维护者本人的提交邮箱（小写）。fork 来的 PR 里出现这些身份，说明贡献者照 `git log`
+#: 配成了维护者，`scripts/check_pr_identity.py` 据此拒收。
+MAINTAINER_MAILS = frozenset({
+    "longmeidao@pm.me",
+    "42052392+longmeidao@users.noreply.github.com",
+    "longmeidao@users.noreply.github.com",
+})
 
 #: 署名形态：`工具 (模型 版本) <厂商 noreply>`。括号里那一段是重点——同一个工具换代
 #: 模型，写出来的代码差别比换工具本身还大，事后翻这一行是要知道哪个模型写的。
@@ -28,16 +47,32 @@ def values(repo: Path, head: str = "HEAD") -> list[str]:
     return trailers(repo, message).get("co-authored-by", [])
 
 
-def commits(repo: Path, base: str, head: str = "HEAD") -> list[tuple[str, str]]:
-    """分支自己的提交：(取值用的 hash, 给人看的 `短 hash 主题`)，不含合进来的 merge 与已发布到远端的。"""
-    output = git(repo, "log", "--no-merges", "--format=%H%x00%h %s", f"{base}..{head}", *unpublished(repo))
-    return [(line.partition("\0")[0], line.partition("\0")[2])
-            for line in output.splitlines() if line.strip()]
+def commits(repo: Path, base: str, head: str = "HEAD") -> list[tuple[str, str, str]]:
+    """分支自己的提交：(取值用的 hash, 给人看的 `短 hash 主题`, 作者邮箱)，不含合进来的 merge 与已发布到远端的。"""
+    output = git(repo, "log", "--no-merges", "--format=%H%x00%h %s%x00%ae", f"{base}..{head}", *unpublished(repo))
+    return [tuple(line.split("\0", 2)) for line in output.splitlines() if line.strip()]
 
 
-def problems(label: str, found: list[str]) -> list[str]:
+def committer_mail(repo: Path) -> str:
+    """本机提交者的邮箱；没配置时返回空串，按本机提交处理。"""
+    try:
+        return git(repo, "config", "--get", "user.email").strip()
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def is_own(author_mail: str, local_mail: str) -> bool:
+    """作者就是本机提交者，才算本机智能体路径的产出；取不到本机邮箱时从严处理。"""
+    return not local_mail or author_mail.strip().casefold() == local_mail.strip().casefold()
+
+
+def problems(label: str, found: list[str], *, own: bool = True) -> list[str]:
+    """本机提交须有登记过的智能体署名；采纳的他人提交不要求，自带的署名只核形态。
+
+    外部贡献者是否用了 AI 由本人在 PR 里说明，门槛不替作者补签，也不卡他用的工具名单。
+    """
     if not found:
-        return [f"提交「{label}」须有 Co-Authored-By 写明工具与模型，如 {EXAMPLE}"]
+        return [t("co_author.missing", label=label, example=EXAMPLE)] if own else []
     problems = []
     has_agent = False
     for value in found:
@@ -45,36 +80,40 @@ def problems(label: str, found: list[str]) -> list[str]:
         human = HUMAN_FORM.fullmatch(value)
         if (parsed is None and human is not None and human["name"].strip()
                 and human["name"].strip().casefold() not in {tool.casefold() for tool in VENDORS}
-                and human["mail"].casefold() not in VENDORS.values()):
+                and human["mail"].casefold() not in VENDORS.values()
+                and human["mail"].casefold() not in LEGACY_COMMUNITY_MAILS.values()):
             continue
         if parsed is None:
-            problems.append(f"提交「{label}」的署名「{value}」形态不对，须为 工具 (模型 版本) "
-                            f"<厂商 noreply>，如 {EXAMPLE}")
+            problems.append(t("co_author.badForm", label=label, value=value, example=EXAMPLE))
         elif parsed["tool"] not in VENDORS:
-            problems.append(f"提交「{label}」的署名里，工具「{parsed['tool']}」未登记，"
-                            "已登记：" + "、".join(VENDORS))
-        elif parsed["mail"] != VENDORS[parsed["tool"]]:
-            problems.append(f"提交「{label}」里 {parsed['tool']} 的署名地址须是 "
-                            f"{VENDORS[parsed['tool']]}，不是 {parsed['mail']}")
+            if own:
+                problems.append(t("co_author.unknownTool", label=label, tool=parsed['tool'],
+                                  tools=list(VENDORS)))
+        elif (parsed["mail"] != VENDORS[parsed["tool"]]
+              and (own or parsed["mail"] != LEGACY_COMMUNITY_MAILS.get(parsed["tool"]))):
+            problems.append(t("co_author.wrongMail", label=label, tool=parsed['tool'],
+                              expected=VENDORS[parsed['tool']], actual=parsed['mail']))
         else:
             has_agent = True
-    if not problems and not has_agent:
-        problems.append(f"提交「{label}」须有 Co-Authored-By 写明工具与模型，如 {EXAMPLE}")
+    if own and not problems and not has_agent:
+        problems.append(t("co_author.missing", label=label, example=EXAMPLE))
     return problems
 
 
 def check(repo: Path, base: str, head: str = "HEAD") -> list[str]:
-    """分支上每个非 merge 提交都要有署名，且每一条都合规。
+    """分支上每个非 merge 提交的署名都要合规；本机提交还要有登记过的智能体署名。
 
-    署名是事后追责唯一的入手处：出问题的那一行是哪个工具的哪个模型写的，只能从这里看。
-    每个提交须有合规的智能体署名。人类共同作者使用「姓名 <邮箱>」，可以与智能体并列；
-    智能体的模型、工具登记和厂商地址仍逐条检查。
+    署名是事后追责的入手处：出问题的那一行是哪个工具的哪个模型写的，只能从这里看。
+    作者是本机提交者的提交，是本机智能体路径的产出，须有合规的智能体署名；人类共同
+    作者使用「姓名 <邮箱>」，可以与智能体并列。作者是别人的提交（采纳的社区补丁）
+    不要求智能体署名，自带的署名只核形态与已登记工具的厂商地址。
 
     判据落在每个提交上，不是落在分支尖端：一次交付常常是好几个提交，只看最后一个
     等于只要收尾那次签对了，前面写代码的几次签成谁都放行——而要追的恰恰是写出那
     一行的提交。合进来的 merge 不算分支自己的产出，跳过。
     """
+    local_mail = committer_mail(repo)
     found_problems = []
-    for commit, label in commits(repo, base, head):
-        found_problems += problems(label, values(repo, commit))
+    for commit, label, author_mail in commits(repo, base, head):
+        found_problems += problems(label, values(repo, commit), own=is_own(author_mail, local_mail))
     return found_problems

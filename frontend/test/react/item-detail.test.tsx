@@ -9,8 +9,8 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { GridPage } from '../../src/react/catalog-grid/catalog-grid';
 import type { MediaItem } from '../../src/react/catalog-grid/types';
 import {
-  chooseItem, detailTags, identityGroups, itemKey, mediaGate, movedOrder, nextRating, pickerSections, prefetchItemDetail,
-  nextPart, queueCopy, queueKey, ratingText, withPartLabel,
+  chooseItem, detailTags, identityGroups, itemKey, mediaGate, nextRating, pickerSections, prefetchItemDetail,
+  nextPart, queueCopy, queueKey, queueNext, ratingText, withPartLabel,
   type DetailItem, type DetailQueue, type ItemDetailActions, type ItemDetailHelpers, type ItemDetailProps, type QueueItem,
 } from '../../src/react/item-detail/item-detail';
 import { ItemDetailPage } from '../../src/react/item-detail/item-detail-page';
@@ -35,7 +35,7 @@ function helpers(patch: Partial<ItemDetailHelpers> = {}): ItemDetailHelpers {
     javImage: () => 'cover',
     tagLabel: (tag) => tag, isDurationTag: (tag) => tag.startsWith('长片'), tagCandidates: () => [], sourceOffline: () => false,
     offlineReason: () => '盘没挂上', relatedSkeletonHtml: () => '', mixRelated: async () => [], wireDrag: vi.fn(),
-    wireDragReorder: vi.fn(), ...patch,
+    ...patch,
   };
 }
 
@@ -44,7 +44,7 @@ function actions(): ActionMocks {
   return {
     close: vi.fn(), present: vi.fn(), redirect: vi.fn(), openQueueItem: vi.fn(), mountPlayer: vi.fn(() => vi.fn()), reopen: vi.fn(),
     checkSource: vi.fn(async () => false), openSavedFollow: vi.fn(), openEntity: vi.fn(), openUnowned: vi.fn(), openRegion: vi.fn(),
-    openTag: vi.fn(), addToPlaylist: vi.fn(), saveMix: vi.fn(), editPlaylist: vi.fn(), openPlaylists: vi.fn(),
+    openTag: vi.fn(), addToPlaylist: vi.fn(), saveMix: vi.fn(), openPlaylists: vi.fn(),
     reveal: vi.fn(async () => ''), sync: vi.fn(async () => ({ text: '', removed: [] })), trashChanged: vi.fn(async () => {}),
     toast: vi.fn(), failure: vi.fn(),
   };
@@ -84,6 +84,19 @@ async function show(shown: DetailItem, patch: Partial<ItemDetailProps> = {}) {
   return { host, props: given, actions: given.actions as ActionMocks };
 }
 
+describe('补全中', () => {
+  it('刚入库还在补资料时标出在跑的那一项，重取到补完就收起', async () => {
+    const fetcher = serve(() => ({ ok: true }), { '/api/item?id=1': item(1) });
+    const busy = [{ task_key: 'download-postprocess', label: '云下载后处理', status: 'running' }];
+    const { host } = await show(item(1, { pending_work: busy }));
+    expect(host.querySelector('[data-pending-work]')?.textContent).toBe('正在补全：云下载后处理');
+    await act(async () => { await queryClient.refetchQueries({ queryKey: itemKey(1) }) });
+    await settle();
+    expect(fetcher.mock.calls.some(([url]) => String(url).startsWith('/api/item?id=1'))).toBe(true);
+    expect(host.querySelector('[data-pending-work]')).toBeNull();
+  });
+});
+
 describe('标签身份', () => {
   it('详情显示完整制服名与角色名', async () => {
     serve();
@@ -93,33 +106,164 @@ describe('标签身份', () => {
       .toEqual(['OL制服', '秘书OL']);
   });
 
-  it('已有规范标签时添加同义词保持一枚标签且不撤销原标签', async () => {
-    const fetcher = serve((_url, body) => ({ ok: true, tag: body.operation === 'add' ? '秘书OL' : body.tag }));
-    const { host, actions: given } = await show(item(1, { tags: [{ k: '秘书OL' }] }));
-    await click(host.querySelector('#tagPlus'));
-    await type(host.querySelector('#tagPickSearch') as HTMLInputElement, 'OL');
-    await click(host.querySelector('[data-pick="OL"]'));
-    await settle();
-    expect([...host.querySelectorAll('[data-detail-tag] [data-tag]')].map((node) => node.textContent))
-      .toEqual(['秘书OL']);
-    expect(given.toast.mock.calls.at(-1)?.[1]?.undo).toBeUndefined();
-    expect(posts(fetcher).map(([, body]) => [body.operation, body.tag])).toEqual([['add', 'OL']]);
+  it('侧栏的标签只读：点开看同标签，没有添加、移除与改名键', async () => {
+    serve();
+    const { host, actions: given } = await show(item(1));
+    expect(host.querySelector('#detailTags #tagPlus')).toBeNull();
+    expect(host.querySelector('#detailTags [data-remove-tag]')).toBeNull();
+    expect(host.querySelector('#detailTags [data-edit-tag]')).toBeNull();
+    await click(host.querySelector('#detailTags [data-tag="剧情"]'));
+    expect(given.openTag).toHaveBeenCalledWith('剧情');
   });
 
-  it('添加同义标签使用服务端规范名并以相同身份撤销', async () => {
-    const fetcher = serve((_url, body) => ({ ok: true, tag: body.operation === 'add' ? '秘书OL' : body.tag }));
-    const { host, actions: given } = await show(item(1, { tags: [] }));
-    await click(host.querySelector('#tagPlus'));
-    await type(host.querySelector('#tagPickSearch') as HTMLInputElement, 'OL');
-    await click(host.querySelector('[data-pick="OL"]'));
+  it('编辑资料：删一枚、加一枚、新建一位演员，保存时一次交给 /api/item-edit', async () => {
+    const saved = item(1, { tags: [{ k: '高画质' }, { k: '新标签' }] });
+    const fetcher = serve(() => ({ ok: true, item: saved }), { '/api/suggest?': { groups: [] } });
+    const { host, actions: given } = await show(item(1, { mutation_revision: 7 }));
+    await click(host.querySelector('[data-item-edit-open]'));
+    const dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    expect(dialog.isConnected).toBe(true);
+    await click(dialog.querySelector('[data-item-edit] [data-remove-tag="剧情"]'));
+    await click(dialog.querySelector('#tagPlus'));
+    await type(dialog.querySelector('#tagPickSearch') as HTMLInputElement, '新标签');
+    await act(async () => { dialog.querySelector('#tagPickSearch')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) });
+    await type(dialog.querySelector('[data-entity-picker] input') as HTMLInputElement, '自建艺人');
     await settle();
-    expect([...host.querySelectorAll('[data-detail-tag] [data-tag]')].map((node) => node.textContent))
-      .toEqual(['秘书OL']);
-    const undo = given.toast.mock.calls.at(-1)?.[1]?.undo;
-    expect(undo).toBeTypeOf('function');
-    await act(async () => { await undo?.() });
-    expect(posts(fetcher).map(([, body]) => [body.operation, body.tag]))
-      .toEqual([['add', 'OL'], ['remove', '秘书OL']]);
+    await click(dialog.querySelector('[data-entity-option="new"]'));
+    expect(posts(fetcher)).toEqual([]);
+    await click(dialog.querySelector('[data-modal-confirm]'));
+    await settle();
+    const [[url, body]] = posts(fetcher);
+    expect(url).toBe('/api/item-edit');
+    expect(body).toMatchObject({ id: 1, expected_revision: 7, tags: { add: ['新标签'], remove: ['剧情'] },
+      performers: { add: [{ name: '自建艺人' }], remove: [] } });
+    expect(given.toast).toHaveBeenCalledWith('资料已保存');
+    expect([...host.querySelectorAll('#detailTags [data-tag]')].map((node) => node.textContent)).toEqual(['高画质', '新标签']);
+  });
+
+  it('用键盘选择厂牌档案，单选后焦点随控件切换，保存时保留档案 ID', async () => {
+    const fetcher = serve(() => ({ ok: true, item: item(1) }), { '/api/suggest?': {
+      groups: [{ kind: 'studio', items: [
+        { value: 'Peach Studio', entity_id: 10, n: 3 },
+        { value: 'Peach Works', entity_id: 11, n: 6, has_logo: true, logo_version: 'logo-1' },
+      ] }],
+    } });
+    const { host } = await show(item(1));
+    await click(host.querySelector('[data-item-edit-open]'));
+    const dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    const row = dialog.querySelector('[data-edit-row="studio"]')!;
+    const input = () => row.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+    const press = (key: string) => act(async () => {
+      input().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+    const search = async () => {
+      await type(input(), 'Peach');
+      await settle();
+    };
+    await act(async () => { input().focus() });
+    await search();
+    expect(input().getAttribute('aria-labelledby')).toBe('item-edit-studio');
+    const list = document.getElementById(input().getAttribute('aria-controls')!);
+    expect(list?.getAttribute('role')).toBe('listbox');
+    expect(list?.contains(document.getElementById(input().getAttribute('aria-activedescendant')!))).toBe(true);
+    await press('ArrowDown');
+    const option = document.getElementById(input().getAttribute('aria-activedescendant')!);
+    expect(option?.lastElementChild?.textContent).toBe('Peach Works');
+    expect(option?.querySelector('img')?.getAttribute('src')).toContain('/logo?studio=Peach%20Works');
+    await press('Enter');
+    const remove = row.querySelector<HTMLButtonElement>('[data-entity-remove]')!;
+    expect(document.activeElement).toBe(remove);
+    expect(row.querySelector('[data-entity-chip] img')?.getAttribute('src')).toContain('v=logo-1');
+    expect(posts(fetcher)).toEqual([]);
+    await click(remove);
+    expect(document.activeElement).toBe(input());
+    await search();
+    await press('ArrowDown');
+    await press('Enter');
+    await click(dialog.querySelector('[data-modal-confirm]'));
+    await settle();
+    expect(posts(fetcher)).toEqual([['/api/item-edit', expect.objectContaining({
+      fields: { studio: { id: 11, name: 'Peach Works' } },
+    })]]);
+  });
+
+  it('编辑资料沿用当前正封，裁剪弹层从编辑框打开，归属保留头像和复核来源', async () => {
+    serve();
+    const { host } = await show(item(1, {
+      code: 'PEACH-001', has_cover: true, cover_frame: { front: true },
+      entity_refs: {
+        performer: [{ id: 2, name: 'Performer', has_image: true, image_version: 'avatar-1' }],
+        studio: [{ id: 3, name: 'Studio', has_logo: true }],
+      },
+      field_sources: { studio: { owner: 'review', source: 'studio-name-variant' } },
+    }));
+    await click(host.querySelector('[data-item-edit-open]'));
+    const dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    expect(dialog.querySelector('[data-cover-preview] img')?.getAttribute('src')).toContain('front=1');
+    expect(dialog.querySelector('[data-edit-row="performers"] img')?.getAttribute('src'))
+      .toBe('/entity-image?kind=performer&id=2&thumb=1&v=avatar-1');
+    expect(dialog.querySelector('[data-edit-row="studio"] img')?.getAttribute('src')).toContain('/logo?studio=Studio');
+    expect(dialog.querySelector('[data-edit-row="studio"] [data-edit-source]')?.textContent)
+      .toBe('已核对厂牌的不同写法，并统一名称');
+    await click(dialog.querySelector('[data-cover-crop]'));
+    await settle();
+    expect(document.querySelector('[data-modal-kind="cover-crop"] [role="dialog"]')).toBeTruthy();
+  });
+
+  it('重新采集资料：只给有番号的片，点名这一部交给处理任务，另一趟在跑时说清没排上', async () => {
+    const { host: plain } = await show(item(2));
+    expect(plain.querySelector('[data-recollect]')).toBeNull();
+    let running = false;
+    const fetcher = serve(() => (running ? { status: 'running' } : { status: 'running', recheck: true }));
+    const { host } = await show(item(1, { code: 'DASD-813' }));
+    await click(host.querySelector('[data-recollect="1"]'));
+    await settle();
+    expect(posts(fetcher)).toEqual([['/api/library-processing', { stage: 'metadata', asset_ids: [1], recheck: true }]]);
+    expect(host.textContent).toContain('已开始重新采集，进度见任务');
+    running = true;
+    await click(host.querySelector('[data-recollect="1"]'));
+    await settle();
+    expect(host.textContent).toContain('另一趟处理正在进行，等它结束后再重新采集');
+  });
+
+  it('编辑资料的来源写在控件下面，采集来的带站标；没有来源的字段不留这一行', async () => {
+    serve();
+    const { host } = await show(item(1, { field_sources: {
+      title: { owner: 'auto', source: 'JavDB', site: 'javdb' },
+      release_date: { owner: 'user', source: 'manual' },
+      code: { owner: '', source: '' },
+    } }));
+    await click(host.querySelector('[data-item-edit-open]'));
+    const dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    const note = (key: string) => dialog.querySelector(`[data-edit-row="${key}"] [data-edit-control] [data-edit-source]`);
+    expect(note('title')?.textContent).toBe('JavDB');
+    expect(note('title')?.querySelector('img')?.getAttribute('src')).toBe('/site-mark?source=javdb');
+    expect(note('release_date')?.textContent).toContain('你改过');
+    expect(note('release_date')?.querySelector('[data-edit-restore]')).not.toBeNull();
+    expect(note('code')).toBeNull();
+  });
+
+  it('编辑资料点空处：没改动就关，改了一半不关', async () => {
+    serve();
+    const { host } = await show(item(1));
+    /* 点在遮罩上：React Aria 按 pointerdown 加 pointerup 落在弹层外判定。 */
+    const backdrop = (dialog: HTMLElement) => act(async () => {
+      const overlay = dialog.closest('[data-modal-motion]')!;
+      for (const type of ['pointerdown', 'pointerup', 'click'] as const) {
+        overlay.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, pointerType: 'mouse' }));
+      }
+    });
+    await click(host.querySelector('[data-item-edit-open]'));
+    let dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    await backdrop(dialog);
+    await settle();
+    expect(document.querySelector('[data-item-edit-dialog]')).toBeNull();
+    await click(host.querySelector('[data-item-edit-open]'));
+    dialog = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
+    await type(dialog.querySelector('[data-edit-row="title"] input') as HTMLInputElement, '新标题');
+    await backdrop(dialog);
+    await settle();
+    expect(dialog.isConnected).toBe(true);
   });
 });
 
@@ -138,6 +282,32 @@ describe('停在队列哪一条', () => {
     const media = host.querySelector('[data-item-media]')!;
     media.dispatchEvent(new Event('ended', { bubbles: false }));
     expect(acts.openQueueItem).toHaveBeenCalledWith({ kind: 'editions', seedId: 1, autoplay: true }, 3);
+  });
+  it('播完之后：播放列表按顺序、循环或随机接，跳过已消失的；停下与单片循环不接；分卷不看这一项', () => {
+    const list = queue('playlist', [1, 2, 3], {
+      items: [row(1), row(2, { disposal: 'vanished' }), row(3)],
+    });
+    expect(queueNext(list, 1, 'next')?.id).toBe(3);
+    expect(queueNext(list, 3, 'next')).toBeNull();
+    expect(queueNext(list, 3, 'repeat-all')?.id).toBe(1);
+    expect(queueNext(list, 1, 'stop')).toBeNull();
+    expect(queueNext(list, 1, 'repeat-one')).toBeNull();
+    expect(queueNext(list, 1, 'shuffle', () => 0.99)?.id).toBe(3);
+    expect(queueNext(queue('mix', [7]), 7, 'shuffle')).toBeNull();
+    expect(queueNext(queue('mix', [7]), 7, 'repeat-all')?.id).toBe(7);
+    const parts = queue('parts', [1, 2], { items: [row(1, { part_label: '1' }), row(2, { part_label: '2' })] });
+    expect(queueNext(parts, 1, 'stop')?.id).toBe(2);
+    expect(queueNext(parts, 2, 'repeat-all')).toBeNull();
+  });
+  it('播放列表里一条播完，按设置带着列表编号自动开下一条', async () => {
+    const { appSettingsStore } = await import('@peach/appearance');
+    appSettingsStore().value.afterPlayback = 'next';
+    serve();
+    const list = queue('playlist', [1, 2], { seedId: undefined, playlistId: 5 });
+    queryClient.setQueryData(queueKey({ kind: 'playlist', playlistId: 5 }), list);
+    const { host, actions: acts } = await show(item(1), { queue: { kind: 'playlist', playlistId: 5 } });
+    host.querySelector('[data-item-media]')!.dispatchEvent(new Event('ended', { bubbles: false }));
+    expect(acts.openQueueItem).toHaveBeenCalledWith({ kind: 'playlist', playlistId: 5, autoplay: true }, 2);
   });
   it('Mix 就是点的那一条；分卷与版本点的不在组里退到第一条；播放列表退到续播位置', () => {
     expect(chooseItem(queue('mix', [1, 2]), 9)).toBe(9);
@@ -167,7 +337,9 @@ describe('停在队列哪一条', () => {
     serve();
     const ref = { kind: 'parts', seedId: 1 } as const;
     queryClient.setQueryData(queueKey(ref), queue('parts', [1, 2, 3], {
-      items: [row(1, { part_label: '本篇' }), row(2, { part_label: '特典 1' }), row(3, { part_label: '0' })],
+      items: [row(1, { part_label: '本篇', part_label_code: 'labels.catalogParts.main' }),
+        row(2, { part_label: '特典 1', part_label_code: 'labels.catalogParts.bonus', part_label_params: { number: 1 } }),
+        row(3, { part_label: '0' })],
     }));
     const { host } = await show(item(2), { queue: ref });
     expect(host.querySelector('.partlabel')?.textContent).toBe('特典 1');
@@ -204,10 +376,6 @@ describe('停在队列哪一条', () => {
     expect(queueCopy(queue('parts', many, { title: '分卷' })).summary).toBe('分卷 · 1,284 卷');
   });
 
-  it('拖动之后的新顺序：挪到目标前面或后面', () => {
-    expect(movedOrder([1, 2, 3, 4], 4, 2, false)).toEqual([1, 4, 2, 3]);
-    expect(movedOrder([1, 2, 3, 4], 1, 3, true)).toEqual([2, 3, 1, 4]);
-  });
 });
 
 describe('身份与标签', () => {
@@ -240,6 +408,7 @@ describe('身份与标签', () => {
 
   it('评分：第 n 颗送 n×20，再点当前那一颗送 0', () => {
     expect([nextRating(60, 3), nextRating(60, 4), nextRating(null, 1)]).toEqual([0, 80, 20]);
+    expect([nextRating(65, 3), nextRating(85, 4)]).toEqual([0, 0]);
     expect([ratingText(60), ratingText(0), ratingText(null)]).toEqual(['3 星', '未评分', '未评分']);
   });
 
@@ -311,13 +480,18 @@ describe('交给壳的', () => {
 
   it('没挂载与在线拦截不挂播放器；计费来源点了说明才挂，带 autoplay', async () => {
     serve();
-    const offline = await show(item(1), { helpers: helpers({ sourceOffline: () => true }) });
+    const offline = await show(item(1, { location: 'smb', root_id: 'archive-mount' }),
+      { helpers: helpers({ sourceOffline: () => true }) });
     expect(offline.host.querySelector('[data-item-gate="offline"]')?.textContent).toContain('盘没挂上');
     expect(offline.actions.mountPlayer).not.toHaveBeenCalled();
+    await click(offline.host.querySelector('#offlineRetry'));
+    expect(offline.actions.checkSource).toHaveBeenCalledWith('archive-mount');
     queryClient.clear();
     const metered = await show(item(2, { cost: 'metered' }));
     expect(metered.actions.mountPlayer).not.toHaveBeenCalled();
-    await click(metered.host.querySelector('[data-item-gate="metered"]'));
+    const gate = metered.host.querySelector<HTMLButtonElement>('button[data-item-gate="metered"]');
+    expect(gate?.type).toBe('button');
+    await click(gate);
     expect(metered.actions.mountPlayer).toHaveBeenCalledWith(metered.host.querySelector('[data-item-media="metered"]'), expect.objectContaining({ id: 2 }), null,
       { autoplay: true });
   });
@@ -378,26 +552,13 @@ describe('写完之后', () => {
     expect(done.trashChanged).toHaveBeenCalledWith(null, true);
   });
 
-  it('移入回收站之后交给壳：这一档可能要把它从列表里拿掉', async () => {
+  it('单击移入回收站后交给壳更新列表和撤销回执', async () => {
     serve(() => ({ feedback: null, disposal: 'trash' }));
     const { host, actions: done } = await show(item(1));
-    await click(host.querySelector('[data-kind="dispose"]'));
+    await click(host.querySelector('[data-title-tools] [data-item-delete]'));
     await settle();
     expect(done.trashChanged).toHaveBeenCalledWith('trash', false);
     expect(done.toast.mock.calls[0]![0]).toBe('已移入回收站');
-  });
-
-  it('删标签写进缓存；撤销加回来', async () => {
-    const fetcher = serve(() => ({ ok: true }));
-    const { host, actions: done } = await show(item(1));
-    await click(host.querySelector('[data-remove-tag="剧情"]'));
-    await settle();
-    expect(host.querySelector('[data-tag="剧情"]')).toBeNull();
-    expect(done.toast.mock.calls[0]![0]).toBe('已删除标签「剧情」');
-    await done.toast.mock.calls[0]![1]!.undo!();
-    await settle();
-    expect(host.querySelector('[data-tag="剧情"]')).not.toBeNull();
-    expect(posts(fetcher).map(([, body]) => [body.operation, body.tag])).toEqual([['remove', '剧情'], ['add', '剧情']]);
   });
 
   it('写失败交给壳报出来，键态不变', async () => {
@@ -434,7 +595,8 @@ describe('写完之后', () => {
 
   it('喜爱理由：图标键开合理由框；提交时键上转圈，写完回执', async () => {
     const reply = pending<unknown>();
-    const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, status: 200, json: async () => reply.answer }));
+    const fetcher = vi.fn(async (url: string, _init?: RequestInit) => ({ ok: true, status: 200,
+      json: async () => url === '/api/local-players' ? { players: [] } : reply.answer }));
     vi.stubGlobal('fetch', fetcher);
     const { host, actions: done } = await show(item(1));
     const panel = host.querySelector<HTMLElement>('#preferencePanel')!;
@@ -526,7 +688,7 @@ describe('侧栏怎么读', () => {
     } as Partial<DetailItem>));
     expect(host.querySelector('[data-id-group="performer"] [data-id-label]')?.textContent).toBe('艺人');
     const framed = host.querySelector<HTMLImageElement>('[data-entity-name="甲"] img');
-    expect([framed?.getAttribute('src'), framed?.style.objectPosition]).toEqual(['/entity-image?kind=performer&id=3&v=9', '30% 50%']);
+    expect([framed?.getAttribute('src'), framed?.style.objectPosition]).toEqual(['/entity-image?kind=performer&id=3&thumb=1&v=9', '30% 50%']);
     expect(framed?.parentElement).toBe(host.querySelector('[data-entity-name="甲"] [data-id-face]'));
     expect(host.querySelector('[data-entity-name="乙"] img')).toBeNull();
     expect(host.querySelector('[data-entity-name="乙"]')?.textContent).toContain('乙');
@@ -565,14 +727,18 @@ describe('侧栏怎么读', () => {
     expect(glyph(playlist.host.querySelector('[data-edit-playlist]'))).toBe('#i-playlist');
   });
 
-  it('版次队列每一行带版次徽章，按版次上色', async () => {
+  it('版次队列每一行把版次和规格拆成各自的徽章，版次按版次上色', async () => {
     serve();
     queryClient.setQueryData(queueKey({ kind: 'editions', seedId: 1 }), queue('editions', [1, 2], {
-      items: [row(1, { edition_label: '中字' }), row(2, { edition_label: '无码' })],
+      items: [
+        row(1, { edition: 'chinese-subtitles', edition_label: '中字 · 1080p', edition_label_parts: [
+          { code: 'labels.catalogEdition.chinese-subtitles' }, { text: ' · ' }, { text: '1080p' }] }),
+        row(2, { edition: 'uncensored', edition_label: '无码', edition_label_parts: [{ code: 'labels.catalogEdition.uncensored' }] }),
+      ],
     }));
     const { host } = await show(item(1), { queue: { kind: 'editions', seedId: 1 } });
     expect([...host.querySelectorAll('[data-queue-edition]')].map((badge) => [badge.textContent, badge.className])).toEqual([
-      ['中字', 'javedition subtitle'], ['无码', 'javedition uncensored'],
+      ['中字', 'javedition subtitle'], ['1080p', 'javedition censored'], ['无码', 'javedition uncensored'],
     ]);
   });
 
@@ -589,11 +755,13 @@ describe('侧栏怎么读', () => {
     expect(empty.host.querySelector('[data-item-related] [data-empty-state] p')?.textContent).toBe('可以回到列表挑选其他作品。');
   });
 
-  it('标签选择器：组字过程中不筛；上下键挑、回车加；Escape 收起；点外面也收起', async () => {
+  it('编辑框里的标签选择器：组字过程中不筛；上下键挑、回车加；Escape 收起；点外面也收起', async () => {
     Element.prototype.scrollIntoView ??= () => {};
     const fetcher = serve(() => ({ ok: true }));
     const candidates = [{ k: '巨乳', n: 3 }, { k: '中出', n: 2 }];
-    const { host } = await show(item(1), { helpers: helpers({ tagCandidates: () => candidates }) });
+    const { host: page } = await show(item(1), { helpers: helpers({ tagCandidates: () => candidates }) });
+    await click(page.querySelector('[data-item-edit-open]'));
+    const host = document.querySelector<HTMLElement>('[data-item-edit-dialog]')!;
     const picker = host.querySelector<HTMLElement>('#tagPicker')!;
     const input = host.querySelector<HTMLInputElement>('#tagPickSearch')!;
     const names = () => [...picker.querySelectorAll('[data-pick]')].map((pick) => pick.getAttribute('data-pick'));
@@ -609,15 +777,17 @@ describe('侧栏怎么读', () => {
     await key('ArrowDown');
     await key('Enter');
     await settle();
-    expect(picker.hidden).toBe(true);
-    expect(posts(fetcher).map(([, body]) => [body.operation, body.tag])).toEqual([['add', '中出']]);
+    await vi.waitFor(() => expect(picker.hidden).toBe(true));
+    // 编辑框里加的标签先进草稿，点保存才写。
+    expect([...host.querySelectorAll('[data-item-edit] [data-detail-tag] [data-tag]')].map((node) => node.textContent)).toContain('中出');
+    expect(posts(fetcher)).toEqual([]);
     await click(host.querySelector('#tagPlus'));
     await key('Escape');
-    expect(picker.hidden).toBe(true);
+    await vi.waitFor(() => expect(picker.hidden).toBe(true));
     expect(document.activeElement).toBe(host.querySelector('#tagPlus'));
     await click(host.querySelector('#tagPlus'));
     await act(async () => { await new Promise((done) => setTimeout(done, 0)) });
-    await act(async () => { document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })) });
-    expect(picker.hidden).toBe(true);
+    await act(async () => { document.body.dispatchEvent(new MouseEvent('click', { bubbles: true })) });
+    await vi.waitFor(() => expect(picker.hidden).toBe(true));
   });
 });

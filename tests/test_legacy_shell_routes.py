@@ -21,14 +21,14 @@ SETTINGS = FRONTEND_SRC / "history" / "settings-route.ts"
 #: 以字面量写出的页面路径；`STATE_ROUTES` 那一组筛选态（三个筛选态与垃圾文件）不在此列。资料页由路由树按模式
 #: （`TREE_PATTERNS`）登记，同样不在此列。
 FROZEN_ROUTES = frozenset({
-    "/", "/trash", "/playlists", "/assets/:id", "/posts/:id",
-    "/performers", "/creators", "/studios", "/agencies", "/tags", "/stats", "/taste",
+    "/", "/ai", "/trash", "/playlists", "/assets/:id", "/posts/:id",
+    "/performers", "/creators", "/studios", "/agencies", "/series", "/tags", "/stats", "/taste",
     "/review", "/data-cleanup", "/duplicates", "/resource-sync", "/quality-goals",
     "/sources", "/follow", "/subscriptions", "/tasks", "/immerse", "/wall",
     "/settings/diagnostics", "/jav", "/works/:code", "/settings", "/settings/appearance",
     "/settings/playback", "/settings/jav", "/settings/search", "/settings/content",
-    "/settings/library", "/settings/subscriptions", "/settings/downloads",
-    "/settings/network", "/settings/maintenance",
+    "/settings/library", "/settings/subscriptions", "/settings/ai", "/settings/downloads",
+    "/settings/network", "/settings/maintenance", "/settings/maintenance/repairs",
 })
 #: 路由树按模式登记的资料页，一个实体种类一条。
 TREE_PATTERNS = frozenset({"/performers/*", "/studios/*", "/creators/*", "/series/*", "/agencies/*", "/tags/*"})
@@ -105,7 +105,8 @@ class LegacyShellRouteTests(unittest.TestCase):
         self.overlay = quoted_list(OVERLAY.read_text(encoding="utf-8"), "OVERLAY_PATHS")
         settings = without_comments(SETTINGS.read_text(encoding="utf-8"))
         start = settings.index('{', settings.index('export const PREFERENCE_SECTIONS'))
-        self.preferences = {'/settings'} | {f'/settings/{key}' for key in re.findall(r'(\w+)\s*:', braced(settings, start))}
+        # 只认条目开头的键：标题写成 `t('navigation:…')`，里面的命名空间不是分区。
+        self.preferences = {'/settings'} | {f'/settings/{key}' for key in re.findall(r'(?:^|[{,])\s*(\w+)\s*:', braced(settings, start))}
         tree = tree_routes(ROUTE_TABLES.read_text(encoding="utf-8"))
         self.patterns = {path for path in tree if path.endswith("/*")}
         state_routes = CORE.read_text(encoding="utf-8").split("const STATE_ROUTES", 1)[1].split("};", 1)[0]

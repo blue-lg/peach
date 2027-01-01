@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
+from urllib.parse import quote, urlencode
 
+from .user_messages import UserRuntimeError
 
 MIGRATION_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migration(
@@ -33,7 +36,7 @@ def discover(directory: Path) -> list[Migration]:
     # 直接拒绝。目录缺失的真实原因通常是 `pip install .`（非 editable）——wheel 只装
     # `src/` 下的包，仓库根的 `migrations/` 不在里面。
     if not directory.is_dir():
-        raise FileNotFoundError(f"migration 目录不存在：{directory}")
+        raise FileNotFoundError(f"migration directory does not exist: {directory}")
     migrations: list[Migration] = []
     for path in sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")):
         version, name = path.stem.split("_", 1)
@@ -42,7 +45,7 @@ def discover(directory: Path) -> list[Migration]:
         migrations.append(Migration(version, name, path, sql, checksum))
     versions = [m.version for m in migrations]
     if len(versions) != len(set(versions)):
-        raise ValueError("migration 版本重复")
+        raise ValueError("duplicate migration versions")
     return migrations
 
 
@@ -57,29 +60,63 @@ def applied(connection: sqlite3.Connection) -> dict[str, str]:
     )}
 
 
+def sqlite_uri(db_path: str | os.PathLike[str], **query: str) -> str:
+    r"""SQLite 文件 URI，`query` 是 `mode=ro` 这类 URI 参数；路径里的 `%`、`#`、`?`、空格按文件名编码。
+
+    Windows 网络共享 `\\server\share\...`（含 `\\?\UNC\` 形式）写成 authority 为空的
+    `file:////server/share/...`：`as_uri()` 给出的 `file://server/...` 会被 SQLite 以
+    「invalid uri authority」拒绝。映射盘符经 `Path.resolve()` 也会变成这种路径。
+    `\\?\C:\...` 去掉长路径前缀，按普通盘符处理。
+    """
+    path = db_path if isinstance(db_path, PurePath) else Path(db_path)
+    if isinstance(path, Path):
+        path = path.absolute()
+    if isinstance(path, PureWindowsPath):
+        text = str(path)
+        if text.startswith("\\\\?\\UNC\\"):
+            text = "\\\\" + text.removeprefix("\\\\?\\UNC\\")
+        else:
+            text = text.removeprefix("\\\\?\\")
+        text = text.replace("\\", "/")
+        # 盘符 `C:` 的冒号保持原样，与 `as_uri()` 一致；SQLite 去掉 `/C:` 前的斜杠后交给 Win32。
+        uri = ("file://" if text.startswith("//") else "file:///") + quote(text, safe="/:")
+    else:
+        uri = Path(path).absolute().as_uri()
+    return f"{uri}?{urlencode(query, quote_via=quote)}" if query else uri
+
+
+def readonly_uri(db_path: str | os.PathLike[str], *, immutable: bool = False) -> str:
+    """SQLite 只读 URI，路径规则见 `sqlite_uri`。"""
+    return sqlite_uri(db_path, mode="ro", **({"immutable": "1"} if immutable else {}))
+
+
 def plan(db_path: Path, directory: Path) -> tuple[list[Migration], list[Migration]]:
     all_migrations = discover(directory)
     # status 对既有数据库使用 SQLite 只读 URI，保证不会创建 journal/WAL 或触发隐式写入。
-    connection = (sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
-                  if db_path.exists() else sqlite3.connect(db_path))
+    connection = (sqlite3.connect(readonly_uri(db_path), uri=True)
+                  if db_path.exists() else sqlite3.connect(':memory:'))
     try:
         done = applied(connection)
     finally:
         connection.close()
+    unknown = set(done) - {migration.version for migration in all_migrations}
+    if unknown:
+        raise UserRuntimeError('errors.migrations.unsupportedMigrations')
     for migration in all_migrations:
         if migration.version in done and done[migration.version] != migration.checksum:
-            raise RuntimeError(f"已应用 migration {migration.version} 的 checksum 已变化")
+            raise UserRuntimeError("errors.migrations.checksumChanged", {"version": migration.version})
     return all_migrations, [m for m in all_migrations if m.version not in done]
 
 
-def sqlite_backup(source: Path, destination: Path) -> None:
+def sqlite_backup(source: Path, destination: Path, *, pages: int = -1, progress=None) -> None:
+    """`pages` 与 `progress` 原样交给 `Connection.backup`：分页复制时每页之间放开源库的读锁，并报进度。"""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(destination)
     src = sqlite3.connect(source)
     dst = sqlite3.connect(destination)
     try:
-        src.backup(dst)
+        src.backup(dst, pages=pages, progress=progress)
     finally:
         dst.close()
         src.close()
@@ -114,12 +151,27 @@ def needs_foreign_keys_off(sql: str) -> bool:
     return False
 
 
-def upgrade(db_path: Path, directory: Path, backup_path: Path | None = None) -> list[Migration]:
+#: 带进度的迁移前备份每步复制的页数：4 KiB 一页时每步 4 MiB。300 MB 的库在本机 SSD 上分步与整份一次复制
+#: 同样一秒多，每秒回调几十次；慢到 50 MB/s 的盘每秒仍有十来次，页面每 2 秒取一次进度总能看到在走。
+BACKUP_PAGES = 1024
+
+
+def upgrade(db_path: Path, directory: Path, backup_path: Path | None = None, *, progress=None) -> list[Migration]:
+    """执行待做的迁移；给了 `backup_path` 就先整份备份。
+
+    `progress(stage, percent)`：备份时按页报 `("backup", 0–100)`，开始执行迁移脚本时报一次 `("apply", None)`。"""
     _, pending = plan(db_path, directory)
     if not pending:
         return []
     if backup_path is not None:
-        sqlite_backup(db_path, backup_path)
+        if progress is None:
+            sqlite_backup(db_path, backup_path)
+        else:
+            progress("backup", 0)
+            sqlite_backup(db_path, backup_path, pages=BACKUP_PAGES, progress=lambda _status, remaining, total: progress(
+                "backup", (total - remaining) * 100 // total if total else 100))
+    if progress is not None:
+        progress("apply", None)
 
     connection = sqlite3.connect(db_path)
     try:
@@ -136,24 +188,23 @@ def upgrade(db_path: Path, directory: Path, backup_path: Path | None = None) -> 
                 + reconcile
                 + "\nINSERT INTO schema_migration(version,name,checksum,applied_at) VALUES("
                 + ",".join(_quote(x) for x in (migration.version, migration.name, migration.checksum, stamp))
-                + ");\nCOMMIT;"
+                + ");\n"
             )
             try:
                 connection.executescript(script)
-            except Exception:
+                if keys_off:
+                    broken = connection.execute("PRAGMA foreign_key_check").fetchall()
+                    if broken:
+                        raise RuntimeError(
+                            f"migration {migration.version} left {len(broken)} foreign key"
+                            f" violations with foreign keys off: {broken[:5]}")
+                connection.commit()
+            except BaseException:
                 if connection.in_transaction:
                     connection.rollback()
                 raise
             finally:
                 connection.execute("PRAGMA foreign_keys=ON")
-            if keys_off:
-                # 外键关着跑完，正确性就得自己交代。留下孤儿行的迁移在这里失败，
-                # 而不是等某个运维脚本半年后撞上 `foreign_key_check`。
-                broken = connection.execute("PRAGMA foreign_key_check").fetchall()
-                if broken:
-                    raise RuntimeError(
-                        f"migration {migration.version} 关闭外键后留下 {len(broken)} 条"
-                        f"违约行：{broken[:5]}")
         connection.execute("PRAGMA optimize")
     finally:
         connection.close()

@@ -13,7 +13,7 @@ import {
 } from '../../src/react/playlists/playlists';
 import { PlaylistsPage } from '../../src/react/playlists/playlists-page';
 import { queryClient } from '../../src/react/query';
-import { buttonNamed, click, mount, settle, submit, type } from './render';
+import { click, menuItemNamed, mount, settle, submit, type } from './render';
 
 afterEach(() => { queryClient.clear() });
 notifyManager.setScheduler((notify) => notify());
@@ -76,7 +76,7 @@ const undoOf = (toast: PlaylistsProps['toast'], index = 0) =>
 
 async function menuAction(host: ParentNode, id: number, label: string) {
   await click(card(host, id).querySelector('[data-playlist-menu]'));
-  await click(buttonNamed(label));
+  await click(menuItemNamed(label));
 }
 
 type Confirmation = Parameters<typeof legacyUi.confirmModal>[0];
@@ -109,7 +109,7 @@ describe('首屏', () => {
     const note = host.querySelector('[data-media-error]')!;
     expect(note.textContent).toContain('数据库被锁住');
     fail = false;
-    await click(note.querySelector('[data-note-action]'));
+    await click(note.querySelector('[data-note-action] button'));
     await settle();
     expect(card(host, 1)).not.toBeNull();
     expect(host.querySelector('[data-media-error]')).toBeNull();

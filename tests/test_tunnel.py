@@ -3,7 +3,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -153,7 +156,7 @@ class TunnelPlanTests(unittest.TestCase):
         ca.parent.mkdir(parents=True)
         ca.write_bytes(b"ca")
         origin = tunnel.origin_for_config(
-            self.config, standalone_mode=False, lan_address="192.0.2.162",
+            self.config, loopback_http=False, lan_address="192.0.2.162",
             https_port=8443,
         )
         self.assertEqual(origin.url, "https://192.0.2.162:8443")
@@ -163,7 +166,7 @@ class TunnelPlanTests(unittest.TestCase):
         ca.parent.mkdir(parents=True)
         ca.write_bytes(b"ca")
         origin = tunnel.origin_for_config(
-            self.config, standalone_mode=False, lan_address="2001:db8::5",
+            self.config, loopback_http=False, lan_address="2001:db8::5",
         )
         self.assertEqual(origin.url, "https://[2001:db8::5]:443")
 
@@ -415,7 +418,7 @@ class TunnelManagerTests(unittest.TestCase):
         )
         snapshot = tunnel.saved_snapshot(state_dir)
         self.assertEqual(snapshot.state, "stopped")
-        self.assertIn("上一次", snapshot.error)
+        self.assertEqual(snapshot.error, "上次 Tunnel 运行意外中断，结果无法确认")
 
     def test_missing_state_file_is_a_clean_stopped_snapshot(self):
         snapshot = tunnel.saved_snapshot(self.root / "state")
@@ -466,6 +469,28 @@ class TunnelManagerTests(unittest.TestCase):
         manager.stop()
         self.assertTrue(self.processes[0].terminated)
         self.assertTrue(self.processes[0].killed)
+
+    def test_stop_during_the_edge_wait_ends_start_without_an_error_state(self):
+        def silent(command, **kwargs):
+            process = _Process(_Stream())
+            self.processes.append(process)
+            return process
+
+        manager = tunnel.TunnelManager(
+            self.root / "state", self.root / "logs", popen=silent, wait_timeout=30,
+        )
+        result = {}
+        starter = threading.Thread(target=lambda: result.update(snapshot=manager.start(self.plan())))
+        starter.start()
+        deadline = time.monotonic() + 5
+        while manager.snapshot().state != "starting" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        manager.stop()
+        starter.join(timeout=5)
+        self.assertFalse(starter.is_alive())
+        self.assertEqual(result["snapshot"].state, "stopped")
+        self.assertTrue(self.processes[0].terminated)
+        self.assertFalse((self.root / "state" / tunnel.STATE_FILENAME).exists())
 
     def test_snapshot_accepts_a_process_without_a_pid_attribute(self):
         process = SimpleNamespace(poll=lambda: None, stdout=_Stream())
@@ -719,6 +744,30 @@ class NamedTunnelRouteTests(unittest.TestCase):
         self.assertTrue(result["token_set"])
         self.assertTrue(result["named_available"])
 
+    def test_docker_configuration_and_restart_use_the_container_listener(self):
+        binary = self.root / "cloudflared"
+        binary.touch()
+        access.save(self.settings.access_path, "a-strong-test-password")
+        self.settings.tls_enabled = False
+        self.settings.tunnel_origin_port = 18902
+        self.settings.tunnel_lan_address = None
+        self.settings.tunnel_binary = str(binary)
+        self.settings.tunnel_ca_path = self.root / "missing-ca.crt"
+        self.settings.mdns_name = ""
+        with mock.patch.dict(os.environ, PEACH_DISTRIBUTION="docker", PEACH_CLOUDFLARED=str(binary)):
+            _result, _written, manager, _planner = self.save(
+                {"enabled": True, "mode": "quick"}, plan_for_config=tunnel.plan_for_config)
+            quick = manager.start.call_args.args[0]
+            restarted = tunnel.plan_for_settings(self.settings)
+            named_result, _, named_manager, _ = self.save(
+                {"enabled": True, "mode": "named", "hostname": "peach.example.com", "token": FAKE_TOKEN},
+                plan_for_config=tunnel.plan_for_config)
+        self.assertEqual(quick.command, restarted.command)
+        self.assertEqual(quick.origin.url, "http://127.0.0.1:18902")
+        self.assertNotIn("--origin-ca-pool", quick.command)
+        self.assertTrue(named_result["named_available"])
+        self.assertEqual(named_manager.start.call_args.args[0].mode, tunnel.NAMED_MODE)
+
     def test_the_response_never_carries_the_token_itself(self):
         result, _written, _manager, _planner = self.save({
             "enabled": True, "mode": "named",
@@ -743,13 +792,16 @@ class NamedTunnelRouteTests(unittest.TestCase):
             self.save({"enabled": False, "mode": "named", "hostname": "peach.example.com/admin"})
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("hostname", raised.exception.detail["errors"])
+        self.assertEqual(raised.exception.detail["error_codes"]["hostname"]["code"],
+                         raised.exception.detail["message_code"])
 
     def test_a_standalone_package_refuses_to_store_the_named_mode(self):
         with mock.patch.object(routes_configuration.distribution, "standalone", return_value=True):
             with self.assertRaises(HTTPException) as raised:
                 routes_configuration.tunnel_changes(self.config, {"mode": "named"})
         self.assertEqual(raised.exception.status_code, 400)
-        self.assertEqual(raised.exception.detail, tunnel.STANDALONE_NAMED_ERROR)
+        self.assertEqual((raised.exception.detail["message"], raised.exception.detail["message_code"]),
+                         (tunnel.STANDALONE_NAMED_ERROR, "errors.tunnel.standaloneQuickOnly"))
 
     def test_a_standalone_package_reports_that_the_named_mode_is_unavailable(self):
         with mock.patch.object(routes_configuration.distribution, "standalone", return_value=True):
@@ -899,6 +951,45 @@ class TunnelStartupTests(unittest.TestCase):
             client.get("/healthz")
         manager.start.assert_not_called()
 
+    def test_an_unreachable_edge_does_not_hold_back_local_readiness(self):
+        processes = []
+
+        def silent(command, **kwargs):
+            # 断网时的 cloudflared：进程活着，既不吐入口也不写 pidfile。
+            process = _Process(_Stream())
+            processes.append(process)
+            return process
+
+        manager = tunnel.TunnelManager(
+            self.root / "state", self.root / "logs", popen=silent, wait_timeout=30,
+        )
+        plan = tunnel.TunnelPlan(
+            binary=self.root / "cloudflared.exe",
+            origin=tunnel.TunnelOrigin("http://127.0.0.1:8900"),
+            command=("cloudflared", "tunnel", "--url", "http://127.0.0.1:8900"),
+        )
+        settings = PeachSettings(
+            db_path=self.root / "peach.db", configured=True, token="", tunnel_enabled=True,
+            tunnel_state_root=self.root / "state", tunnel_log_root=self.root / "logs",
+        )
+        began = time.monotonic()
+        with mock.patch.object(api.tunnel, "plan_for_settings", return_value=plan), \
+                TestClient(api.create_app(settings, tunnel_manager=manager)) as client:
+            ready = client.get("/healthz")
+            self.assertLess(time.monotonic() - began, 10)
+            self.assertEqual(ready.status_code, 200)
+            deadline = time.monotonic() + 5
+            state = ready.json()["tunnel"]["state"]
+            while state != "starting" and time.monotonic() < deadline:
+                time.sleep(0.01)
+                state = client.get("/healthz").json()["tunnel"]["state"]
+            self.assertEqual(state, "starting")
+            closing = time.monotonic()
+        # 关服务时 stop 打断还在等边缘的握手，不等满 `wait_timeout`，也不留 error 状态。
+        self.assertLess(time.monotonic() - closing, 10)
+        self.assertTrue(processes[0].terminated)
+        self.assertFalse((self.root / "state" / tunnel.STATE_FILENAME).exists())
+
 
 class LocalClientTests(unittest.TestCase):
     """隧道转发进来的请求不算本机，配置页对它一律关门。"""
@@ -944,6 +1035,32 @@ class LocalClientTests(unittest.TestCase):
     def test_the_login_rate_limit_uses_the_peer_without_a_tunnel(self):
         request = self.request("stopped", {"cf-connecting-ip": "198.51.100.7"})
         self.assertEqual(routes_auth._attempt_key(request), "127.0.0.1")
+
+    def test_the_login_rate_limit_separates_edge_clients_on_the_service_address(self):
+        request = self.request("running", {"cf-connecting-ip": "198.51.100.7"})
+        request.client.host = "192.0.2.5"
+        request.scope["server"] = ("192.0.2.5", 443)
+        self.assertEqual(routes_auth._attempt_key(request), "cf:198.51.100.7")
+
+    def test_a_lan_client_cannot_reset_the_login_rate_limit_with_forwarded_headers(self):
+        request = self.request("running", {})
+        request.client.host = "192.0.2.8"
+        request.scope["server"] = ("192.0.2.5", 443)
+        with mock.patch.object(routes_auth, "_ATTEMPTS", OrderedDict()):
+            for number in range(10):
+                request.headers = {"cf-connecting-ip": f"198.51.100.{number + 1}"}
+                routes_auth._login_attempt(request)
+            request.headers = {"cf-connecting-ip": "198.51.100.99"}
+            with self.assertRaises(HTTPException) as caught:
+                routes_auth._login_attempt(request)
+        self.assertEqual(caught.exception.status_code, 429)
+
+    def test_a_tunnel_peer_uses_only_a_valid_normalized_forwarded_address(self):
+        for value, expected in (("not-an-ip", "127.0.0.1"),
+                                ("2001:0db8:0:0:0:0:0:1", "cf:2001:db8::1")):
+            with self.subTest(value=value):
+                request = self.request("running", {"cf-connecting-ip": value})
+                self.assertEqual(routes_auth._attempt_key(request), expected)
 
 
 class AccessTunnelInterlockTests(unittest.TestCase):
@@ -1015,7 +1132,9 @@ class AccessTunnelInterlockTests(unittest.TestCase):
         response, write = self.save(manager)
         manager.stop.assert_called_once_with()
         self.assertFalse(write.call_args.args[0].tunnel.enabled)
-        self.assertIn("临时远程链接", json.loads(response.body)["tunnel_notice"])
+        body = json.loads(response.body)
+        self.assertIn("临时远程链接", body["tunnel_notice"])
+        self.assertEqual(body["tunnel_notice_code"], "labels.configuration.tunnelStopped")
 
     def test_disabling_the_password_without_a_tunnel_changes_nothing(self):
         manager = self.manager("stopped")

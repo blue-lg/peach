@@ -9,17 +9,71 @@ import contextlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
-from peach import web_batch
+from peach import media_io, task_control, web_batch
 from peach import web_contract as rm_web
 from peach import web_resource_sync as rm_sync
 
 from support.ledger import fresh_ledger
+
+
+def read_here(path):
+    """在本进程里列一个目录，与读取子进程同样地给找不到的目录标上 `hollow`。"""
+    try:
+        return [media_io.DirectoryEntry(item) for item in media_io._local_directory(path, '')]
+    except FileNotFoundError as error:
+        try:
+            error.hollow = media_io._hollow(Path(path))
+        except OSError:
+            error.hollow = False
+        raise
+
+
+def directories_with(read):
+    return lambda paths, walk=False: media_io.directories_in_process(paths, walk, read)
+
+
+#: 真的删除子进程入口；夹具把它换成本进程里的版本，专测期限的用例再换回来。
+REMOVE_DIRECTORIES = media_io.remove_directories
+
+
+def remove_here(paths):
+    for path in paths:
+        try:
+            yield os.fspath(path), media_io.remove_directory(path)
+        except OSError as error:
+            yield os.fspath(path), error
+
+
+def read_in_process(case) -> None:
+    """媒体读取放回本进程，用例对 `os.scandir` 的 patch 才看得见；读取子进程的期限与回收
+    由 `test_media_io` 和本文件里专测期限的用例覆盖。"""
+    def present(paths):
+        answers = []
+        for path in paths:
+            try:
+                os.stat(path)
+                answers.append(True)
+            except (FileNotFoundError, NotADirectoryError):
+                answers.append(False)
+            except OSError:
+                answers.append(None)
+        return answers
+    from peach.platform import root_online
+    for target, name, value in ((rm_sync, '_read_directories', directories_with(read_here)),
+                                (media_io, 'paths_present', present), (media_io, 'root_online', root_online),
+                                (media_io, 'remove_directories', remove_here)):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        case.addCleanup(patcher.stop)
 
 
 def finish_scan(contract) -> dict:
@@ -42,6 +96,8 @@ class PurgeMissingTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
+        self.mount = self.root / "mount"
+        self.mount.mkdir()
         self.db_path = str(fresh_ledger(self.root))
         con = sqlite3.connect(self.db_path)
         sep = chr(92)
@@ -64,17 +120,18 @@ class PurgeMissingTests(unittest.TestCase):
         con.close()
         self.contract = rm_web.WebContract(Path(self.db_path))
         # 只有 001 和 a.mp4 还在盘上；002、003 当作已被手动删除。
-        for name in ("001.jpg", "a.mp4"):
-            (self.root / name).write_bytes(b"x")
+        for path in (self.mount / "creator/P/001.jpg",
+                     self.mount / "creator/V/a.mp4"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
         # 检查会遍历在线来源的目录来找空文件夹；测试目录必须固定在临时目录中，否则会遍历
         # 这台机器上真实的 `R:\media` 与网盘挂载。
-        self.mount = self.root / "mount"
-        self.mount.mkdir()
         for module in (rm_sync, web_batch):
             declared = mock.patch.object(module, "LOCATION_ROOT_DECLARATIONS",
                                          {"115": (str(self.mount),)})
             declared.start()
             self.addCleanup(declared.stop)
+        read_in_process(self)
 
     def tearDown(self):
         # 状态到达 complete 后，后台线程还要结算 task_run。先等线程真正退出，避免它在
@@ -84,8 +141,15 @@ class PurgeMissingTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _translate(self, raw):
-        """把账本的 Windows 路径映射到临时目录里的同名文件。"""
-        return self.root / str(raw).rsplit(chr(92), 1)[-1]
+        """把来源盘符和相对目录映射进临时挂载；Unix 根路径保持原样。"""
+        text = str(raw)
+        windows = PureWindowsPath(text)
+        drive = windows.drive.upper()
+        if drive == "B:":
+            return self.mount.joinpath(*windows.parts[1:])
+        if drive == "R:":
+            return (self.root / "local").joinpath(*windows.parts[1:])
+        return Path(raw)
 
     def _synced(self, online=lambda location: location == "115"):
         """账本路径映射到临时目录；删除那一侧（`web_batch`）要跟着映射，否则它去问真实的 B:。"""
@@ -292,8 +356,8 @@ class PurgeMissingTests(unittest.TestCase):
             preview = rm_sync.w_resource_sync_scan(self.contract)
 
         self.assertEqual(preview["missing"], 2)
-        # 账本那几行同住一个目录，列一次；来源根为找空文件夹再列一次。
-        self.assertEqual(scandir.call_count, 2)
+        # 两个账本目录各列一次，再遍历来源树的根、父目录和两个子目录。
+        self.assertEqual(scandir.call_count, 6)
         source = next(row for row in preview["sources"] if row["location"] == "115")
         self.assertEqual(source["total"], 4)
         self.assertEqual(source["unreadable"], 0)
@@ -317,12 +381,52 @@ class PurgeMissingTests(unittest.TestCase):
         self.assertEqual((result['purged'], result['vanished']), (2, 1))
         self.assertEqual(self.ids(), [1, 2, 4])
 
+    def _add_removed_folder_row(self):
+        """这一行原先在一个媒体目录下，那个目录已从设置里移除、盘上也删掉了；所在的盘还在。"""
+        (self.root / "local").mkdir()
+        with self.contract.write_transaction() as connection:
+            connection.execute("INSERT INTO asset(id,location,path,name,medium,size) "
+                               "VALUES(5,'115','R:\\strm\\CESD-499.strm','CESD-499.strm','video',10)")
+
+    def test_rows_under_a_removed_media_folder_are_cleaned_with_the_rest(self):
+        self._add_removed_folder_row()
+        with self._synced():
+            scan = finish_scan(self.contract)
+            self.assertEqual(scan["missing"], 3)
+            result = rm_sync.w_resource_sync_apply(
+                self.contract, {"confirm": True, "clean_cache": False, "scan_id": scan["scan_id"]})
+        self.assertEqual((result["purged"], result["vanished"], result["blocked_count"]), (2, 1, 0))
+        self.assertEqual(self.ids(), [1, 2, 4])
+
+    def test_rows_under_a_removed_media_folder_stay_when_their_disk_cannot_be_read(self):
+        self._add_removed_folder_row()
+        readable = media_io.root_online
+        with self._synced(), mock.patch.object(
+                media_io, "root_online", lambda path: path != Path(path.anchor) and readable(path)):
+            scan = finish_scan(self.contract)
+            result = rm_sync.w_resource_sync_apply(
+                self.contract, {"confirm": True, "clean_cache": False, "scan_id": scan["scan_id"]})
+        self.assertEqual(result["blocked"], [{"id": 5, "name": "CESD-499.strm", "reason": "媒体来源未挂载或不可读取",
+                                              "reason_code": "errors.webBatch.storageOffline", "reason_params": {}}])
+        self.assertEqual(self.ids(), [1, 2, 4, 5])
+
+    def test_deleting_media_outside_every_media_folder_is_still_refused(self):
+        self._add_removed_folder_row()
+        kept = self.root / "local" / "strm" / "CESD-499.strm"
+        kept.parent.mkdir()
+        kept.write_bytes(b"x")
+        with self._synced(), self.contract.write_transaction() as connection:
+            row = connection.execute("SELECT id,location,path,snapshot_path FROM asset WHERE id=5").fetchone()
+            outcome = web_batch.purge_assets(connection, [row])
+        self.assertEqual((outcome["purged"], len(outcome["blocked"])), (0, 1))
+        self.assertTrue(kept.is_file())
+
     def test_apply_resumes_after_a_committed_chunk_with_cumulative_receipt(self):
         saved = {}
         def remember(**fields):
             saved.update(fields)
             if 'apply_checkpoint' in fields:
-                raise InterruptedError('停止于检查点')
+                raise InterruptedError('stopped at checkpoint')
             return True
         with self._synced():
             scan = finish_scan(self.contract)
@@ -362,8 +466,8 @@ class PurgeMissingTests(unittest.TestCase):
 
         self.assertEqual(preview["missing"], 0)
         source = next(row for row in preview["sources"] if row["location"] == "115")
-        # 账本那几行所在的目录一个，来源根一个：同一个目录只数一次。
-        self.assertEqual(source["unreadable"], 2)
+        # 两个账本目录加来源根：同一个目录只数一次。
+        self.assertEqual(source["unreadable"], 3)
         self.assertEqual(preview["empty"], 0)
 
     def test_background_sync_polls_then_rechecks_only_missing_candidates(self):
@@ -374,13 +478,12 @@ class PurgeMissingTests(unittest.TestCase):
             started = rm_sync.w_resource_sync_scan(
                 self.contract, {"background": True, "restart": True})
             self.assertIn(started["status"], {"running", "complete"})
-            status = started
-            deadline = time.monotonic() + 2
-            while status["status"] == "running":
-                status = rm_sync.w_resource_sync_scan(
-                    self.contract, {"background": True})
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.01)
+            status = rm_sync.w_resource_sync_scan(self.contract, {"background": True})
+            self.assertIn(status['status'], {'running', 'complete'})
+            self.contract.resource_scan.thread.join(10)
+            self.assertFalse(self.contract.resource_scan.thread.is_alive(), '后台检查未结束')
+            status = rm_sync.w_resource_sync_scan(
+                self.contract, {"background": True, "status_only": True})
             self.assertEqual(status["status"], "complete")
             self.assertEqual(status["missing"], 2)
             resumed = rm_sync.w_resource_sync_scan(
@@ -415,6 +518,26 @@ class PurgeMissingTests(unittest.TestCase):
         self.assertTrue(shared.is_file())
         self.assertNotIn("covers", preview["cache"]["by_kind"])
 
+    def test_cache_cleanup_keeps_covers_of_followed_wanted_and_codeless_works(self):
+        """关注新作、想要清单和无番号作品的封面不在馆藏番号里，同样有主。"""
+        covers = self.root / "covers"
+        covers.mkdir()
+        con = sqlite3.connect(self.db_path)
+        con.executemany("INSERT INTO feed_discovery(code,discovered_at,ignored_at) VALUES(?,'t',?)",
+                        [("NGOD-365", None), ("IGNO-001", "t")])
+        con.execute("INSERT INTO want_item(code,code_key,origin,state,created_at,updated_at)"
+                    " VALUES('WANT-001','WANT-001','code','wanted','t','t')")
+        con.commit();con.close()
+        kept = [covers / name for name in ("NGOD-365.jpg", "NGOD-365.face.json", "WANT-001.jpg", "ASSET-ID-1.jpg")]
+        gone = [covers / "IGNO-001.jpg", covers / "ORPH-001.jpg"]
+        for path in (*kept, *gone):
+            path.write_bytes(b"cover")
+        self.contract.cover_root = covers
+        self.contract.resource_cleanup_enabled = True
+        plan = rm_sync._resource_orphan_plan(self.contract)
+        self.assertEqual(sorted(path.name for _kind, path, _size in plan["files"]),
+                         ["IGNO-001.jpg", "ORPH-001.jpg"])
+
     def test_cache_cleanup_never_crosses_the_database_data_root(self):
         """临时数据库漏配缓存根时，宁可不清理，也不能越界碰真实 generated。"""
         with tempfile.TemporaryDirectory() as outside_tmp:
@@ -437,7 +560,7 @@ class PurgeMissingTests(unittest.TestCase):
 
     def test_intact_directory_reports_no_change(self):
         for name in ("002.jpg", "003.jpg"):
-            (self.root / name).write_bytes(b"x")
+            (self.mount / "creator/P" / name).write_bytes(b"x")
         result = self._run()
         self.assertEqual(result["removed"], 0)
         self.assertEqual(result["checked"], 3)
@@ -471,12 +594,15 @@ class PurgeMissingTests(unittest.TestCase):
         `unreadable` 数不到它，所以清理那一侧照名单删就会删掉几百行文件还在的资产。
         """
         for name in ("002.jpg", "003.jpg"):
-            (self.root / name).write_bytes(b"x")
+            (self.mount / "creator/P" / name).write_bytes(b"x")
         with mock.patch.object(rm_sync, "translate_ledger_path", self._translate), \
              mock.patch.object(rm_sync, "_missing_resource_ids",
-                               return_value=([1, 2, 3], 0)):
+                               return_value=([1, 2, 3], 0)), \
+             mock.patch.object(rm_sync, "source_is_online", return_value=True):
             rows = rm_sync.vanished_asset_rows(self.contract, "115")
+            directory = rm_sync.w_purge_missing(self.contract, {"id": 1})
         self.assertEqual(rows, [], "逐条问过一遍三个文件都在，一条都不该判失效")
+        self.assertEqual(directory['removed'], 0)
 
     def test_a_file_that_is_really_gone_survives_the_second_look(self):
         with mock.patch.object(rm_sync, "translate_ledger_path", self._translate):
@@ -537,6 +663,7 @@ class ResourceSyncCleanupTests(unittest.TestCase):
             patcher = mock.patch.object(module, "LOCATION_ROOT_DECLARATIONS", declared)
             patcher.start()
             self.addCleanup(patcher.stop)
+        read_in_process(self)
 
     def tearDown(self):
         self.contract.resource_scan.stop()
@@ -673,7 +800,8 @@ class ResourceSyncCleanupTests(unittest.TestCase):
             result = self.apply(scan)
 
         self.assertEqual(result["purged"], 1)
-        self.assertEqual(result["blocked"], [{"id": 2, "name": "b.mp4", "reason": "文件仍在盘上"}])
+        self.assertEqual(result["blocked"], [{"id": 2, "name": "b.mp4", "reason": "文件仍在盘上",
+                                              "reason_code": "labels.webBatch.stillOnDisk", "reason_params": {}}])
         self.assertEqual((self.mount / "gone" / "b.mp4").read_bytes(), b"back")
         self.assertIn(2, self.ids())
 
@@ -721,3 +849,203 @@ class ResourceSyncCleanupTests(unittest.TestCase):
                          "它永久删除数据库行，只读端那份复制来的数据库不能被它清掉")
         self.assertIn("/api/resource-sync/scan", rm_web.READ_ONLY_POST_ROUTES)
         self.assertNotIn("/api/data-cleanup/empty-folders", rm_web.POST_HANDLERS)
+
+    def blocked_at(self, directory: Path):
+        """读到 `directory` 就停住，直到放行：网盘上一次不返回的目录读取。记下每次读了哪个目录。"""
+        reached, release, reads = threading.Event(), threading.Event(), []
+
+        def reading(path):
+            reads.append(os.path.normcase(os.fspath(path)))
+            if os.path.normcase(os.fspath(path)) == os.path.normcase(os.fspath(directory)):
+                reached.set()
+                release.wait(30)
+            return read_here(path)
+        self.addCleanup(release.set)
+        return mock.patch.object(rm_sync, "_read_directories", directories_with(reading)), reached, release, reads
+
+    def wait_scan(self, timeout=60.0) -> dict:
+        self.contract.resource_scan.thread.join(timeout)
+        self.assertFalse(self.contract.resource_scan.thread.is_alive(), "后台检查没有结束")
+        return self.contract.resource_scan.snapshot()
+
+    def test_a_directory_read_that_never_returns_is_skipped_as_unreadable(self):
+        """#655：网盘目录读一次不返回，只记这个目录读不了，整趟照常跑完；里面的行不判失效。"""
+        children, popen = [], subprocess.Popen
+        # 真的读取子进程，只是读到 keep 时一直不返回。
+        script = ("import sys, time\nimport peach.media_io as m\nread = m._local_directory\n"
+                  "def stuck(path, value):\n"
+                  f"    if path == {str(self.keep)!r}: time.sleep(60)\n"
+                  "    return read(path, value)\n"
+                  "m._local_directory = stuck\nsys.exit(m.main(sys.argv[1:]))\n")
+
+        def hung_at_keep(command, **options):
+            if command[-3] == "directories":
+                command = [sys._base_executable, "-c", script, *command[-3:]]
+            child = popen(command, **options)
+            children.append(child)
+            return child
+        started = time.monotonic()
+        with mock.patch.object(rm_sync, "_read_directories", media_io.read_directories), \
+                mock.patch.object(media_io, "TIMEOUT_SECONDS", 1.0), \
+                mock.patch.object(media_io.subprocess, "Popen", side_effect=hung_at_keep):
+            rm_sync.w_resource_sync_scan(self.contract, {"background": True, "restart": True})
+            state = self.wait_scan()
+
+        self.assertLess(time.monotonic() - started, 50)
+        self.assertEqual(state["status"], "complete")
+        cloud = next(source for source in state["result"]["sources"] if source["location"] == "115")
+        # keep 读不了：a.mp4 与回收站里的 c.mp4 都不判失效，keep 也不算空；只剩 gone/b.mp4。
+        self.assertEqual((cloud["missing"], cloud["unreadable"], cloud["empty"]), (1, 1, 4))
+        self.assertEqual(state["vanished_ids"], [2])
+        self.assertTrue(all(child.poll() is not None for child in children), "卡住的读取子进程要回收")
+
+    def test_scan_reports_each_directory_and_a_cancel_stops_at_the_next_one(self):
+        """#655：心跳停在启动时刻、取消打断不了。每读完一个目录刷新进度，取消在下一个目录前生效。"""
+        patcher, reached, release, reads = self.blocked_at(self.unreadable)
+        with patcher, mock.patch.object(rm_sync, "PROGRESS_SECONDS", 0):
+            started = rm_sync.w_resource_sync_scan(self.contract, {"background": True, "restart": True})
+            self.assertTrue(reached.wait(30))
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and (self.contract.resource_scan.snapshot() or {}).get("checked", 0) < 2:
+                time.sleep(.05)
+            state = self.contract.resource_scan.snapshot()
+            # 账本里三个目录（keep、gone、unreadable）依次读，卡在第三个时前两个已读完。
+            self.assertEqual((state["checked"], state["total"]), (2, 3))
+            self.assertEqual(state["current"]["label"], "gone")
+            run_id = state["run_id"]
+            # 任务中心的进度两秒写一次，至少已写进第一个目录，心跳随之续上。
+            self.assertGreaterEqual(self.contract.task_runs.get(run_id).progress_current, 1)
+            task_control.request(self.contract.task_runs, run_id, "cancel")
+            release.set()
+            state = self.wait_scan()
+
+        self.assertEqual(state["status"], "cancelled")
+        self.assertEqual(started["status"], "running")
+        self.assertNotIn(os.path.normcase(os.fspath(self.mount)), reads, "取消后不再进入找空文件夹那一段")
+
+    def test_a_large_directory_is_not_paced_entry_by_entry(self):
+        """#655：逐条目过停点会按速度档节流（标准档每条 0.03 秒），几万个条目的来源要跑几个小时，
+        CPU 与网络都是 0，看上去和卡死一样。停点只在目录边界。"""
+        for index in range(300):
+            (self.keep / f"{index:03}.mp4").write_bytes(b"")
+        paced = []
+        pace = task_control.Control.pace
+
+        def counting(control, kind):
+            paced.append(kind)
+            return pace(control, kind)
+        with mock.patch.object(task_control.Control, "pace", counting):
+            rm_sync.w_resource_sync_scan(self.contract, {"background": True, "restart": True})
+            state = self.wait_scan()
+        self.assertEqual(state["status"], "complete")
+        self.assertLess(len(paced), 100, "停点次数应与目录数同量级，不随条目数增长")
+
+    def test_apply_skips_an_empty_folder_whose_removal_never_returns(self):
+        """执行时删空目录：网盘上删一个目录一直不返回，只记它删不掉，其余照删，执行照常完成。"""
+        scan = finish_scan(self.contract)
+        stuck = self.mount / "empty" / "nested"
+        children, popen = [], subprocess.Popen
+        script = ("import os, sys, time\nimport peach.media_io as m\nrmdir = os.rmdir\n"
+                  "def slow(path):\n"
+                  f"    if path == {str(stuck)!r}: time.sleep(60)\n"
+                  "    return rmdir(path)\n"
+                  "os.rmdir = slow\nsys.exit(m.main(sys.argv[1:]))\n")
+
+        def hung_at_stuck(command, **options):
+            if command[-2] == "rmdirs":
+                command = [sys._base_executable, "-c", script, *command[-2:], ""]
+            child = popen(command, **options)
+            children.append(child)
+            return child
+        started = time.monotonic()
+        with mock.patch.object(media_io, "remove_directories", REMOVE_DIRECTORIES), \
+                mock.patch.object(media_io, "TIMEOUT_SECONDS", 1.0), \
+                mock.patch.object(media_io.subprocess, "Popen", side_effect=hung_at_stuck):
+            result = self.apply(scan, clean_cache=False)
+
+        self.assertLess(time.monotonic() - started, 50)
+        # 文宣与只装着它的 release 删掉；nested 卡住记一次失败，装着它的 empty 不空、照旧留着。
+        self.assertEqual((result["dirs_removed"], result["dir_errors"]), (2, 1))
+        self.assertTrue(stuck.is_dir())
+        self.assertFalse((self.mount / "release").exists())
+        listings = [child.args[-2] for child in children if "rmdirs" in child.args]
+        self.assertGreaterEqual(len(listings), 2, "卡住的那个之后换一个子进程接着删")
+        self.assertTrue(all(child.poll() is not None for child in children))
+
+    def purge_asks(self, answer_for_gone):
+        """执行删行前那一次问「文件在不在」时，gone/b.mp4 按 `answer_for_gone` 答；复核那一次照实答。"""
+        present, gone = media_io.paths_present, os.path.normcase(os.fspath(self.mount / "gone" / "b.mp4"))
+        calls = []
+
+        def asking(paths):
+            calls.append(paths)
+            answers = present(paths)
+            if len(calls) == 1:
+                return answers
+            return [answer_for_gone() if os.path.normcase(os.fspath(path)) == gone else answer
+                    for path, answer in zip(paths, answers)]
+        return mock.patch.object(media_io, "paths_present", asking)
+
+    def test_apply_keeps_a_row_whose_file_check_never_answers(self):
+        """执行删行前再问一次文件在不在：网盘上没答上的这一行保留，执行照常完成。"""
+        scan = finish_scan(self.contract)
+        with self.purge_asks(lambda: None):
+            result = self.apply(scan, clean_cache=False)
+        # 回收站里的 c.mp4 照删。
+        self.assertEqual(result["purged"], 1)
+        self.assertEqual([(item["id"], item["reason_code"]) for item in result["blocked"]],
+                         [(2, "errors.mediaIo.readTimedOut")])
+        self.assertEqual(self.ids(), [1, 2, 4, 5])
+
+    def test_apply_keeps_a_row_when_its_source_drops_while_asking(self):
+        """问的途中来源掉线：那一刻答的「不在」不作数，这个来源上的这一批都保留。"""
+        scan = finish_scan(self.contract)
+        dropped = []
+        online = media_io.root_online
+        with self.purge_asks(lambda: dropped.append(True) or False), \
+                mock.patch.object(media_io, "root_online", lambda root: not dropped and online(root)):
+            result = self.apply(scan, clean_cache=False)
+        self.assertEqual([(item["id"], item["reason_code"]) for item in result["blocked"]],
+                         [(2, "errors.webBatch.storageOffline"), (3, "errors.webBatch.storageOffline")])
+        self.assertEqual(result["purged"], 0)
+        self.assertEqual(self.ids(), [1, 2, 3, 4, 5])
+
+    def test_purge_removes_empty_parents_up_to_but_not_including_the_source_root(self):
+        deep = self.mount / "creator" / "release"
+        deep.mkdir(parents=True)
+        (self.mount / "creator" / "keep.nfo").write_bytes(b"x")
+        other = self.mount / "solo" / "inner"
+        other.mkdir(parents=True)
+        removed = web_batch._remove_empty_ancestors_bounded([deep, other], [self.mount])
+        self.assertEqual(sorted(path.name for path in removed), ["inner", "release", "solo"])
+        self.assertTrue((self.mount / "creator").is_dir(), "装着别的文件的上级照旧留着")
+        self.assertTrue(self.mount.is_dir(), "来源根绝不随空目录一起删")
+
+    def test_an_interrupted_cleanup_confirmation_expires_on_restart(self):
+        from peach import job_recovery, web_job_recovery
+
+        key = "resource-apply"
+        job_recovery.save(self.contract.db_path, key, "interrupted",
+                          {"confirm": True, "scan_id": "previous"}, waiting=True)
+        web_job_recovery.restore(self.contract)
+        state = job_recovery.read(self.contract.db_path, key)
+        self.assertEqual(state["status"], "blocked")
+        self.assertIn("重新检查", state["error"])
+        self.assertIsNone(self.contract.resource_apply_job.snapshot())
+
+    def test_recovery_returns_while_a_resumed_scan_waits_on_a_directory(self):
+        """接回一轮会卡住的检查不能拖住恢复服务：检查在后台线程里等，接回当场返回。"""
+        from peach import job_recovery, web_job_recovery
+        job_recovery.save(self.contract.db_path, "resource-scan", "interrupted", {"restart": True}, waiting=True)
+        patcher, reached, release, _reads = self.blocked_at(self.keep)
+        with patcher:
+            started = time.monotonic()
+            resumed = web_job_recovery.restore(self.contract)
+            elapsed = time.monotonic() - started
+            self.assertTrue(reached.wait(30))
+            self.assertTrue(self.contract.resource_scan.thread.is_alive())
+            release.set()
+            state = self.wait_scan()
+        self.assertEqual(resumed, ["resource-scan"])
+        self.assertLess(elapsed, 10)
+        self.assertEqual(state["status"], "complete")

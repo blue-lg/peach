@@ -11,3 +11,9 @@
 
 - guangya: https://www.guangyapan.com/icon.png; source SHA-256 ef293885f5713eef15e81f11cd4545d0fc93a9df98c7599b7db03c1ec65f64d1; PNG SHA-256 53fdba335e45ed9b0ecda742bdc8358eb616e964f010cb2682ad5b4f0ec6b7d8
 - onedrive: https://www.microsoft.com/content/dam/microsoft/bade/images/icons/en-us/m365-app-icons-fy26/OneDrive-Icon-FY26.svg; source SHA-256 9f72ac359c7e03ca4723ce1a3b60f932a0bc5d2ce72dbdce365e83223142f6bc; PNG SHA-256 364c50cdfc37e563c33b6d0a3db2fc84dbdc91a73268a428f199815a57067944
+
+2026-12-05 核对三个 BT 客户端官网的图标声明。本地设置和下载渠道共用同一份 PNG，qBittorrent 取 ICO 内的 32 像素版本。
+
+- [qbittorrent](https://www.qbittorrent.org/favicon.ico) 原文件 SHA-256 `008a95696739dff59c693319d1c38fe8fb58b051094fc9905cb401e17a654048`。
+- [transmission](https://transmissionbt.com/assets/images/icons/32.png) 原文件 SHA-256 `802a88b385588572078cb664cb577c229ad1c2ba93432dc9ad095e46a252449d`。
+- [aria2](https://aria2.github.io/favicon.png) 原文件 SHA-256 `5744080a1cb671b9d3118fb32a9581fc19fc3b964b7fc14b93024b9bd192b029`。

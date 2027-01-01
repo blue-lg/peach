@@ -14,11 +14,42 @@ from peach.metadata import (
 
 
 class MetadataProviderTests(unittest.TestCase):
+    def test_damaged_source_fields_leave_healthy_fields_available(self):
+        fields = extract_peach_fields({'title':'壊\ufffdれた題名', 'maker':'正しいメーカー',
+            'release_date':'2026-01-02', 'actresses':[{'japanese_name':'名前\ufffd'}],
+            'genres':['未\ufffd分類']})
+        self.assertNotIn('title', fields)
+        self.assertNotIn('performers', fields)
+        self.assertNotIn('tags', fields)
+        self.assertEqual(fields['studio']['value'], '正しいメーカー')
+        self.assertEqual(fields['release_date']['value'], '2026-01-02')
+        self.assertNotIn('title', extract_catalog_evidence({'title':'壊\ufffdれた題名'}))
+
+    def test_valid_non_latin_source_text_and_performer_aliases_remain_available(self):
+        fields = extract_peach_fields({'title':'日本語 中文 café',
+            'actresses':[{'japanese_name':'正常な名前','aliases':['別名\ufffd']}],
+            'maker':'正常な会社'})
+        self.assertEqual(fields['title']['value'], '日本語 中文 café')
+        self.assertNotIn('performers', fields)
+        self.assertEqual(fields['studio']['value'], '正常な会社')
+
     def test_all_unmapped_genres_are_reviewable_without_fabricated_tags(self):
         fields = extract_peach_fields({"genres": ["未知类别甲", "未知类别乙"]})
         self.assertEqual(fields["tags"]["value"], [])
         self.assertEqual(fields["tags"]["unmapped_genres"], ["未知类别甲", "未知类别乙"])
         self.assertTrue(fields["tags"]["warnings"])
+
+    def test_source_tag_mode_preserves_source_words_and_keeps_exclusions(self):
+        payload = {"genres": ["足フェチ", "Foot Fetish", "未知类别", "4K", "不收录", "足フェチ"]}
+        decisions = {"不收录": None}
+        curated = extract_peach_fields(payload, decisions)["tags"]
+        self.assertEqual(curated["value"], ["恋足"])
+        self.assertEqual(curated["unmapped_genres"], ["未知类别"])
+        original = extract_peach_fields(payload, decisions, source_tags=True)["tags"]
+        self.assertEqual(original["value"], ["足フェチ", "Foot Fetish", "未知类别"])
+        self.assertEqual(original["unmapped_genres"], [])
+        self.assertEqual(original["warnings"], [])
+        self.assertTrue(original["source_tags_original"])
 
     def test_the_gate_rejects_paths_and_urls(self):
         for unsafe in ("/media/IPX-535.mp4", r"R:\media\IPX-535.mp4", "https://x/IPX-535"):
@@ -30,6 +61,19 @@ class MetadataProviderTests(unittest.TestCase):
         # URL 和任意文本；连分隔符一起拦，这些片就一部都查不了。
         self.assertEqual(validate_provider_code("092415_001"), "092415_001")
         self.assertEqual(validate_provider_code("092415-001"), "092415-001")
+
+    def test_the_gate_passes_registered_digit_labels_only(self):
+        self.assertEqual(validate_provider_code("t28-612"), "T28-612")
+        with self.assertRaises(ValueError):
+            validate_provider_code("T29-612")
+
+    def test_the_gate_passes_kirari_and_registered_suffix_codes(self):
+        for code in ("MKD-S62", "MKBD-S118", "IBW-483Z", "S2MCR-08", "CW3D2DBD-14"):
+            self.assertEqual(validate_provider_code(code), code)
+        # 版次尾字母不是番号：拦住，免得拿 `ADN-516C` 去问来源。
+        for code in ("ADN-516C", "ABW-483Z"):
+            with self.assertRaises(ValueError):
+                validate_provider_code(code)
 
     def test_the_gate_keeps_tokyo_hot_lowercase(self):
         # Tokyo-Hot 的规范写法是小写（`catalog_rules._TOKYO_HOT_BODY`）；跟着别的番号
@@ -48,9 +92,12 @@ class MetadataProviderTests(unittest.TestCase):
             status_code=200, final_url="https://www.dmm.co.jp/age_check/=/declared=yes/"))
         self.assertIn("javdb 登录页", auth_wall_reason(
             status_code=200, body="<title> 登入 | JavDB</title>".encode()))
+        login_form = b'<form class="auth-view"><input type="password"></form>'
+        self.assertIn("javdb 登录页", auth_wall_reason(status_code=200, body=login_form))
         for benign in (dict(status_code=404),
                        dict(status_code=200, final_url="https://javdb.com/v/loginbait"),
                        dict(status_code=503),
+                       dict(status_code=200, body=b'<div class="modal">' + login_form + b'</div>'),
                        dict(status_code=200, body=b"<title>ABW-220</title>")):
             with self.subTest(benign=benign):
                 self.assertEqual(auth_wall_reason(**benign), "")
@@ -58,7 +105,7 @@ class MetadataProviderTests(unittest.TestCase):
     def test_a_bare_403_does_not_tell_the_user_to_swap_credentials(self):
         """403 的成因不止一种，措辞就不许替用户断成因。
 
-        `docs/SOURCING.md` 记着 javbus 与 minnano-av 的实测：那些 403 是出口 IP 被封，
+        javbus 与 minnano-av 的实测里，那些 403 是出口 IP 被封，
         javdb 那次封了 3～7 日，换 Cookie 一点用没有。「本批停止该来源」这个动作对两种
         403 都对，「换一份凭据」这句话只对其中一种，说出口就是把人引去做错事。
         判据明确的那三种没有这个歧义，仍然直说。
@@ -189,6 +236,17 @@ class MetadataProviderTests(unittest.TestCase):
         }})
 
 class SourceIdentityTests(unittest.TestCase):
+    def test_explicit_release_suffix_is_not_satisfied_by_a_plain_or_different_product(self):
+        self.assertTrue(identifies_code("DANDY-851C", {"content_id": "1dandy00851c"}))
+        self.assertFalse(identifies_code("DANDY-851C", {"content_id": "1dandy00851"}))
+        self.assertFalse(identifies_code("DANDY-851C", {"content_id": "1dandy00851ch"}))
+        self.assertFalse(identifies_code("DANDY-851", {"content_id": "1dandy00851c"}))
+
+    def test_digit_label_matches_the_dmm_content_id_serial(self):
+        self.assertTrue(identifies_code("T28-612", {"content_id": "55t2800612"}))
+        self.assertFalse(identifies_code("T28-612", {"content_id": "55t2800611"}))
+        self.assertFalse(identifies_code("T28-612", {"content_id": "55t3800612"}))
+
     def test_prefixed_release_requires_matching_product_evidence(self):
         dvd = {"id": "JAC-040", "content_id": "118jac040",
                "source_url": "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=118jac040/"}
@@ -210,6 +268,12 @@ class SourceIdentityTests(unittest.TestCase):
                 ("451HHH-022", {"id": "HHH-022", "content_id": "62hhh00022"}),
                 ("550ENE-006", {"id": "ENE-006", "content_id": "ene006"})):
             self.assertFalse(identifies_code(code, payload), code)
+
+    def test_a_registered_short_serial_rejects_the_padded_release(self):
+        # #296：`MCDV-24` 与 `MCDV-024` 是两部片，DMM 按补零猜出的 `mcdv00024` 是后者。
+        self.assertFalse(identifies_code("MCDV-24", {"content_id": "mcdv00024"}))
+        self.assertTrue(identifies_code("MCDV-024", {"content_id": "mcdv00024"}))
+        self.assertTrue(identifies_code("MCDV-24", {"id": "MCDV-24"}))
 
     def test_real_source_id_shapes_are_accepted(self):
         # DMM 带厂牌数字前缀，r18dev 对 IQQQ-026 会补零，259 系只在 URL 里出现番号。
@@ -268,3 +332,42 @@ class SourceIdentityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MetadataInterfaceTextTests(unittest.TestCase):
+    """登录墙的理由与候选旁证的说法带 code，英文界面按 code 拿到英文（ADR-0159）。"""
+
+    def test_an_authentication_wall_reason_renders_in_the_interface_language(self):
+        from peach import interface_text
+        from peach.metadata import auth_wall, reason_blames_credentials
+        reason = auth_wall(status_code=401)
+        self.assertEqual(interface_text.text(f"server:{reason['code']}", reason["params"], language="en"),
+                         "The source returned 401; rerun with different credentials")
+        self.assertTrue(reason_blames_credentials(reason))
+        self.assertFalse(reason_blames_credentials(auth_wall(status_code=403)))
+        # 当作鉴权报错的参数时，整句跟着同一语言渲染。
+        error = auth_error("javdb", reason, status_code=401)
+        self.assertEqual(interface_text.text(f"server:{error.code}", error.params, language="en").split(": ", 1)[1],
+                         "The source returned 401; rerun with different credentials")
+
+    def test_catalog_evidence_carries_codes_beside_the_original_wording(self):
+        from peach import interface_text
+        evidence = extract_catalog_evidence({
+            "runtime": 120,
+            "screenshot_urls": [f"https://img{index}.example/{index}.jpg" for index in range(30)],
+        })
+        screenshots = evidence["screenshot_urls"]
+        self.assertTrue(screenshots["display_value"].endswith("张截图（img0.example、img1.example 等）"))
+        self.assertEqual(
+            interface_text.text(f"server:{screenshots['display_value_code']}",
+                                {**screenshots["display_value_params"], "hosts": "img0.example, img1.example"},
+                                language="en"),
+            f"{len(screenshots['value'])} screenshots (img0.example, img1.example and more)")
+        self.assertEqual(len(screenshots["warning_codes"]), len(screenshots["warnings"]))
+        self.assertEqual(
+            interface_text.text(f"server:{screenshots['warning_codes'][0]}", screenshots["warning_params"][0],
+                                language="en").split(".")[0],
+            "The source returned 30 links")
+        self.assertEqual(evidence["runtime"]["display_value"], "120 分钟")
+        self.assertEqual(interface_text.text(f"server:{evidence['runtime']['display_value_code']}",
+                                             evidence["runtime"]["display_value_params"], language="en"), "120 min")

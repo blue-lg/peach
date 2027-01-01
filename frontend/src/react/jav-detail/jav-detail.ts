@@ -10,11 +10,18 @@ export interface JavDetail {
   tags: string[]; has_cover: boolean; cover_version?: string; cover_url?: string;
   tag_refs?: { name: string; category: string; source_name: string }[];
   preview_video_url?: string;
+  preview_state?: 'ready' | 'missing' | 'unavailable';
+  identity_ambiguous?: boolean;
+  /** 预告没取到时的原因；取到了（哪怕走的是备用来源或旧结果）就没有这一句。 */
+  preview_message?: string;
+  /** 本机没有封面时，上次取官方封面没取到的原因；`_code`／`_params` 给界面取当前语言。 */
+  cover_message?: string; cover_message_code?: string; cover_message_params?: Record<string, unknown>;
   source_image: boolean; preview_count: number; comments_count: number;
   source_url: string; wanted: boolean; want_id: number | null;
 }
 export interface JavEntityRef extends FaceRef { name: string; gender?: 'female' | 'male' | 'unknown'; has_logo?: boolean; source_actor_id?: string; source_avatar?: boolean }
-export interface JavReview { id: string; username: string; content: string; score?: number; created_at: string }
+/** 一条评论。没有用户名时 `username` 是服务端给的「匿名用户」原文，`username_code` 是它的 code。 */
+export interface JavReview { id: string; username: string; username_code?: string; content: string; score?: number; created_at: string }
 export interface JavReviews { ok: boolean; items: JavReview[]; page: number; more: boolean; message?: string; checked_at?: string; cache_stale?: boolean }
 export interface JavDetailProps {
   code: string; readOnly: boolean;
@@ -24,6 +31,8 @@ export interface JavDetailProps {
 export const javDetailKey = (code: string) => ['jav-detail', code] as const;
 export const fetchJavDetail = (code: string, signal?: AbortSignal, refresh = false) =>
   apiGet<JavDetail>(`/api/jav/detail?code=${encodeURIComponent(code)}${refresh ? '&refresh=1' : ''}`, signal);
+export const fetchJavPart = (code: string, part: 'metadata' | 'preview', signal: AbortSignal) =>
+  apiGet<Partial<JavDetail>>(`/api/jav/detail?code=${encodeURIComponent(code)}&part=${part}&refresh=1`, signal);
 export const fetchJavReviews = (code: string, page: number, signal?: AbortSignal, refresh = false) =>
   apiGet<JavReviews>(`/api/jav/reviews?code=${encodeURIComponent(code)}&page=${page}${refresh ? '&refresh=1' : ''}`, signal);
 export const prefetchJavDetail = (props: JavDetailProps, signal: AbortSignal) =>

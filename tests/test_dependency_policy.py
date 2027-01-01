@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 from pathlib import Path
 import re
@@ -17,9 +19,101 @@ from tests.support.gitrepo import seed_repository
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class NativeTransportSecurityTests(unittest.TestCase):
+    def test_bundled_brotli_has_the_security_fix(self):
+        from curl_cffi import Curl
+        curl = Curl()
+        try:
+            native = curl.version().decode("ascii")
+        finally:
+            curl.close()
+        version = re.search(r"\bbrotli/(\d+)\.(\d+)\.(\d+)", native)
+        self.assertIsNotNone(version, native)
+        self.assertGreaterEqual(tuple(map(int, version.groups())), (1, 2, 1), native)
+
+
+class NpmInstallTests(unittest.TestCase):
+    def test_transport_errors_retry_the_same_locked_install(self):
+        from scripts import npm_ci
+        for style in ("error", "ERR!"):
+            for code in ("ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"):
+                with self.subTest(style=style, code=code):
+                    interrupted = subprocess.CompletedProcess([], 152, "", f"npm {style} code {code}\n")
+                    clean = subprocess.CompletedProcess([], 0, "installed\n", "")
+                    run, sleep = mock.Mock(side_effect=[interrupted, clean]), mock.Mock()
+                    self.assertEqual(npm_ci.install(ROOT, ignore_scripts=True, runner=run, sleep=sleep), 0)
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+                    self.assertIn("--ignore-scripts", run.call_args.args[0])
+                    self.assertEqual(run.call_args.kwargs["cwd"], ROOT)
+                    sleep.assert_called_once_with(5)
+
+    def test_transport_exhaustion_keeps_the_failure(self):
+        from scripts import npm_ci
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 152, "", "npm error code ECONNRESET\n"))
+        sleep = mock.Mock()
+        self.assertEqual(npm_ci.install(ROOT, runner=run, sleep=sleep), 152)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(5), mock.call(10)])
+
+    def test_lock_and_lifecycle_failures_are_not_retried(self):
+        from scripts import npm_ci
+        for code in ("EUSAGE", "ELIFECYCLE", "EINTEGRITY"):
+            with self.subTest(code=code):
+                run = mock.Mock(return_value=subprocess.CompletedProcess(
+                    [], 1, "a lifecycle mentioned ECONNRESET", f"npm error code {code}\n"))
+                sleep = mock.Mock()
+                self.assertEqual(npm_ci.install(ROOT, runner=run, sleep=sleep), 1)
+                run.assert_called_once()
+                sleep.assert_not_called()
+
+
+def _docker_context_includes(rules, relative):
+    """按 .dockerignore 末条命中者为准判定路径是否进入构建上下文，父目录命中也算。"""
+    parts = relative.split('/')
+    included = True
+    for negated, pattern in rules:
+        if any(pattern.fullmatch('/'.join(parts[:depth])) for depth in range(1, len(parts) + 1)):
+            included = negated
+    return included
+
+
+class DockerBuildContextTests(unittest.TestCase):
+    def test_build_stage_receives_every_bundled_runtime_resource(self):
+        from peach.bundle_resources import data_files
+        rules = []
+        for line in (ROOT / '.dockerignore').read_text(encoding='utf-8').splitlines():
+            if line.strip() and not line.startswith('#'):
+                negated, pattern = line.startswith('!'), line.lstrip('!').rstrip('/')
+                regex = re.escape(pattern).replace(r'\*\*', '.*').replace(r'\*', '[^/]*')
+                rules.append((negated, re.compile(regex)))
+        stage = (ROOT / 'Dockerfile').read_text(encoding='utf-8').split(' AS build\n', 1)[1].split('\nFROM ', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder)
+            for line in stage.splitlines():
+                words = line.split()
+                if not words or words[0] != 'COPY' or words[1].startswith('--'):
+                    continue
+                *sources, destination = words[1:]
+                for source in sources:
+                    origin = ROOT / source
+                    files = [origin] if origin.is_file() else [p for p in origin.rglob('*') if p.is_file()]
+                    for path in files:
+                        if not _docker_context_includes(rules, path.relative_to(ROOT).as_posix()):
+                            continue
+                        target = app / destination / (path.name if origin.is_file() else path.relative_to(origin))
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(b'')
+            data_files(app)
+
+
 class NpmAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.output = io.StringIO()
+        self.enterContext(contextlib.redirect_stdout(self.output))
+
     def test_docker_dependency_updates_have_a_takeover_recipe(self):
-        for manifest in ('Dockerfile', '.github/actions/actionlint/Dockerfile'):
+        for manifest in ('Dockerfile', '.github/actions/actionlint/Dockerfile', 'compose.yaml'):
             self.assertEqual(adopt.recipe_for([manifest])[0], 'docker')
 
     def test_high_and_critical_vulnerabilities_fail_without_network_retries(self):
@@ -31,6 +125,7 @@ class NpmAuditTests(unittest.TestCase):
                     {'metadata': {'vulnerabilities': counts}}), '')
                 run, sleep = mock.Mock(return_value=response), mock.Mock()
                 self.assertEqual(npm_audit.audit(ROOT, runner=run, sleep=sleep), 1)
+                self.assertEqual(json.loads(self.output.getvalue().splitlines()[-1])['decision'], 'vulnerable')
                 self.assertEqual(run.call_count, 1)
                 sleep.assert_not_called()
 
@@ -50,6 +145,97 @@ class NpmAuditTests(unittest.TestCase):
                 run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, body, ''))
                 self.assertEqual(npm_audit.audit(ROOT, runner=run, sleep=mock.Mock()), 1)
                 self.assertEqual(run.call_count, attempts)
+
+    def backport_fixture(self):
+        from base64 import b64encode
+        from hashlib import sha512
+        from scripts import npm_backports
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project = root / 'frontend'
+        archive = project / 'vendor' / 'test-glob.tgz'
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b'test backport artifact')
+        integrity = 'sha512-' + b64encode(sha512(archive.read_bytes()).digest()).decode('ascii')
+        advisory = 'https://github.com/advisories/GHSA-test-test-test'
+        record = {'project': 'frontend', 'package': 'test-glob', 'version': '1.2.3',
+                  'advisories': [advisory], 'artifact': 'vendor/test-glob.tgz', 'integrity': integrity,
+                  'source': 'https://example.com/upstream/commit/a', 'expires': '2026-12-01T00:00:00+00:00'}
+        registry = root / npm_backports.REGISTRY
+        registry.parent.mkdir()
+        registry.write_text(json.dumps([record]), encoding='utf-8')
+        (project / 'package-lock.json').write_text(json.dumps({'packages': {'node_modules/test-glob': {
+            'version': '1.2.3', 'resolved': 'file:vendor/test-glob.tgz', 'integrity': integrity,
+        }}}), encoding='utf-8')
+        payload = {'auditReportVersion': 2, 'metadata': {'vulnerabilities': {'high': 3, 'critical': 0}},
+                   'vulnerabilities': {
+                       'build-tool': {'severity': 'high', 'via': ['file-walker']},
+                       'file-walker': {'severity': 'high', 'via': ['test-glob']},
+                       'test-glob': {'severity': 'high', 'nodes': ['node_modules/test-glob'],
+                                     'via': [{'url': advisory}]},
+                   }}
+        return root, project, archive, record, payload
+
+    def test_registered_archive_accepts_transitive_findings_and_retains_original_audit(self):
+        from datetime import datetime, timezone
+        from scripts import npm_audit
+
+        root, project, _archive, record, payload = self.backport_fixture()
+        response = subprocess.CompletedProcess([], 1, json.dumps(payload), '')
+        with mock.patch.object(npm_audit, 'PROJECT_ROOT', root), mock.patch.object(npm_audit, 'datetime') as time_now:
+            time_now.now.return_value = datetime(2026, 11, 18, tzinfo=timezone.utc)
+            self.assertEqual(npm_audit.audit(project, runner=mock.Mock(return_value=response)), 0)
+        result = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual(result['decision'], 'verified_backport')
+        self.assertEqual(result['audit'], payload)
+        self.assertEqual(result['backports'], [record])
+
+    def test_backport_cannot_cover_other_paths_advisories_or_corrupt_artifacts(self):
+        from copy import deepcopy
+        from datetime import datetime, timezone
+        from scripts import npm_backports
+
+        root, project, archive, _record, payload = self.backport_fixture()
+        now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        self.assertEqual(npm_backports.verify(root, root, payload, now=now), [])
+        self.assertEqual(npm_backports.verify(root, project, payload,
+                                              now=datetime(2026, 12, 1, tzinfo=timezone.utc)), [])
+        for cause in ({'url': 'https://example.com/unrelated-advisory'}, 'unknown-package', 'build-tool'):
+            with self.subTest(cause=cause):
+                changed = deepcopy(payload)
+                changed['vulnerabilities']['file-walker']['via'].append(cause)
+                self.assertEqual(npm_backports.verify(root, project, changed, now=now), [])
+        critical = deepcopy(payload)
+        critical['metadata']['vulnerabilities']['critical'] = 1
+        self.assertEqual(npm_backports.verify(root, project, critical, now=now), [])
+        lock_path = project / 'package-lock.json'
+        saved_lock = lock_path.read_text(encoding='utf-8')
+        additional_copy = json.loads(saved_lock)
+        additional_copy['packages']['node_modules/file-walker/node_modules/test-glob'] = {'version': '1.2.3'}
+        lock_path.write_text(json.dumps(additional_copy), encoding='utf-8')
+        self.assertEqual(npm_backports.verify(root, project, payload, now=now), [])
+        lock_path.write_text(saved_lock, encoding='utf-8')
+        archive.write_bytes(b'changed artifact')
+        self.assertEqual(npm_backports.verify(root, project, payload, now=now), [])
+
+    def test_multiple_reported_versions_each_require_a_registered_archive(self):
+        from datetime import datetime, timezone
+        from scripts import npm_backports
+
+        root, project, archive, record, payload = self.backport_fixture()
+        now = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        node = 'node_modules/file-walker/node_modules/test-glob'
+        lock_path = project / 'package-lock.json'
+        lock = json.loads(lock_path.read_text(encoding='utf-8'))
+        lock['packages'][node] = {**lock['packages']['node_modules/test-glob'], 'version': '0.9.0',
+                                  'resolved': 'file:vendor/older-test-glob.tgz'}
+        lock_path.write_text(json.dumps(lock), encoding='utf-8')
+        payload['vulnerabilities']['test-glob']['nodes'].append(node)
+        self.assertEqual(npm_backports.verify(root, project, payload, now=now), [])
+        archive.with_name('older-test-glob.tgz').write_bytes(archive.read_bytes())
+        older = {**record, 'version': '0.9.0', 'artifact': 'vendor/older-test-glob.tgz'}
+        (root / npm_backports.REGISTRY).write_text(json.dumps([record, older]), encoding='utf-8')
+        self.assertEqual(npm_backports.verify(root, project, payload, now=now), [record, older])
 
 
 def git(repo: Path, *args: str) -> str:
@@ -81,6 +267,8 @@ class DependencyPolicyTests(unittest.TestCase):
 
     def test_python_dependencies_are_exactly_pinned(self):
         declared = list(self.pyproject["project"]["dependencies"])
+        ocr = tomllib.loads((ROOT / 'resources/ocr/environment/pyproject.toml').read_text(encoding='utf-8'))
+        declared.extend(ocr['project']['dependencies'])
         for values in self.pyproject["project"]["optional-dependencies"].values():
             declared.extend(values)
         self.assertTrue(declared)
@@ -90,10 +278,29 @@ class DependencyPolicyTests(unittest.TestCase):
         for requirement in self.pyproject["build-system"]["requires"]:
             self.assertRegex(requirement, r"^[A-Za-z0-9_.-]+==[^=<>~!]+$", requirement)
 
+    def test_every_direct_dependency_is_listed_in_the_third_party_notices(self):
+        """对外的第三方清单只记名称与许可，名称必须跟着清单走：新增依赖却没登记，清单就不再完整。中英两版都要登记。"""
+        bridge = tomllib.loads((ROOT / "tools/amane-bridge/pyproject.toml").read_text(encoding="utf-8"))
+        requirements = [*self.pyproject["project"]["dependencies"], *self.pyproject["build-system"]["requires"],
+                        *bridge["project"]["dependencies"]]
+        for values in self.pyproject["project"]["optional-dependencies"].values():
+            requirements.extend(values)
+        names = {re.split(r"[=<>;@ \[]", requirement, maxsplit=1)[0] for requirement in requirements}
+        for manifest in ("package.json", "frontend/package.json"):
+            data = json.loads((ROOT / manifest).read_text(encoding="utf-8"))
+            names.update(data.get("dependencies", {}))
+            names.update(data.get("devDependencies", {}))
+        for notice in ("THIRD_PARTY_NOTICES.zh-CN.md", "THIRD_PARTY_NOTICES.md"):
+            notices = (ROOT / notice).read_text(encoding="utf-8").casefold()
+            missing = sorted(name for name in names if f"| {name.casefold()} |" not in notices)
+            self.assertEqual(missing, [], f"这些直接依赖还没登记进 {notice}（名称、许可、用途、来源各一列）")
+
     def test_every_imported_external_module_has_a_declared_owner(self):
         owners = {
             "tldextract": "tldextract",
             "AppKit": "pyobjc-framework-Cocoa",
+            "Foundation": "pyobjc-framework-Cocoa",
+            "Vision": "pyobjc-framework-Vision",
             "PIL": "pillow",
             "PyObjCTools": "pyobjc-framework-Cocoa",
             "apscheduler": "APScheduler",
@@ -101,14 +308,17 @@ class DependencyPolicyTests(unittest.TestCase):
             "browserexport": "browserexport",
             "ahocorasick": "pyahocorasick",
             "bs4": "beautifulsoup4",
+            "cryptography": "cryptography",
             "curl_cffi": "curl_cffi",
             "cv2": "opencv-python-headless",
             "dmgbuild": "dmgbuild",
+            "ebmlite": "ebmlite",
             "fastapi": "fastapi",
             "filelock": "filelock",
             "google": "protobuf",
             "grpc": "grpcio",
             "httpx": "httpx",
+            "ifaddr": "ifaddr",
             "itsdangerous": "itsdangerous",
             "m3u8": "m3u8",
             "numpy": "numpy",
@@ -118,10 +328,14 @@ class DependencyPolicyTests(unittest.TestCase):
             "psutil": "psutil",
             "pydantic": "pydantic",
             "pystray": "pystray",
+            "qrcode": "qrcode",
             "resvg_py": "resvg-py",
             "sentry_sdk": "sentry-sdk",
+            "smbclient": "smbprotocol",
+            "smbprotocol": "smbprotocol",
             "starlette": "starlette",
             "torznab": "torznab",
+            "tzlocal": "tzlocal",
             "uvicorn": "uvicorn",
             "watchdog": "watchdog",
             "wordninja_enhanced": "wordninja-enhanced",
@@ -152,6 +366,18 @@ class DependencyPolicyTests(unittest.TestCase):
             set(),
         )
 
+    def test_ocr_environment_has_isolated_dependencies_and_a_takeover_recipe(self):
+        root = ROOT / 'resources/ocr/environment'
+        manifest = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['project']['requires-python'], '>=3.14,<3.15')
+        requirements = manifest['project']['dependencies']
+        self.assertEqual({item.split('==')[0] for item in requirements},
+                         {'rapidocr', 'onnxruntime', 'opencv-python-headless', 'numpy'})
+        key, recipe = adopt.recipe_for(['resources/ocr/environment/uv.lock'])
+        self.assertEqual(key, 'ocr')
+        self.assertEqual(recipe['checks'],
+                         (('uv', 'lock', '--project', 'resources/ocr/environment', '--check'),))
+
     def test_frontend_manifest_is_exact_and_matches_vendored_paths(self):
         manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["private"])
@@ -180,7 +406,7 @@ class DependencyPolicyTests(unittest.TestCase):
         换上游版本时新旧画法混在同一条按钮上。归属由生成脚本自己在写文件前拦，
         这里核的是那道拦阻还在、名单也还覆盖得住实际的雪碧图。
         """
-        generator = (ROOT / "scripts" / "vendor_web_dependencies.mjs").read_text(
+        generator = (ROOT / "scripts" / "vendor_web_dependencies.ts").read_text(
             encoding="utf-8")
         self.assertIn("const handDrawnIcons = new Set([", generator)
         self.assertIn("if (orphans.length) {", generator)
@@ -244,9 +470,11 @@ class DependencyPolicyTests(unittest.TestCase):
         key, recipe = adopt.recipe_for(["package-lock.json"])
         self.assertEqual(key, "web")
         for path in ("package.json", "web/index.html", "web/vendor/lucide/1.40.0/ORIGIN.md",
-                     "web/dist/peach-app.js", "frontend/src/player/videojs.ts", "docs/REUSE.md"):
+                     "web/dist/peach-app.js", "frontend/src/player/videojs.ts"):
             self.assertTrue(adopt.owned_by(recipe, path), path)
-        for path in ("web/index.html.bak", "frontend/src/player/types.ts", "src/peach/api.py"):
+        # 文档不写依赖版本，升级依赖时没有文档要跟着改。
+        for path in ("web/index.html.bak", "frontend/src/player/types.ts", "src/peach/api.py",
+                     "THIRD_PARTY_NOTICES.md", "docs/dev/DEPENDENCY_POLICY.md"):
             self.assertFalse(adopt.owned_by(recipe, path), path)
         self.assertEqual(adopt.recipe_for(["frontend/package.json"])[0], "frontend")
         self.assertEqual(adopt.recipe_for(["pyproject.toml", "uv.lock"])[0], "uv")
@@ -308,6 +536,13 @@ class DependencyPolicyTests(unittest.TestCase):
                 adopt.bring_over("dep", ("package.json",), root=repo)
             self.assertEqual(caught.exception.files, ["package.json"])
 
+    def test_bridge_dependencies_are_isolated_from_application_dependencies(self):
+        key, recipe = adopt.recipe_for(["tools/amane-bridge/uv.lock"])
+        self.assertEqual(key, "amane")
+        self.assertEqual(recipe["checks"], (("uv", "lock", "--project", "tools/amane-bridge", "--check"),))
+        with self.assertRaises(RuntimeError):
+            adopt.recipe_for(["uv.lock", "tools/amane-bridge/uv.lock"])
+
     def test_adopting_every_open_pr_stops_at_a_conflict_and_resumes_after_it(self):
         """`--all-open` 一个 PR 一个提交；改到相邻行的那个停下报文件，解完再跑只剩收尾。
 
@@ -334,7 +569,7 @@ class DependencyPolicyTests(unittest.TestCase):
             log = git(repo, "log", "--format=%B", "-2")
             for number in (1, 2):
                 self.assertIn(f"Dependabot PR #{number} 没有派生产物", log)
-            self.assertIn("README-Impact: none; ", log)
+            self.assertIn(f"Co-Authored-By: {signature}", log)
             self.assertIn("git commit -F build/adopt-pr-3.txt", stopped["next"])
 
             (repo / ".github/workflows/test.yml").write_bytes(workflow(2, 2))
@@ -350,21 +585,33 @@ class DependencyPolicyTests(unittest.TestCase):
             closing = [step for step in resumed["next"] if step.startswith("gh pr close")]
             self.assertEqual([step.split()[3] for step in closing], ["1", "2", "3"])
 
-    def test_the_takeover_commit_message_passes_the_readme_impact_gate(self):
-        """`README-Impact` 与 `Co-Authored-By` 必须同一个 trailer 块、中间不空行。
+    def test_a_reference_to_a_pr_keeps_its_dependency_update_pending(self):
+        with tempfile.TemporaryDirectory() as holder:
+            repo = seed_repository(Path(holder).resolve() / "repo",
+                                   {".github/workflows/test.yml": b"a: 1\n"}, "base")
+            takeover_repository(repo)
+            branch = "dependabot/example"
+            dependabot_branch(repo, branch, {".github/workflows/test.yml": b"a: 2\n"})
+            adopt.fetch(branch, root=repo)
+            git(repo, "commit", "--allow-empty", "-qm", "fix(deps): 核对独立依赖清单",
+                "-m", "来源为 Dependabot PR #133 的实际文件范围")
+            self.assertFalse(adopt.adopted(133, branch, root=repo))
+            result = adopt.adopt({"number": 133, "headRefName": branch}, apply=True,
+                                 signature="Codex (GPT-6) <noreply@openai.com>", root=repo)
+            self.assertTrue(result["applied"])
+            self.assertTrue(adopt.adopted(133, branch, root=repo))
+            self.assertEqual((repo / ".github/workflows/test.yml").read_bytes(), b"a: 2\n")
 
-        隔一个空行 `git interpret-trailers` 就只认后一个，`ready` 会报「交付提交须有唯一
-        README-Impact」——这条我在 0.29.0 那次亲手踩过。
-        """
+    def test_takeover_message_includes_source_rebuild_steps_and_the_supplied_author(self):
         signature = "Claude Code (Opus 5) <noreply@anthropic.com>"
         message = adopt.commit_message("web", ["lucide-static 1.38.0 → 1.40.0"],
                                        "4", signature)
-        self.assertIn("\nREADME-Impact: none; ", message)
-        self.assertRegex(message, r"README-Impact: none; [^\n]+\nCo-Authored-By: ")
+        self.assertIn("\nRefs #4\n", message)
         self.assertIn("PR #4", message)
         self.assertIn("npm run vendor:web", message)
         self.assertIn("lucide-static 1.38.0 → 1.40.0", message)
         self.assertIn(f"Co-Authored-By: {signature}", message)
+        self.assertNotIn("README-Impact:", message)
         # 署名由调用方给：跑接管的可能是任一个智能体，写死一个工具名就是记错人。
         with self.assertRaisesRegex(ValueError, "--co-author"):
             adopt.commit_message("web", [], "4", "Claude Code")
@@ -375,7 +622,7 @@ class DependencyPolicyTests(unittest.TestCase):
         只列不同步的路径时，看到这一段的人得先翻 `package.json` 才知道入口叫什么；
         Dependabot 的 PR 上尤其——那些改动不是人写的，没人知道漏了哪一步。
         """
-        source = (ROOT / "scripts/vendor_web_dependencies.mjs").read_text(encoding="utf-8")
+        source = (ROOT / "scripts/vendor_web_dependencies.ts").read_text(encoding="utf-8")
         failure = source[source.index("前端固定依赖未同步"):source.index("process.exit(1)")]
         self.assertIn("npm run vendor:web", failure)
         self.assertIn("adopt_dependency_bump.py", failure)

@@ -1,8 +1,6 @@
-name: 项目看板同步
+name: Project board sync
 
 on:
-  issues:
-    types: [opened, reopened, closed, labeled, unlabeled, edited]
   pull_request_target:
     types: [opened, reopened, closed, edited, ready_for_review, converted_to_draft]
   release:
@@ -11,7 +9,8 @@ on:
     branches: [master]
   workflow_dispatch:
   schedule:
-    - cron: '17 */6 * * *'
+    # Issue 的编辑、标签与开闭合并到小时同步，避免模板补齐期间逐事件移动。
+    - cron: '17 * * * *'
 
 permissions:
   contents: read
@@ -26,21 +25,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: master
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
+      # 组织 Project 不接受仓库的 GITHUB_TOKEN；用 Peach Board App 的安装令牌，看板上的操作记在
+      # peach-board[bot] 名下，不记在维护者本人名下。令牌只覆盖应用仓库，作业结束即吊销。
+      - name: 取得看板机器人令牌
+        id: board-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PROJECT_BOARD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROJECT_BOARD_APP_KEY }}
+          owner: peach-mitao
+          repositories: peach
       - name: 同步 Issue、PR、已发布版本与看板
         env:
-          GH_TOKEN: ${{ secrets.PROJECT_BOARD_TOKEN }}
+          GH_TOKEN: ${{ steps.board-token.outputs.token }}
           PYTHONUTF8: '1'
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo '缺少 PROJECT_BOARD_TOKEN：需要 repo 与 project 权限的项目自动化凭据。' >&2
-            exit 1
-          fi
-          python scripts/project_board.py --apply --event "$GITHUB_EVENT_PATH"
+        run: python scripts/project_board.py --apply --event "$GITHUB_EVENT_PATH"

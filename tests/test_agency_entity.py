@@ -15,6 +15,7 @@ from scripts.dedupe_entity_links import destination
 from scripts.install_agencies import collect as agency_plan
 from scripts.install_agencies import apply_rows as install_agencies
 from scripts.install_agencies import split_name
+from support.ledger import fresh_ledger
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = ROOT / "migrations"
@@ -155,8 +156,7 @@ class AgencyLedgerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name).resolve()
-        self.db = root / "ledger.db"
-        upgrade(self.db, MIGRATIONS)
+        self.db = fresh_ledger(root)
         self.con = sqlite3.connect(self.db)
         self.con.row_factory = sqlite3.Row
         self.addCleanup(self.con.close)
@@ -237,6 +237,19 @@ class AgencyLedgerTests(unittest.TestCase):
     def test_the_agency_profile_counts_the_works_of_its_members(self):
         page = self.page("agency", "Capsule Agency")
         self.assertEqual(page["asset_count"], 2)
+        self.assertEqual(page["member_count"], 2)
+
+    def test_the_agency_member_count_is_the_roster_length(self):
+        """成员实体被删后留下的孤儿成员行不进名册，也不算进资料卡上的人数。"""
+        agency = self.con.execute(
+            "SELECT id FROM entity WHERE kind='agency' AND canonical_name='Capsule Agency'"
+        ).fetchone()[0]
+        self.con.execute(
+            "INSERT INTO entity_membership(member_id,agency_id,source,checked_at)"
+            " VALUES(404,?,'test',?)", (agency, STAMP))
+        self.con.commit()
+        page = self.page("agency", "Capsule Agency")
+        self.assertEqual(len(page["related_performers"]), 2)
         self.assertEqual(page["member_count"], 2)
 
     def test_the_agency_profile_lists_its_roster_not_co_stars(self):

@@ -1,4 +1,5 @@
 import { playUiSound } from './sounds';
+import { closePopover, openPopover } from './popover';
 
 interface OpenedMenu { mount: Element; menu: HTMLElement; toggle: HTMLElement; setOpen: (next: boolean) => void }
 
@@ -25,7 +26,7 @@ if(!peachGlobal.__peachMenuCloser){
     openedMenu.setOpen(false)},true);
 }
 export function closeAnchoredMenu(): void {if(openedMenu)openedMenu.setOpen(false)}
-/* 菜单面板的开合动效来自 boardui 的 menu-styles.ts（登记在 docs/BOARD_UI.md）：150ms
+/* 菜单面板的开合动效来自 boardui 的 menu-styles.ts（实测登记在 docs/reference-snapshots/boardui-overlays-measured.md）：150ms
    ease-out，透明度、scale .95 和 2px 模糊一起进出。进场由 Board 层的 CSS 按 `:not([hidden])`
    起；退场要等动画放完再 hidden，display:none 一落下去动画就被掐掉。哪些面板算菜单由
    CSS 决定：读到的 animation-name 是 none（旧界面、prefers-reduced-motion）就当场藏起来。
@@ -65,11 +66,22 @@ export function scrollMovesAnchor(event: Event, anchor: Node): boolean {
    内容和再往左的头像。 */
 export function wireAnchoredMenu(
   mount: HTMLElement, toggle: HTMLElement, menu: HTMLElement,
-  { side = false, align = 'end' }: { side?: boolean; align?: 'start' | 'end' } = {},
+  { side = false, align = 'end', fitVisualViewport = false }: {
+    side?: boolean; align?: 'start' | 'end'; fitVisualViewport?: boolean;
+  } = {},
 ): { setOpen(next: boolean): void; isOpen(): boolean; dispose(): void } {
+  let anchorPosition: { left:number; top:number } | null = null;
+  const viewport = fitVisualViewport ? window.visualViewport : null;
   const position=()=>{
+    const viewLeft=viewport?.offsetLeft ?? 0, viewTop=viewport?.offsetTop ?? 0;
+    const viewWidth=viewport?.width ?? innerWidth, viewHeight=viewport?.height ?? innerHeight;
+    if(viewport){
+      menu.style.maxHeight='';
+      menu.style.maxWidth=`${Math.max(0,viewWidth-16)}px`;
+    }
     // 宽度读 offsetWidth：进场动画起手是 scale(.95)，getBoundingClientRect 量到的是缩过的框。
     const anchor=toggle.getBoundingClientRect(),width=menu.offsetWidth;
+    anchorPosition={left:anchor.left,top:anchor.top};
     if(side&&innerWidth>=640){
       menu.dataset.placement='right';
       menu.style.maxHeight=Math.max(0,innerHeight-32)+'px';
@@ -79,7 +91,10 @@ export function wireAnchoredMenu(
       menu.style.left=Math.max(16,Math.min(anchor.right+8,innerWidth-width-16))+'px';
       menu.style.top=Math.max(16,Math.min(anchor.top,innerHeight-menu.offsetHeight-16))+'px';return;
     }
-    const top=viewportTop(),under=innerHeight-8-anchor.bottom-8,over=anchor.top-8-top;
+    const top=Math.max(viewportTop(),viewTop+8),bottom=Math.max(top,viewTop+viewHeight-8);
+    const below=Math.min(bottom,Math.max(top,anchor.bottom+8));
+    const above=Math.min(bottom,Math.max(top,anchor.top-8));
+    const under=bottom-below,over=above-top;
     /* 下方放不下就改到上方；两侧都放不下时取宽的那一侧，并把菜单压到那一侧的高度，
        内容在菜单内滚。不压高度的话它会横跨触发钮盖住自己，点开之后连改的是哪一个
        名字都看不见。 */
@@ -89,12 +104,23 @@ export function wireAnchoredMenu(
     menu.dataset.placement=downward?'bottom':'top';
     menu.style.maxHeight=height+'px';
     const preferredLeft=align==='start'||menu.classList.contains('context-card')?anchor.left:anchor.right-width;
-    menu.style.left=Math.max(8,Math.min(preferredLeft,innerWidth-width-8))+'px';
-    menu.style.top=(downward?anchor.bottom+8:anchor.top-8-height)+'px'};
+    menu.style.left=Math.max(viewLeft+8,Math.min(preferredLeft,viewLeft+viewWidth-width-8))+'px';
+    menu.style.top=(downward?below:above-height)+'px'};
+  const stopPositioning=()=>{
+    window.removeEventListener('resize',position);
+    viewport?.removeEventListener('resize',position);
+    viewport?.removeEventListener('scroll',position);
+  };
   /* 触发钮被滚走了就关掉：菜单固定在视口里，锚点跟着内容跑，留着就悬在半空。
      菜单自己的滚动不算——它装不下时本来就要在内部滚，滚一下就关等于底下那几项
      根本够不着；别处那一排横滚也不算，判据见 `scrollMovesAnchor`。 */
-  const closeFromViewport=(event:Event)=>{if(scrollMovesAnchor(event,toggle))setOpen(false)};
+  const closeFromViewport=(event:Event)=>{
+    // 整页滚动直接收起；局部滚动核对锚点位置，避开菜单打开前已排队的事件。
+    if(!scrollMovesAnchor(event,toggle)||!anchorPosition)return;
+    const anchor=toggle.getBoundingClientRect();
+    if(event.target===document||event.target===window
+      ||Math.abs(anchor.left-anchorPosition.left)>.5||Math.abs(anchor.top-anchorPosition.top)>.5)setOpen(false);
+  };
   /* 带 popover 的菜单进顶层。`position:fixed` 只在没有被祖先接管时才相对视口：祖先上
      一个 transform、filter 或 backdrop-filter 就会成为它的包含块，算好的视口坐标于是
      整体偏移，还要被那个祖先的 overflow 裁掉。设置面板的卡片正是这种祖先——入场动画的
@@ -107,21 +133,23 @@ export function wireAnchoredMenu(
     if(disposed)return;
     if(next){
       if(openedMenu&&openedMenu.mount!==mount)openedMenu.setOpen(false);
-      open=true;presentMenu(menu);if(inTopLayer&&!menu.matches(':popover-open'))menu.showPopover();position();
+      open=true;presentMenu(menu);if(inTopLayer)openPopover(menu);position();
       window.addEventListener('resize',position);
+      viewport?.addEventListener('resize',position);
+      viewport?.addEventListener('scroll',position);
       window.addEventListener('scroll',closeFromViewport,{capture:true,passive:true});
     }else{
       open=false;
-      window.removeEventListener('resize',position);
+      stopPositioning();
       window.removeEventListener('scroll',closeFromViewport,true);
-      dismissMenu(menu,()=>{menu.style.left='';menu.style.top='';menu.style.maxHeight='';
-        if(inTopLayer&&menu.matches(':popover-open'))menu.hidePopover()});
+      dismissMenu(menu,()=>{menu.style.left='';menu.style.top='';menu.style.maxHeight='';if(viewport)menu.style.maxWidth='';
+        if(inTopLayer)closePopover(menu)});
     }
     toggle.setAttribute('aria-expanded',String(next));
     openedMenu=next?{mount,menu,toggle,setOpen}:(openedMenu&&openedMenu.mount===mount?null:openedMenu)};
   const click=(event:MouseEvent)=>{event.stopPropagation();setOpen(!open)};
   const keydown=(event:KeyboardEvent)=>{
-    if(event.key==='Escape'&&open){event.stopPropagation();setOpen(false);toggle.focus()}};
+    if(event.key==='Escape'&&open){event.preventDefault();event.stopPropagation();setOpen(false);toggle.focus()}};
   toggle.addEventListener('click',click);
   mount.addEventListener('keydown',keydown);
   const dispose=()=>{
@@ -129,12 +157,12 @@ export function wireAnchoredMenu(
     disposed=true;open=false;
     toggle.removeEventListener('click',click);
     mount.removeEventListener('keydown',keydown);
-    window.removeEventListener('resize',position);
+    stopPositioning();
     window.removeEventListener('scroll',closeFromViewport,true);
     if(openedMenu?.menu===menu)openedMenu=null;
     leavingMenus.delete(menu);menu.classList.remove('leaving');menu.hidden=true;
-    if(inTopLayer&&menu.matches(':popover-open'))menu.hidePopover();
-    menu.style.left='';menu.style.top='';menu.style.maxHeight='';
+    if(inTopLayer)closePopover(menu);
+    menu.style.left='';menu.style.top='';menu.style.maxHeight='';if(viewport)menu.style.maxWidth='';
     toggle.setAttribute('aria-expanded','false');
   };
   return {setOpen,isOpen:()=>open,dispose};

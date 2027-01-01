@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import distribution
+
 
 def _windows_reveal(path: Path) -> None:
     """用 Shell 原生接口打开父目录并选中文件。
@@ -59,6 +61,8 @@ def _windows_reveal(path: Path) -> None:
 
 def reveal_path(path: Path) -> bool:
     """在本机文件管理器中定位文件；不支持的平台返回 False。"""
+    if not distribution.desktop_host():
+        return False
     if os.name == "nt":
         _windows_reveal(path)
         return True

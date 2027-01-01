@@ -1,29 +1,49 @@
+import { LOCAL_CLIENT_MARKS } from './logos/local-client-marks';
 import { MEDIA_SOURCE_ICONS } from '@peach/legacy/ui';
-import { useState } from 'react';
 import { SourceMark } from '../settings/section';
+import { SiteMark } from './site-mark';
 
-function Cloud115Icon({ className }: { className?: string }) {
-  return <span className={className}><SourceMark mark={MEDIA_SOURCE_ICONS['115']} /></span>;
+function sourceLocation(source: string) {
+  return source.startsWith('clouddrive:') ? source.split(':')[1]! : source;
 }
-function PikPakIcon({ className }: { className?: string }) {
-  return <span className={className}><SourceMark mark={MEDIA_SOURCE_ICONS.pikpak} /></span>;
+const marks: Readonly<Record<string, string>> = { ...MEDIA_SOURCE_ICONS, ...LOCAL_CLIENT_MARKS };
+const sourceIcons = Object.fromEntries(Object.entries(marks).map(([source, mark]) => [source,
+  function ProviderIcon({ className }: { className?: string }) {
+    return <span className={className}><SourceMark mark={mark} /></span>;
+  },
+] as const));
+function CloudIcon({ className }: { className?: string }) {
+  return <span className={className}><SourceMark mark="database" /></span>;
 }
-export const PROVIDER_ICONS = { '115': Cloud115Icon, pikpak: PikPakIcon };
+export const providerIcon = (source: string) => sourceIcons[sourceLocation(source)] ?? CloudIcon;
 
-/** 站点标识经本站缓存读取。 */
+export function SiteIcon({ site }: { site: string }) {
+  return site === 'javdb' || site === 'dmm' ? <SiteMark source={site} />
+    : <SiteMark domain={site === 'missav' ? 'missav.com' : site} />;
+}
+
+/** 站点标识经本站缓存读取。javdb 与 dmm 是采集来源，用随应用提供的站标；文字放不下时截断，
+ *  不压到后面的外链图标上。 */
 export function SiteLabel({ site, label }: { site: string; label: string }) {
-  const [failed, setFailed] = useState(false);
-  const source = site === 'javdb' ? '/site-mark?source=javdb' : '/site-mark?domain=missav.com';
   return <span className="inline-flex min-w-0 items-center gap-1.5">
-    {failed ? <SourceMark mark="globe" /> : <img src={source} alt="" className="size-4 shrink-0 object-contain" onError={() => setFailed(true)} />}
-    <span>{label}</span>
+    <SiteIcon site={site} />
+    <span data-external-link-label="" className="min-w-0 truncate">{label}</span>
+  </span>;
+}
+
+/** 采集来源（`scraping_access.SOURCES` 的键）带站标的站名；取不到站标退回地球图标。 */
+export function ScrapeSourceLabel({ source, label }: { source: string; label: string }) {
+  return <span className="inline-flex min-w-0 items-center gap-1.5">
+    <SiteMark source={source} />
+    <span data-external-link-label="" className="min-w-0 truncate">{label}</span>
   </span>;
 }
 
 /** 网盘与本地来源共用已登记的标识。 */
 export function SourceLabel({ source, label }: { source: string; label: string }) {
+  const location = sourceLocation(source);
   return <span className="inline-flex min-w-0 items-center gap-1.5">
-    <SourceMark mark={MEDIA_SOURCE_ICONS[source] || (source === 'local' ? 'hard-drive' : 'database')} />
-    <span>{label}</span>
+    <SourceMark mark={marks[location] || 'database'} />
+    <span className="min-w-0 truncate">{label}</span>
   </span>;
 }

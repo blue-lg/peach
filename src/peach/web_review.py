@@ -10,20 +10,24 @@
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 import json
 import time
+from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 from urllib.parse import quote
 
 from .avatar_provider import install_entity_avatar
-from .catalog_rules import is_korean_mib_code, normalise_code_key
+from .catalog_rules import current_tags, is_korean_mib_code, normalise_code_key
+from .catalog_vocabulary import (COVER_FETCHED, LEGACY_WESTERN_IDENTITY_VERDICTS, WESTERN_IDENTITY_REVIEW_VERDICTS,
+                                 fetch_result, is_performer_marker)
 from .code_creators import collect
-from .entities import normalize_entity_name, resolve_entity, resolve_entity_id
+from .entities import memoized_resolution, resolve_entity, resolve_entity_id, upsert_asset_entity
 from .field_owners import (
     EXPECTED_REVISION_FIELD,
-    owner_label,
     owner_of,
+    owner_phrase,
     review_owner,
 )
 from .fsutil import atomic_write_bytes
@@ -35,23 +39,36 @@ from .metadata_auto_apply import (
     METADATA_FIELD_COLUMNS,
     REVIEW_APPLY_LIMIT,
     _apply_metadata_candidate,
+    _codes_matching,
+    _candidate_identifies_code,
     _entity_identity_key,
     _fold_genre_decisions,
     _landing_scope,
+    _is_automatic,
     _offers_another_stage_name,
     _only_mib_official,
     _parsed_candidates,
-    _performer_identity_keys,
+    pinned_asset_ids,
     _row_candidates,
     _split_multi,
     genres_still_pending,
+    VERIFY_REVIEW,
+    code_assets,
     metadata_decision_is_stale,
-    overwrite_requires_review,
     refresh_current_values,
+    verification_outcome,
 )
-from .metadata_policy import FALLBACK_SOURCES, SOURCE_SPECS, preferred_tag_source
+from .metadata_policy import (
+    CHAIN_OFFICIAL,
+    FALLBACK_SOURCES,
+    SOURCE_SPECS,
+    preferred_tag_source,
+    source_tier,
+)
 from .previews import logo_key
-from .review_csv import CANDIDATE_PREFIX, read_candidates
+from .review_csv import CANDIDATE_PREFIX, candidate_root_version, read_candidates
+from . import interface_text
+from .user_messages import UserValueError
 
 
 class ReviewContract(Protocol):
@@ -62,8 +79,9 @@ class ReviewContract(Protocol):
     avatar_root: Path
 
     def cache_bust(self) -> None: ...
+    def cached_until_changed(self, key: str, fn, *inputs, tables=()): ...
     def read_connection(self): ...
-    def has_cover(self, code: str) -> bool: ...
+    def cover_path(self, code: str) -> Path | None: ...
     def has_entity_image(self, kind: str, entity_id) -> bool: ...
     def entity_image_version(self, kind: str, entity_id) -> str: ...
     def write_transaction(self): ...
@@ -73,10 +91,22 @@ class ReviewContract(Protocol):
 LIVE_CATEGORIES = ("code_creators",)
 #: 复核页的类别全集。页面的 tab 次序由 `app.js` 的 `REVIEW_LABELS` 定，与这里无关。
 REVIEW_CATEGORIES = (*CANDIDATE_PREFIX, *LIVE_CATEGORIES)
+REVIEW_TABLES = ("asset", "asset_tag", "asset_entity", "entity", "entity_alias", "entity_redirect",
+                 "review_decision", "genre_decision")
 #: 复核卡片上那张脸属于哪种实体。页面按同一张表决定 `/entity-image` 的 kind
 #: （`app.js` 的 `ENTITY_REVIEW_CATEGORIES`），两边必须逐字一致：这边判成 creator、
 #: 页面按 performer 取图，就是标志说有图而请求照样 404。不在表里的类别没有这个位置。
 ENTITY_REVIEW_KINDS = {"creator_tags": "creator", "western_identity": "creator"}
+
+
+#: 西方身份候选 `verdict` 有译文的取值，显示文字是 `labels.webReview.westernVerdict.<取值>`。
+WESTERN_VERDICT_CODES = frozenset(LEGACY_WESTERN_IDENTITY_VERDICTS.values())
+
+
+def _western_verdict(row: dict) -> str:
+    """西方身份候选的 `verdict`，旧版中文取值先归一成英文 id。"""
+    verdict = str(row.get("verdict") or "")
+    return LEGACY_WESTERN_IDENTITY_VERDICTS.get(verdict, verdict)
 
 
 def _needs_review(category: str, row: dict) -> bool:
@@ -87,7 +117,7 @@ def _needs_review(category: str, row: dict) -> bool:
     宽的高清图不需要人确认，未取得和仍停在 800 低清基线的才需要。
     """
     if category == "western_identity":
-        return str(row.get("verdict") or "") in ("命中", "需人工确认")
+        return _western_verdict(row) in WESTERN_IDENTITY_REVIEW_VERDICTS
     if category == "studio_logos":
         # 无 handle、无落盘图片和与现有 Logo 完全相同都没有人工可判断项。
         # 只有新的/变化的确认来源，或明确标 needs_confirmation 的图片才进队列。
@@ -287,7 +317,7 @@ def _metadata_decision_in_force(decision: dict, row: dict, genre_decisions: dict
 
 def _code_creator_rows(connection) -> list[dict]:
     """番号目录被投影成创作者的队列，按 `peach.code_creators` 的判据现算。"""
-    rows = [dict(row) for row in collect(connection)]
+    rows = [dict(row) for row in collect(connection, with_parts=True)]
     for row in rows:
         row["item_key"] = str(row["entity_id"])
     return rows
@@ -308,6 +338,48 @@ def _queue_rows(contract: ReviewContract, category: str,
     return [row for row in rows if _needs_review(category, row)], source, skipped
 
 
+def _no_tags_left(row: dict, candidate: dict) -> bool:
+    """标签候选按现在的词表读完一个标签也不剩。"""
+    if str(row.get("field") or "").strip() != "tags":
+        return False
+    value = candidate.get("value")
+    return isinstance(value, list) and not current_tags(str(tag) for tag in value)
+
+
+def _empty_tags(row: dict, candidate: dict) -> bool:
+    """既没有可写的标签、也没有待收录 genre 的候选不摆出来。
+
+    还带着未收录 genre 的照常出卡：卡上的「收录」是这些 genre 唯一的入口（#486）。"""
+    return _no_tags_left(row, candidate) and not candidate.get("unmapped_genres")
+
+
+def _repin_file_rows(connection, rows: list[dict]) -> list[dict]:
+    """按文件出的行改挂到那个文件现在的编号；文件已不在库的行不摆出来（#486）。
+
+    永久删除后同一个文件被扫描重新登记，编号就换了。按路径对得上的改挂（`_pinned_asset_id`），
+    卡片上的「通过」与「打开原视频」都指向现在那一条；新编号自己已有同字段的行时，旧行让位。
+    对不上的那些不论点哪个都写不进账本，留在队列里只是一张点了就报错的卡。
+    """
+    keys = {row["item_key"] for row in rows}
+    pinned_rows = [row for row in rows
+                   if row.get("asset_path") and str(row.get("asset_id") or "").strip().isdigit()]
+    pins = dict(zip(map(id, pinned_rows), pinned_asset_ids(connection, pinned_rows)))
+    kept = []
+    for row in rows:
+        if id(row) not in pins:
+            kept.append(row)
+            continue
+        raw, pinned = str(row["asset_id"]).strip(), pins[id(row)]
+        if pinned is None:
+            continue
+        if pinned != int(raw):
+            if f"asset:{pinned}:{str(row.get('field') or '').strip()}" in keys:
+                continue
+            row["asset_id"] = str(pinned)
+        kept.append(row)
+    return kept
+
+
 def _metadata_queue_rows(connection, rows: list[dict],
                          decisions: dict) -> tuple[list[dict], dict[str, str | None]]:
     """元数据字段队列真正该摆在人面前的那些行，以及用到的 genre 决定。
@@ -315,19 +387,31 @@ def _metadata_queue_rows(connection, rows: list[dict],
     每一道都在回答同一个问题：这一行还有没有人能判、值得判的东西。
     """
     genre_decisions = load_genre_decisions(connection)
+    @cache
+    def identifies(code, source, provider_id, content_id, source_url):
+        return _candidate_identifies_code(code, dict(source=source, provider_id=provider_id,
+                                                    content_id=content_id, source_url=source_url))
+    def identifies_candidate(code, candidate):
+        return identifies(code, *(str(candidate.get(key) or '') for key in
+                                  ('source', 'provider_id', 'content_id', 'source_url')))
     for row in rows:
-        row["candidates"] = _row_candidates(row, genre_decisions)
+        # 折掉已收录的 genre 后一个标签也不剩的候选批不了（「标签候选为空」，#486），不摆出来。
+        row["candidates"] = [candidate for candidate in _row_candidates(
+                                 row, genre_decisions, identifies=identifies_candidate)
+                             if not _empty_tags(row, candidate)]
     # 候选全是错配时整行消失：剔完一条不剩，就没有可判的东西了。本来就没有候选
     # 的行照旧留着，它讲的是另一件事（这个番号问过、谁都没给值）。
     rows = [row for row in rows if row["candidates"] or not _parsed_candidates(row)]
+    rows = _repin_file_rows(connection, rows)
     refresh_current_values(connection, rows)
+    identity_key = cache(partial(_entity_identity_key, connection))
     # 和账本已有的值比一遍，只把真差异留在队列里。实测 43 条候选里 24 条
     # 没有任何新信息：17 条与当前值逐字相同、7 条标签只是顺序不同。
     # 例外是标签部分落库（ADR-0038）留下的行：认得出的标签已经写进账本，所以
     # 它对账本「没有新信息」，可留在页面上要判的本来也不是标签，是那几个谁都
     # 不认的词。按新信息剔掉它，那几个词就再没有出现的地方了。
     rows = [row for row in rows
-            if _metadata_row_adds_information(connection, row)
+            if _metadata_row_adds_information(connection, row, identity_key=identity_key)
             or genres_still_pending(genre_decisions, decisions.get(row["item_key"], {}))]
     # 韩国 MIB 的番号不适用 JAV 规则，`metadata_routes` 给它的链是空的。但候选件是
     # 历史产物，闸门只管以后不再生成，管不了已经落盘的那些：2026-09-04 实测队列里
@@ -336,18 +420,40 @@ def _metadata_queue_rows(connection, rows: list[dict],
     # MIB 官网（kmib）的候选是例外：那是这批番号自己的发行方。
     rows = [row for row in rows
             if not is_korean_mib_code(str(row.get("code") or "")) or _only_mib_official(row)]
-    overrides = {row['item_key'] for row in rows if overwrite_requires_review(connection, row)}
+    # 核查差异（ADR-0108）的去向只由 `verification_outcome` 定（ADR-0139）：要人判的
+    # 绕过下面几道过滤留在队列里，保留现值、并集与覆盖的那些不占队列——后两种由处理任务
+    # 落库，判据与这里是同一份。
+    assets = code_assets(connection, rows)
+    verified = {row['item_key']: outcome for row in rows
+                if (outcome := verification_outcome(connection, row, assets=assets)) is not None}
+    overrides = {key for key, outcome in verified.items() if outcome.kind == VERIFY_REVIEW}
     filtered = _drop_community_challenges_to_official(connection, rows)
     filtered = _drop_fallback_challenges(_drop_shop_side_dissent(filtered))
-    kept = {row['item_key'] for row in filtered} | overrides
+    # 社区源对 official 自动落库值的异议，连 NFO 核查的覆盖复核标记也不放行。
+    dismissed = _community_challenges_to_official_owner(connection, rows)
+    dismissed |= set(verified) - overrides
+    kept = ({row['item_key'] for row in filtered} | overrides) - dismissed
     return [row for row in rows if row['item_key'] in kept], genre_decisions
 
 
-def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], str | None, int]:
-    #: 用户对来源 genre 的决定。判「这一行还有没有词等着收录」要用它，而那一步在库
-    #: 连接关掉之后才跑，所以先取出来。
-    genre_decisions: dict[str, str | None] = {}
-    with contract.read_connection() as connection:
+def _attach_review_decisions(rows: list[dict], category: str, decisions: dict,
+                             genre_decisions: dict) -> None:
+    """保留候选顺序，并按当前证据投影仍有效的复核决定。"""
+    for position, row in enumerate(rows):
+        row['queue_order'] = position
+        decision = decisions.get(row["item_key"], {})
+        if category == "studio_logos" and row.get("content_state") == "changed":
+            # 同一厂牌的新图片仍需确认，不沿用旧图片的批准。
+            decision = {}
+        if category == "metadata_fields":
+            decision = _metadata_decision_in_force(decision, row, genre_decisions)
+        row["decision"] = decision.get("status", "pending")
+        row["decision_note"] = decision.get("note", "")
+
+
+def _read_review_members(contract: ReviewContract, category: str):
+    """精确筛选队列成员，不读取卡片图片、资产旁证或预览。"""
+    with contract.read_connection() as connection, memoized_resolution():
         rows, source, skipped = _queue_rows(contract, category, connection)
         decisions = {
             row["item_key"]: dict(row) for row in connection.execute(
@@ -355,6 +461,25 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
                 (category,),
             )
         }
+        genre_decisions = {}
+        if category == "metadata_fields":
+            rows, genre_decisions = _metadata_queue_rows(connection, rows, decisions)
+        _attach_review_decisions(rows, category, decisions, genre_decisions)
+    return rows, source, skipped
+
+
+def _review_members(contract: ReviewContract, category: str):
+    return contract.cached_until_changed(
+        'review-members:' + category, lambda: _read_review_members(contract, category),
+        str(contract.candidate_root), candidate_root_version(contract.candidate_root), tables=REVIEW_TABLES)
+
+
+def _review_rows(contract: ReviewContract, category: str, *, queue: str | None = 'pending') -> tuple[list[dict], str | None, int]:
+    # 计数和卡片共用精确成员；卡片附加字段只能改自己的副本。
+    members, source, skipped = _review_members(contract, category)
+    rows = deepcopy(_select_review_queue(members, queue))
+    has_cover = cache(lambda code: contract.cover_path(code) is not None)
+    with contract.read_connection() as connection:
         if category in {"creator_tags", "western_identity"}:
             names = [str(row.get("creator") or "").strip() for row in rows]
             previews = _creator_previews(connection, names, include_unpictured=category == "western_identity")
@@ -365,8 +490,6 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
                 name = str(row.get("creator") or "").strip()
                 row["preview_assets"] = previews.get(name, [])
                 row["entity_id"] = entities.get(name, row.get("entity_id", ""))
-        elif category == "metadata_fields":
-            rows, genre_decisions = _metadata_queue_rows(connection, rows, decisions)
         elif category == "performer_avatars":
             # 候选 CSV 里的 `current_name` 是抓取来源给的罗马音；账本早就有更好的
             # 规范名（`Alice Shaku` 的规范名是 `释爱丽丝`），罗马音本身也已经登记
@@ -374,14 +497,6 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
             _use_canonical_entity_names(connection, rows)
         _attach_review_asset_context(connection, rows)
     for row in rows:
-        decision = decisions.get(row["item_key"], {})
-        if category == "studio_logos" and row.get("content_state") == "changed":
-            # 同一厂牌上游头像变化是新的事实；旧批次 approved 不得把变化静默藏掉。
-            decision = {}
-        if category == "metadata_fields":
-            decision = _metadata_decision_in_force(decision, row, genre_decisions)
-        row["decision"] = decision.get("status", "pending")
-        row["decision_note"] = decision.get("note", "")
         row["preview_url"] = (row.get("resolved_url") or row.get("source_url")
                               or row.get("avatar_url") or row.get("portrait_url") or "")
         if category == "video_endcards":
@@ -392,12 +507,12 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
                 row["preview_url"] = (
                     f"/endcard-frame?id={asset_id}&name={quote(frame.name)}"
                 )
-        if category == "cover_sources" and row.get("result") == "取得":
+        if category == "cover_sources" and fetch_result(row.get("result")) == COVER_FETCHED:
             # 封面已经在本机，直接看落盘的那张，不要回源站再拉一次。
             row["preview_url"] = f"/cover?code={quote(str(row.get('code') or ''))}"
         asset_code = str(row.get("asset_code") or row.get("code") or "")
         if row.get("asset_id"):
-            if asset_code and contract.has_cover(asset_code):
+            if asset_code and has_cover(asset_code):
                 row["asset_preview_url"] = f"/cover?code={quote(asset_code)}"
             elif row.get("asset_has_snapshot"):
                 row["asset_preview_url"] = f"/poster?id={row['asset_id']}&c=4"
@@ -405,7 +520,7 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
                 row["asset_preview_url"] = ""
         for comparison in row.get("comparison_assets") or []:
             comparison_code = str(comparison.get("code") or "")
-            if comparison_code and contract.has_cover(comparison_code):
+            if comparison_code and has_cover(comparison_code):
                 comparison["preview_url"] = f"/cover?code={quote(comparison_code)}"
             elif comparison.get("snapshot_path"):
                 comparison["preview_url"] = f"/poster?id={comparison['id']}&c=4"
@@ -413,7 +528,7 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
                 comparison["preview_url"] = ""
             comparison.pop("snapshot_path", None)
         if not row.get("reason"):
-            row["reason"] = _review_evidence(category, row)
+            row.update(_evidence_fields(category, row))
     # 卡片左边那张脸和别处的圆头像同一条链，只是这里没有代表作可退：装了实体图才
     # 出 `<img>`，否则就是首字母垫底，不再靠 404 把图摘掉。判定读的是目录索引，
     # 所以放在库连接之外。
@@ -425,7 +540,7 @@ def _review_rows(contract: ReviewContract, category: str) -> tuple[list[dict], s
             #: 取景与索引页、资料页同一份 sidecar、同一个换算。这张脸是复核时认人的
             #: 唯一线索，几何居中把脑袋裁掉就等于没有这一格。
             row["avatar_focus"] = contract.avatar_focus(face_kind, row.get("entity_id"))
-    return _pending_first(rows), source, skipped
+    return rows, source, skipped
 
 
 #: 元数据里的多值字段用顿号分隔；比较时按集合而不是按字符串。
@@ -436,7 +551,7 @@ MULTI_VALUE_FIELDS = {"performers", "tags"}
 ENTITY_BACKED_FIELDS = {"studio", "series"}
 
 
-def _metadata_row_adds_information(connection, row: dict) -> bool:
+def _metadata_row_adds_information(connection, row: dict, *, identity_key=None) -> bool:
     """这一行候选相对账本现值有没有新东西；没有就不该占复核队列。
 
     复核的成本是人的注意力：把「和现在一模一样」的行混在里面，真正要判的那些
@@ -447,6 +562,12 @@ def _metadata_row_adds_information(connection, row: dict) -> bool:
         return True                      # 补空值总是有信息，例如发行日期
     field = str(row.get("field") or "").strip()
     candidates = row.get("candidates") or []
+    identity_key = identity_key or partial(_entity_identity_key, connection)
+
+    def performer_keys(value):
+        return frozenset(key for name in _split_multi(value)
+                         for key in identity_key('performer', name))
+
     if not candidates:
         return False
     if field in MULTI_VALUE_FIELDS:
@@ -455,11 +576,9 @@ def _metadata_row_adds_information(connection, row: dict) -> bool:
             # libredmm 与 mgstage 给的是 `桜井奈々 28歳 某企業広報担当` 和
             # `佐倉井さん 28歳 某企業広報担当`——那是这部片给她起的称呼，不是她本人的
             # 艺名。两者不在同一层，不构成分歧（用户 2026-09-16 定「取主艺名」）。
-            current_key = _performer_identity_keys(connection, _split_multi(current))
+            current_key = performer_keys(current)
             return any(
-                _performer_identity_keys(
-                    connection, _split_multi(str(c.get("display_value") or ""))
-                ) != current_key
+                performer_keys(str(c.get("display_value") or "")) != current_key
                 for c in candidates
                 if _offers_another_stage_name(c)
             )
@@ -472,11 +591,9 @@ def _metadata_row_adds_information(connection, row: dict) -> bool:
         # 同一家厂牌在三处各有写法：账本存规范名 `Prestige`，javbus 给日文名
         # `プレステージプレミアム(PRESTIGEPREMIUM)`，libredmm 给日英并写的那一串。
         # 三者都指向同一条实体，按字符串比就成了要人判的「冲突」。
-        current_key = _entity_identity_key(connection, field, current)
+        current_key = identity_key(field, current)
         return any(
-            _entity_identity_key(
-                connection, field, str(c.get("display_value") or "").strip()
-            ) != current_key
+            identity_key(field, str(c.get("display_value") or "").strip()) != current_key
             for c in candidates
         )
     return any(str(c.get("display_value") or "").strip() != current for c in candidates)
@@ -536,6 +653,47 @@ def _drop_community_challenges_to_official(connection, rows: list[dict]) -> list
         )
 
     return [row for row in rows if keep(row)]
+
+
+def _official_owner(owner: str) -> bool:
+    """归属串是不是 official 来源的自动落库：`auto:<来源>` 且来源在链上属 official 档。"""
+    kind, _, source = str(owner or "").partition(":")
+    return kind == "auto" and bool(source) and source_tier(source) == CHAIN_OFFICIAL
+
+
+def _community_challenges_to_official_owner(connection, rows: list[dict]) -> set[str]:
+    """只有社区源异议、而现值由 official 源自动写入的行，不占复核队列。
+
+    `_drop_community_challenges_to_official` 只认 `review_decision` note 里记下的取值，
+    NFO 核查（ADR-0108）标了 `requires_review` 的行会经 `overrides` 绕过它。本函数认
+    `asset.field_owners`：目标资产的这一格全部归 `auto:<official 来源>`，候选全部来自
+    official 之下的来源（javdb、avbase、javbus……），就按 `SOURCE_SPECS` 的信任次序视为
+    已定，不交给人。只读判断，不写 `review_decision`。归属为 user/review/空、
+    没有字段归属的多值字段（出演者、标签）、或任一候选是 official/本地 NFO 的，仍进队列。
+    """
+    dismissed: set[str] = set()
+    for row in rows:
+        field = str(row.get("field") or "").strip()
+        column = METADATA_FIELD_COLUMNS.get(field)
+        if not column or not str(row.get("current_value") or "").strip():
+            continue
+        sources = {str(c.get("source") or "").strip() for c in row.get("candidates") or []}
+        if not sources or any(source_tier(source) <= CHAIN_OFFICIAL for source in sources):
+            continue
+        asset_id = str(row.get("asset_id") or "").strip()
+        if row.get("asset_path") and asset_id.isdigit():
+            found = connection.execute(
+                "SELECT id,field_owners FROM asset WHERE id=?", (int(asset_id),)).fetchall()
+        else:
+            code = str(row.get("code") or "").strip()
+            found = _codes_matching(connection, [code, str(row.get("query") or code)],
+                                    "id,code,field_owners") if code else []
+        if not found:
+            continue
+        if all(_official_owner(owner_of(asset["field_owners"], column)) for asset in found):
+            dismissed.add(str(row.get("item_key") or ""))
+    dismissed.discard("")
+    return dismissed
 
 
 #: MGS 是转售店。同一部片它的商品页跟片商自己那份有三处系统性差异：标题尾巴上缀着
@@ -604,70 +762,135 @@ def _use_canonical_entity_names(connection, rows: list[dict]) -> None:
             row["current_name"] = name
 
 
-def _pending_first(rows: list[dict]) -> list[dict]:
-    """判过的不再占复核队列。
-
-    队列由服务端定义，前端只负责画。原样返回全部候选、只给每行挂一个 `decision`，
-    靠前端在本地把判过的行 splice 掉的话，「点通过」当场消失、一刷新全回来
-    （厂牌 logo 上最明显）。
-
-    `approved` / `rejected` 是终局，直接移出；`跳过` 按字面意思是「稍后再看」，
-    留在队列里但排到最后，否则一次跳过就等于永久隐藏，而界面上没有任何入口
-    能把它找回来。
-    """
-    return sorted(
-        (row for row in rows if row.get("decision") not in ("approved", "rejected")),
-        key=lambda row: row.get("decision") == "skipped",
-    )
+def _review_queue(row: dict) -> str | None:
+    """人工待处理、稍后与忽略分别计数；自动否决不占人工忽略队列。"""
+    status = row.get('decision', 'pending')
+    if status == 'pending':
+        return 'pending'
+    if status == 'skipped':
+        return 'later'
+    if status == 'rejected' and not _is_automatic({'note': row.get('decision_note', '')}):
+        return 'ignored'
+    return None
 
 
-def _review_evidence(category: str, row: dict) -> str:
-    """给本身没有 reason 列的候选拼一句可判断的证据，别让复核页只剩一个名字。"""
-    if category == "metadata_fields":
-        current = str(row.get("current_value") or "").strip() or "尚无"
-        target = '匹配资产' if row.get('asset_path') else '同番号资产'
-        owner = owner_label(str(row.get("current_owner") or ""))
-        return (f"当前值：{current}"
-                + (f"（{owner}）" if owner else "")
-                + f"；{row.get('videos') or 0} 个{target}；"
-                f"{len(row.get('candidates') or [])} 个资料来源")
+def _select_review_queue(rows: list[dict], queue: str | None) -> list[dict]:
+    return [row for row in rows if (state := _review_queue(row)) is not None
+            and (queue is None or state == queue)]
+
+
+def _said(code: str, **params) -> dict:
+    return {"code": code, "params": params}
+
+
+#: 证据句里几段之间的连接。
+EVIDENCE_SEPARATOR = "labels.webReview.separator"
+
+
+def _joined(items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for item in items:
+        if out:
+            out.append(_said(EVIDENCE_SEPARATOR))
+        out.append(item)
+    return out
+
+
+def _evidence_text(parts: list[dict]) -> str:
+    """证据段落按 zh-CN 拼成的原句。段落是 `{"code", "params"}`，来源原文是 `{"text"}`；
+    参数里的列表按 `outcome.listComma` 连起来。"""
+    comma = interface_text.text("server:outcome.listComma")
+
+    def value(item):
+        return comma.join(map(str, item)) if isinstance(item, list) else item
+    return "".join(part["text"] if "text" in part else interface_text.text(
+        f"server:{part['code']}", {key: value(item) for key, item in part["params"].items()}) for part in parts)
+
+
+def _metadata_evidence(row: dict) -> list[dict]:
+    """字段候选：现值（及谁写的）、对得上几个文件、几个资料来源。"""
+    current = str(row.get("current_value") or "").strip()
+    owner = owner_phrase(str(row.get("current_owner") or ""))
+    if current:
+        head = (_said("labels.webReview.currentValueOwned", value=current, owner=owner) if owner
+                else _said("labels.webReview.currentValue", value=current))
+    else:
+        head = (_said("labels.webReview.currentNoneOwned", owner=owner) if owner
+                else _said("labels.webReview.currentNone"))
+    assets = "labels.webReview.matchedAssets" if row.get("asset_path") else "labels.webReview.sameCodeAssets"
+    return _joined([head, _said(assets, count=row.get("videos") or 0),
+                    _said("labels.webReview.metadataSources", count=len(row.get("candidates") or []))])
+
+
+def _fc2_marking_evidence(row: dict) -> list[dict]:
+    """FC2 标记：合集说明，或评论票数、等同番号与卖家。"""
+    if row.get("is_collection"):
+        return [_said("labels.webReview.fc2Collection", count=row.get("collection_parts", ""))]
+    bits = []
+    if row.get("performer_votes"):
+        # 票数就是「几条独立评论这么说」，是这批候选唯一的置信度信号。
+        bits.append(_said("labels.webReview.commentVotes", votes=row.get("performer_votes")))
+    if row.get("equivalents"):
+        bits.append(_said("labels.webReview.equivalents", codes=row.get("equivalents")))
+    if row.get("writer"):
+        bits.append(_said("labels.webReview.seller", seller=row.get("writer")))
+    return _joined(bits)
+
+
+def _fc2_similarity_evidence(row: dict) -> list[dict]:
+    """FC2 相似：证据种类、时长与体积差、共同演员，再接候选表里的提醒原文。"""
+    kinds = str(row.get("evidence_kinds") or "").split()
+    detail = [_said("labels.webReview.evidenceKinds", kinds=kinds) if kinds
+              else _said("labels.webReview.evidenceInsufficient")]
+    if row.get("duration_delta_seconds") != "":
+        detail.append(_said("labels.webReview.durationDelta", seconds=row.get("duration_delta_seconds")))
+    if row.get("size_delta_percent") != "":
+        detail.append(_said("labels.webReview.sizeDelta", percent=row.get("size_delta_percent")))
+    if row.get("shared_performers"):
+        detail.append(_said("labels.webReview.sharedPerformers", names=row.get("shared_performers")))
+    if row.get("warnings"):
+        # 候选表里写好的提醒是来源原文，原样接上。
+        detail.append({"text": str(row.get("warnings"))})
+    return _joined(detail)
+
+
+def _review_evidence(category: str, row: dict) -> list[dict]:
+    """给本身没有 reason 列的候选拼一句可判断的证据（段落），别让复核页只剩一个名字。"""
     if category == "western_identity":
-        overlap = row.get("token_overlap") or "0"
         variant = row.get("matched_variant") or ""
-        spelling = f"（写法 {variant}）" if variant and variant != row.get("creator") else ""
-        return (f"{row.get('verdict', '')} → {row.get('babepedia_name', '')}"
-                f"{spelling}；词元重合 {overlap}；{row.get('videos', '')} 部作品")
+        verdict = _western_verdict(row)
+        # 已知取值按界面语言显示；认不出的取值照原文接上。
+        match = {"verdict": _said(f"labels.webReview.westernVerdict.{verdict}")
+                 if verdict in WESTERN_VERDICT_CODES else verdict, "name": row.get("babepedia_name", "")}
+        return _joined([
+            _said("labels.webReview.westernMatchSpelling", **match, variant=variant)
+            if variant and variant != row.get("creator") else _said("labels.webReview.westernMatch", **match),
+            _said("labels.webReview.tokenOverlap", overlap=row.get("token_overlap") or "0"),
+            _said("labels.webReview.videos", count=row.get("videos", ""))])
     if category == "cover_sources":
-        if row.get("result") != "取得":
-            return f"未取得：{row.get('note') or '所有渠道都没有候选'}"
-        return (f"{row.get('source', '')} · {row.get('width', '')}×{row.get('height', '')}"
-                f" · {row.get('kb', '')} KB")
-    if category == "fc2_markings":
-        if row.get("is_collection"):
-            return (f"合集，{row.get('collection_parts', '')} 个分片各自独立；"
-                    f"封面不下发，分片回落到自己的缩略图")
-        bits = []
-        if row.get("performer_votes"):
-            # 票数就是「几条独立评论这么说」，是这批候选唯一的置信度信号。
-            bits.append(f"评论标记 {row.get('performer_votes')}")
-        if row.get("equivalents"):
-            bits.append(f"等同于 {row.get('equivalents')}")
-        if row.get("writer"):
-            bits.append(f"卖家 {row.get('writer')}")
-        return "；".join(bits)
-    if category == "fc2_similarity":
-        kinds = str(row.get("evidence_kinds") or "").replace(" ", "、")
-        detail = [f"证据 {kinds}" if kinds else "所选资料缺少足够依据"]
-        if row.get("duration_delta_seconds") != "":
-            detail.append(f"时长差 {row.get('duration_delta_seconds')} 秒")
-        if row.get("size_delta_percent") != "":
-            detail.append(f"体积差 {row.get('size_delta_percent')}%")
-        if row.get("shared_performers"):
-            detail.append(f"共同演员 {row.get('shared_performers')}")
-        if row.get("warnings"):
-            detail.append(str(row.get("warnings")))
-        return "；".join(detail)
-    return ""
+        if fetch_result(row.get("result")) != COVER_FETCHED:
+            return [_said("labels.webReview.coverUnfetched", reason=row["note"]) if row.get("note")
+                    else _said("labels.webReview.coverNoCandidates")]
+        return [{"text": f"{row.get('source', '')} · {row.get('width', '')}×{row.get('height', '')}"
+                         f" · {row.get('kb', '')} KB"}]
+    builder = {"metadata_fields": _metadata_evidence, "fc2_markings": _fc2_marking_evidence,
+               "fc2_similarity": _fc2_similarity_evidence}.get(category)
+    return builder(row) if builder else []
+
+
+def _evidence_fields(category: str, row: dict) -> dict:
+    """`reason` 是 zh-CN 原文；`reason_parts` 每段一个 code（来源原文是 `text`），界面逐段取译文。"""
+    parts = _review_evidence(category, row)
+    return {"reason": _evidence_text(parts), **({"reason_parts": parts} if parts else {})}
+
+
+def q_review_counts(contract: ReviewContract):
+    """入口读数沿用完整队列的成员判据，省去卡片资料投影。"""
+    counts, sources, skipped = {}, {}, {}
+    for category in REVIEW_CATEGORIES:
+        rows, sources[category], skipped[category] = _review_members(contract, category)
+        counts[category] = len(_select_review_queue(rows, 'pending'))
+    return dict(counts=counts, sources=sources, skipped_rows=skipped)
 
 
 def q_review(contract: ReviewContract):
@@ -676,18 +899,26 @@ def q_review(contract: ReviewContract):
     九宫格没抽出来是机械状态，没有可批准或否决的东西，和 `cover_sources` 的未取得同一条
     理由不进队列；重抽归 `scripts/sheets.py`，缺多少由 `peach status` 的加工进度报。
     """
-    sections, sources, skipped = {}, {}, {}
+    groups = {key: {} for key in ('pending', 'later', 'ignored')}
+    sources, skipped = {}, {}
     for category in REVIEW_CATEGORIES:
-        rows, source, dropped = _review_rows(contract, category)
-        sections[category] = rows
+        rows, source, dropped = _review_rows(contract, category, queue=None)
+        for row in rows:
+            # 页面使用折叠后的 candidates；CSV 原文留在磁盘，批准仍从原文件核验。
+            row.pop('candidates_json', None)
+        for key, sections in groups.items():
+            sections[category] = _select_review_queue(rows, key)
         sources[category] = source
         skipped[category] = dropped
     # 候选文件缺失和主键缺失都要说出来。静默的空列表会被读成「没有待复核项」。
     # `genre_tags` 是收录 genre 时的候选词表。给的是静态表已经投影到的那百来个内容标签，
     # 不是账本里全部 5508 个标签实体：后者大半来自文件名，拿它当建议只会把噪声接着抄下去。
-    return {"sections": sections, "sources": sources, "skipped_rows": skipped,
+    snapshots = {key: {'sections': sections,
+                       'counts': {category: len(rows) for category, rows in sections.items()}}
+                 for key, sections in groups.items()}
+    return {**snapshots['pending'], "sources": sources, "skipped_rows": skipped,
             "genre_tags": sorted(set(CONTENT_GENRES.values())),
-            "counts": {key: len(value) for key, value in sections.items()}}
+            "queues": {key: snapshots[key] for key in ('later', 'ignored')}}
 
 
 def _selected_metadata_candidate(contract: ReviewContract, item_key: str, candidate_key: str) -> tuple[dict, dict]:
@@ -695,18 +926,18 @@ def _selected_metadata_candidate(contract: ReviewContract, item_key: str, candid
               for row in read_candidates("metadata_fields", contract.candidate_root)[0]}
     group = groups.get(item_key)
     if group is None:
-        raise ValueError("所选字段资料不在当前批次，无法批准")
+        raise UserValueError("api.review.fieldNotInBatch")
     if str(group.get("status") or "").strip() != "candidate":
-        raise ValueError("只有待确认的资料字段可以批准")
+        raise UserValueError("api.review.fieldNotPending")
     try:
         candidates = json.loads(str(group.get("candidates_json") or "[]"))
     except (TypeError, ValueError) as exc:
-        raise ValueError("待确认资料的 JSON 格式无效") from exc
+        raise UserValueError("api.review.candidateJsonInvalid") from exc
     selected = next((candidate for candidate in candidates
                      if isinstance(candidate, dict)
                      and str(candidate.get("candidate_key") or "") == candidate_key), None)
     if selected is None:
-        raise ValueError("所选来源的资料不在当前待确认列表中")
+        raise UserValueError("api.review.sourceNotPending")
     return group, selected
 
 
@@ -727,12 +958,12 @@ studio_logo_key = logo_key
 #: 表现就是「点通过、什么也没发生」——`creator_tags` 和 `studio_logos` 各犯过一次，
 #: `performer_avatars` 是第三次。`test_every_approvable_category_can_land` 守住这条。
 DECISION_ONLY_CATEGORIES = {
-    "western_identity": "身份判断落在 entity 上，由专门的合并流程写，不在复核这一步",
-    "code_creators": "番号与创作者的绑定由 metadata_fields 那条路写",
-    "cover_sources": "封面已在 /cover 缓存里，复核只是确认取得与否",
-    "fc2_markings": "只记录识别依据，不修改影片资料",
-    "fc2_similarity": "提供不同番号之间的对应线索，合并需另行确认",
-    "video_endcards": "只登记首尾帧证据，不改资产",
+    "western_identity": "identity lands on the entity through the dedicated merge flow, not in review",
+    "code_creators": "code-to-creator bindings are written by the metadata_fields path",
+    "cover_sources": "the cover is already in the /cover cache; review only confirms whether it was found",
+    "fc2_markings": "records the identifying evidence only; video metadata is not changed",
+    "fc2_similarity": "links between different codes only; merging needs a separate confirmation",
+    "video_endcards": "records first and last frame evidence only; assets are not changed",
 }
 
 
@@ -758,20 +989,20 @@ def _install_performer_avatar(contract: ReviewContract, entity_id: str) -> int:
             for row in read_candidates("performer_avatars", contract.candidate_root)[0]}
     candidate = rows.get(str(entity_id))
     if candidate is None:
-        raise ValueError("所选资料不在当前批次，无法批准")
+        raise UserValueError("api.review.itemNotInBatch")
     if str(candidate.get("verdict") or "").strip() != "ok":
-        raise ValueError("只有通过图片质量检查的备选图片可以使用")
+        raise UserValueError("api.review.imageNotPassed")
     digest = str(candidate.get("sha256") or "").strip().lower()
     if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-        raise ValueError("所选图片缺少有效的 SHA-256 校验值")
+        raise UserValueError("api.review.imageChecksumMissing")
     objects_root = contract.candidate_root / "provider-cache" / "performer-avatars"
     source = next((item for item in objects_root.glob(f"*/objects/{digest}.*")
                    if item.is_file()), None)
     if source is None:
-        raise ValueError(f"所选图片不在本机缓存：{digest[:12]}")
+        raise UserValueError("api.review.imageNotCached", {"digest": digest[:12]})
     body = source.read_bytes()
     if hashlib.sha256(body).hexdigest() != digest:
-        raise ValueError("图片内容与待确认记录不一致，无法使用")
+        raise UserValueError("api.review.imageContentMismatch")
     content_type = str(candidate.get("mime_type") or "").strip() or "image/jpeg"
     with contract.read_connection() as connection:
         # 候选出来之后实体并入了别人：图装到现在那一条名下，不写成没人读的孤立文件。
@@ -809,20 +1040,20 @@ def _install_studio_logo(contract: ReviewContract, studio: str) -> int:
             for row in read_candidates("studio_logos", contract.candidate_root)[0]}
     candidate = rows.get(studio)
     if candidate is None:
-        raise ValueError("所选资料不在当前批次，无法批准")
+        raise UserValueError("api.review.itemNotInBatch")
     saved = str(candidate.get("saved") or "").strip()
     if not saved:
-        raise ValueError("所选资料中没有可用的本机图片，无法使用")
+        raise UserValueError("api.review.noLocalImage")
     source = contract.candidate_root / "studio-logos" / PurePosixPath(
         saved.replace("\\", "/")).name
     if not source.is_file():
-        raise ValueError(f"所选图片未保存在本机：{source.name}")
+        raise UserValueError("api.review.imageNotSaved", {"name": source.name})
     key = studio_logo_key(studio)
     if not key:
-        raise ValueError("厂牌名无法生成存盘文件名")
+        raise UserValueError("api.review.labelFileNameInvalid")
     content_type = LOGO_CONTENT_TYPES.get(source.suffix.lower())
     if content_type is None:
-        raise ValueError(f"不支持的图片格式：{source.suffix}")
+        raise UserValueError("api.review.imageFormatUnsupported", {"suffix": source.suffix})
     contract.logo_root.mkdir(parents=True, exist_ok=True)
     destination = contract.logo_root / f"{key}.img"
     # 原子替换：中途失败不会留下半张图被 `/logo` 读到。
@@ -848,7 +1079,8 @@ def _approve_metadata_with_receipt(connection, group, candidate, now, note, expe
     marks = ",".join("?" * len(asset_ids))
     before = {str(row["id"]): int(row["mutation_revision"]) for row in connection.execute(
         f"SELECT id,mutation_revision FROM asset WHERE id IN ({marks})", asset_ids)}
-    applied = _apply_metadata_candidate(
+    # 只剩待收录 genre 的标签卡：没有可写的标签，「通过」就是结案，不报「标签候选为空」（#486）。
+    applied = 0 if _no_tags_left(group, candidate) else _apply_metadata_candidate(
         connection, group, candidate, now, review_owner(str(candidate.get("source") or "")),
         expected_revision=expected_revision)
     revisions = {
@@ -866,6 +1098,28 @@ def _approve_metadata_with_receipt(connection, group, candidate, now, note, expe
     return applied, revisions
 
 
+def _restore_review_decision(contract: ReviewContract, category: str, item_key: str, now: str) -> dict:
+    with contract.write_transaction() as connection:
+        prior = connection.execute(
+            'SELECT status,note FROM review_decision WHERE category=? AND item_key=?',
+            (category, item_key)).fetchone()
+        if prior is None or prior[0] not in {'skipped', 'rejected'} or _is_automatic({'note': prior[1]}):
+            raise UserValueError('api.review.restoreNotAllowed')
+        rows, _source, _dropped = _queue_rows(contract, category, connection)
+        if item_key not in {row['item_key'] for row in rows}:
+            raise UserValueError('api.review.restoreItemGone')
+        connection.execute(
+            'INSERT INTO review_decision_history'
+            '(category,item_key,status,reviewer,note,decided_at,restored_at) '
+            'SELECT category,item_key,status,reviewer,note,updated_at,? '
+            'FROM review_decision WHERE category=? AND item_key=?', (now, category, item_key))
+        connection.execute('DELETE FROM review_decision WHERE category=? AND item_key=?',
+                           (category, item_key))
+    contract.cache_bust()
+    return {'ok': True, 'category': category, 'item_key': item_key,
+            'status': 'pending', 'applied_assets': 0}
+
+
 def w_review_decision(contract: ReviewContract, body):
     category = str(body.get("category", "")).strip()
     item_key = str(body.get("item_key", "")).strip()
@@ -878,9 +1132,11 @@ def w_review_decision(contract: ReviewContract, body):
         "fc2_similarity", "video_endcards",
     }:
         raise ValueError("invalid review category")
-    if not item_key or status not in {"approved", "rejected", "skipped"}:
+    if not item_key or status not in {"approved", "rejected", "skipped", "restore"}:
         raise ValueError("invalid review decision")
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if status == 'restore':
+        return _restore_review_decision(contract, category, item_key, now)
     note = str(body.get("note", "")).strip()[:2000]
     # 乐观并发是可选的：带上就按它验，不带就按「我是唯一写者」处理。前端只在候选钉死
     # 一条资产（`asset_path`）时带，按番号命中多条的那种组没有单一 revision 可报。
@@ -888,7 +1144,7 @@ def w_review_decision(contract: ReviewContract, body):
     try:
         expected_revision = None if raw_revision in (None, "") else int(raw_revision)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{EXPECTED_REVISION_FIELD} 必须是整数") from exc
+        raise UserValueError("api.review.revisionNotInteger", {"field": EXPECTED_REVISION_FIELD}) from exc
     asset_revisions = {}
     with contract.write_transaction() as connection:
         connection.execute(
@@ -897,88 +1153,78 @@ def w_review_decision(contract: ReviewContract, body):
             (category, item_key, status, note, now),
         )
         applied = 0
-        if category == "metadata_fields" and status == "approved":
-            candidate_key = str(body.get("candidate_key") or "").strip()
-            if not candidate_key:
-                raise ValueError("批准资料字段时，请先选择要采用的来源")
-            group, candidate = _selected_metadata_candidate(contract, item_key, candidate_key)
-            applied, asset_revisions = _approve_metadata_with_receipt(
-                connection, group, candidate, now, note, expected_revision)
-        elif category == "creator_tags" and status == "approved":
-            # 权威值只能来自候选文件本身。直接采信请求体的话，「批准候选 X」
-            # 可以写入与 X 无关的创作者和标签，而 review_decision 里留痕仍写着 X 通过。
-            candidates = {row["item_key"]: row
-                          for row in read_candidates(category, contract.candidate_root)[0]}
-            candidate = candidates.get(item_key)
-            if candidate is None:
-                raise ValueError("所选资料不在当前批次，无法批准")
-            if str(candidate.get("status") or "").strip() != "candidate":
-                raise ValueError("只有 candidate 状态的复核项可以批准")
-            creator = str(candidate.get("creator") or "").strip()
-            tags = [tag.strip() for tag in str(candidate.get("tags") or "").split("|") if tag.strip()]
-            claimed_creator = str(body.get("creator", "")).strip()
-            claimed_tags = [tag.strip() for tag in str(body.get("tags", "")).split("|") if tag.strip()]
-            if (claimed_creator and claimed_creator != creator) or (claimed_tags and claimed_tags != tags):
-                raise ValueError("提交内容与所选资料不一致，未保存")
-            if not creator or not tags:
-                raise ValueError("approved creator review requires creator and tags")
-            entity = resolve_entity(connection, "creator", creator)
-            if not entity:
-                raise ValueError("creator entity not found")
-            assets = connection.execute(
-                "SELECT DISTINCT ae.asset_id FROM asset_entity ae JOIN asset a ON a.id=ae.asset_id "
-                "WHERE ae.entity_id=? AND ae.role='creator' AND a.medium='video' AND a.disposal IS NULL",
-                (entity["id"],),
-            ).fetchall()
-            selected_ids = {int(value) for value in body.get("selected_ids") or []}
-            available_ids = {asset["asset_id"] for asset in assets}
-            if selected_ids:
-                if not selected_ids <= available_ids:
-                    raise ValueError("selected assets are outside the reviewed creator")
-                asset_ids = sorted(selected_ids)
-            else:
-                # 没有勾选就是「整条候选通过」。这里什么都不写却照样把决定记成
-                # approved 的话，留痕说通过、实际没写是最糟的组合。
-                asset_ids = sorted(available_ids)
-                if len(asset_ids) > REVIEW_APPLY_LIMIT:
-                    raise ValueError(
-                        f"该创作者有 {len(asset_ids)} 条作品，超过单次批准上限 "
-                        f"{REVIEW_APPLY_LIMIT}，请在页面上显式勾选后再通过"
+        if status == "approved":
+            if category == "metadata_fields":
+                candidate_key = str(body.get("candidate_key") or "").strip()
+                if not candidate_key:
+                    raise UserValueError("api.review.sourceRequired")
+                group, candidate = _selected_metadata_candidate(contract, item_key, candidate_key)
+                applied, asset_revisions = _approve_metadata_with_receipt(
+                    connection, group, candidate, now, note, expected_revision)
+            elif category == "creator_tags":
+                # 权威值只能来自候选文件本身。直接采信请求体的话，「批准候选 X」
+                # 可以写入与 X 无关的创作者和标签，而 review_decision 里留痕仍写着 X 通过。
+                candidates = {row["item_key"]: row
+                              for row in read_candidates(category, contract.candidate_root)[0]}
+                candidate = candidates.get(item_key)
+                if candidate is None:
+                    raise UserValueError("api.review.itemNotInBatch")
+                if str(candidate.get("status") or "").strip() != "candidate":
+                    raise UserValueError("api.review.itemNotCandidate")
+                creator = str(candidate.get("creator") or "").strip()
+                tags = [tag.strip() for tag in str(candidate.get("tags") or "").split("|") if tag.strip()]
+                claimed_creator = str(body.get("creator", "")).strip()
+                claimed_tags = [tag.strip() for tag in str(body.get("tags", "")).split("|") if tag.strip()]
+                if (claimed_creator and claimed_creator != creator) or (claimed_tags and claimed_tags != tags):
+                    raise UserValueError("api.review.submissionMismatch")
+                tags = current_tags(tags)
+                if not creator or not tags:
+                    raise ValueError("approved creator review requires creator and tags")
+                entity = resolve_entity(connection, "creator", creator)
+                if not entity:
+                    raise ValueError("creator entity not found")
+                assets = connection.execute(
+                    "SELECT DISTINCT ae.asset_id FROM asset_entity ae JOIN asset a ON a.id=ae.asset_id "
+                    "WHERE ae.entity_id=? AND ae.role='creator' AND a.medium='video' AND a.disposal IS NULL",
+                    (entity["id"],),
+                ).fetchall()
+                selected_ids = {int(value) for value in body.get("selected_ids") or []}
+                available_ids = {asset["asset_id"] for asset in assets}
+                if selected_ids:
+                    if not selected_ids <= available_ids:
+                        raise ValueError("selected assets are outside the reviewed creator")
+                    asset_ids = sorted(selected_ids)
+                else:
+                    # 没有勾选就是「整条候选通过」。这里什么都不写却照样把决定记成
+                    # approved 的话，留痕说通过、实际没写是最糟的组合。
+                    asset_ids = sorted(available_ids)
+                    if len(asset_ids) > REVIEW_APPLY_LIMIT:
+                        raise UserValueError("api.review.creatorOverApproveLimit",
+                                             {"count": len(asset_ids), "limit": REVIEW_APPLY_LIMIT})
+                payload = json.dumps({"review_item": item_key}, ensure_ascii=False)
+                for tag in tags:
+                    # 每种标签只解析一次，批量关系沿用同一身份与统一名称。
+                    entity_id = upsert_asset_entity(connection, kind='tag', name=tag, asset_id=asset_ids[0], role='tag',
+                        source='vision_creator_review', confidence=0.6, metadata={'review_item': item_key},
+                        now=now, update_entity_metadata=False)
+                    canonical = connection.execute('SELECT canonical_name FROM entity WHERE id=?', (entity_id,)).fetchone()[0]
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO asset_tag(asset_id,tag,confidence,source) VALUES(?,?,0.6,'vision_creator_review')",
+                        [(asset_id, canonical) for asset_id in asset_ids])
+                    connection.executemany(
+                        "INSERT INTO asset_entity(asset_id,entity_id,role,source,confidence,"
+                        "metadata_json,first_seen_at,last_seen_at) "
+                        "VALUES(?,?,'tag','vision_creator_review',0.6,?,?,?) "
+                        "ON CONFLICT(asset_id,entity_id,role,source) DO UPDATE SET "
+                        "confidence=excluded.confidence,metadata_json=excluded.metadata_json,"
+                        "last_seen_at=excluded.last_seen_at",
+                        [(asset_id, entity_id, payload, now, now) for asset_id in asset_ids],
                     )
-            payload = json.dumps({"review_item": item_key}, ensure_ascii=False)
-            connection.executemany(
-                "INSERT OR IGNORE INTO asset_tag(asset_id,tag,confidence,source) "
-                "VALUES(?,?,0.6,'vision_creator_review')",
-                [(asset_id, tag) for asset_id in asset_ids for tag in tags],
-            )
-            for tag in tags:
-                # 标签实体只解析一次，关系走 executemany。
-                # 逐条调用 upsert_asset_entity 会在持写锁期间跑上千次往返，把其它写入全挡住。
-                normalized = normalize_entity_name(tag)
-                connection.execute(
-                    "INSERT INTO entity(kind,canonical_name,normalized_name,metadata_json,"
-                    "created_at,updated_at) VALUES('tag',?,?,'{}',?,?) "
-                    "ON CONFLICT(kind,normalized_name) DO UPDATE SET "
-                    "canonical_name=excluded.canonical_name,updated_at=excluded.updated_at",
-                    (tag, normalized, now, now),
-                )
-                entity_id = connection.execute(
-                    "SELECT id FROM entity WHERE kind='tag' AND normalized_name=?", (normalized,),
-                ).fetchone()[0]
-                connection.executemany(
-                    "INSERT INTO asset_entity(asset_id,entity_id,role,source,confidence,"
-                    "metadata_json,first_seen_at,last_seen_at) "
-                    "VALUES(?,?,'tag','vision_creator_review',0.6,?,?,?) "
-                    "ON CONFLICT(asset_id,entity_id,role,source) DO UPDATE SET "
-                    "confidence=excluded.confidence,metadata_json=excluded.metadata_json,"
-                    "last_seen_at=excluded.last_seen_at",
-                    [(asset_id, entity_id, payload, now, now) for asset_id in asset_ids],
-                )
-            applied = len(asset_ids)
-        elif category == "studio_logos" and status == "approved":
-            applied = _install_studio_logo(contract, item_key)
-        elif category == "performer_avatars" and status == "approved":
-            applied = _install_performer_avatar(contract, item_key)
+                applied = len(asset_ids)
+            elif category == "studio_logos":
+                applied = _install_studio_logo(contract, item_key)
+            elif category == "performer_avatars":
+                applied = _install_performer_avatar(contract, item_key)
     contract.cache_bust()   # 标签写完，聚合缓存必须失效，否则 facets 最多 90 秒还是旧数
     return {"ok": True, "category": category, "item_key": item_key, "status": status,
             "applied_assets": applied, "asset_revisions": asset_revisions}
@@ -993,11 +1239,11 @@ def w_review_genre(contract: ReviewContract, body):
     genre = str(body.get("genre", "")).strip()
     tag = str(body.get("tag", "")).strip()
     if not genre:
-        raise ValueError("要收录的 genre 是空的")
+        raise UserValueError("api.review.genreEmpty")
     # 标签名进的是和账本同一套词表，判据照 `w_item_tag` 那条：长度上限一致，
-    # `演员:` 是出演者标记不是标签。两处各写一套的话，同一个名字这边收得进、那边加不上。
-    if tag and (len(tag) > 80 or tag.startswith("演员:")):
-        raise ValueError("标签名须为 1 到 80 个字符，且不能是出演者标记")
+    # `performer:`（与旧版前缀）是出演者标记不是标签。两处各写一套的话，同一个名字这边收得进、那边加不上。
+    if tag and (len(tag) > 80 or is_performer_marker(tag)):
+        raise UserValueError("api.review.tagNameInvalid")
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with contract.write_transaction() as connection:
         key = record_genre_decision(connection, genre, tag or None, now)

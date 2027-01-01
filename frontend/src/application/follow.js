@@ -4,6 +4,7 @@ import { createFollowFeedHelpers } from '../react/follow-feed/follow-helpers';
 import { createFollowDetailActions } from '../react/follow-detail/follow-detail-actions';
 import { checkReceipt } from '../react/follow-manage/follow-manage';
 import { followScrollY } from '../shell';
+import { pageNavigationReady, rememberPageState } from '../history/page-navigation';
 /* follow 域控制器：本域状态与动作，启动由 Application 的生命周期统一安装。 */
 import { receiptsState } from './receipts.js';
 import { managedEntry, releaseManagedRoute, updateManagedRoute } from './../history/managed';
@@ -11,26 +12,28 @@ import { $, entityPath } from '../core';
 import { navigationState, openRoutedPage, requestOverlay } from './navigation.js';
 import { entityState, syncPhotoWalls } from './entity.js';
 import { followDetailReturnPath, followDiscoverySeed, followRevision, followSelected, pageOpens, selectMode, writeShell } from './../shell/index';
-import { followManageEntry } from './index.js';
 import { censorOn, preferencesState, wireDrag } from './preferences.js';
 import { revealSkeleton, wireHorizontalScroller } from '../ui-kit';
 import { followJobProgress } from './../jobs';
 import { enterManagementSurface, renderFollowDrawer, scheduleStickySurfaces, showManagementBody } from './layout.js';
-import { toggleFollowSelection } from './selection.js';
+import { selectCardRectangle, toggleFollowSelection } from './selection.js';
 import { photoLayout, photoSize, storePhotoLayout } from './../appearance/layout';
 import { catalogState } from './catalog.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { loadStage, stageApi } from '../react/application-residents';
 import { disposeStage, mediaState, stageExit, urlResume } from './media.js';
 import { clearOverlayBackground, holdOverlayBackground, overlayState, takeOverlayReturn } from './../history/overlay';
-export const followState = { followFilter: undefined, followAuthors: undefined, followProviders: undefined, followTags: undefined, followWorks: undefined, followMediaView: undefined, FOLLOW_FEED_SORTS: undefined, FOLLOW_RANDOM_SORT: undefined, followSort: undefined, followDir: undefined, followSeed: undefined, followDurMin: undefined, followDurMax: undefined, followContentSkeletonHtml: undefined, followSkeletonHtml: undefined, followFeedHelpers: undefined, followFeedActions: undefined, followFeedProps: undefined, followFeedShell: undefined, followDetailActions: undefined, FOLLOW_MANAGE_TABS: undefined, followSidebarFilters: undefined };
+import { presentPost } from '../history/page-title';
+import { loadingState } from './loading.js';
+import { t } from '../i18n';
+export const followState = { followFilter: undefined, followAuthors: undefined, followProviders: undefined, followTags: undefined, followWorks: undefined, followMediaView: undefined, FOLLOW_FEED_SORTS: undefined, FOLLOW_RANDOM_SORT: undefined, followSort: undefined, followDir: undefined, followSeed: undefined, followDurMin: undefined, followDurMax: undefined, followQuery: '', followContentSkeletonHtml: undefined, followSkeletonHtml: undefined, followFeedHelpers: undefined, followFeedActions: undefined, followFeedProps: undefined, followFeedShell: undefined, followDetailActions: undefined, FOLLOW_MANAGE_TABS: undefined, followSidebarFilters: undefined };
 
 export function followCheckToast(report){
   const rows=report.results||[];
   const failed=rows.filter(r=>!r.ok).length;
   receiptsState.toast({text:checkReceipt(report)},
     {warn:!!failed,timeout:failed?8000:6000,sound:failed?'warning':'success',
-     action:{label:'查看',run:()=>enterFollow(true)}});
+     action:{label:t('shell:shared.view'),run:()=>enterFollow(true)}});
 }
 
 export function followViewPath(){return pathForFollow(followView())}
@@ -40,7 +43,7 @@ export function readFollowView(){return followState.controller.read()}
 export function followView(){
   return {status:followState.followFilter,media:followState.followMediaView,author:[...followState.followAuthors][0]||'',
     provider:[...followState.followProviders][0]||'',work:[...followState.followWorks][0]||'',tags:[...followState.followTags],
-    durMin:followState.followDurMin,durMax:followState.followDurMax,sort:followState.followSort,dir:followState.followDir,seed:followState.followSeed};
+    durMin:followState.followDurMin,durMax:followState.followDurMax,q:followState.followQuery||'',sort:followState.followSort,dir:followState.followDir,seed:followState.followSeed};
 }
 
 export function adoptFollowView(view){
@@ -49,7 +52,7 @@ export function adoptFollowView(view){
   followState.followProviders=new Set(view.provider?[view.provider]:[]);
   followState.followWorks=new Set(view.work?[view.work]:[]);
   followState.followTags=new Set(view.tags);
-  followState.followDurMin=view.durMin||0;followState.followDurMax=view.durMax||0;
+  followState.followDurMin=view.durMin||0;followState.followDurMax=view.durMax||0;followState.followQuery=view.q||'';
   followState.followSort=view.sort;followState.followDir=view.dir;followState.followSeed=view.seed;
 }
 
@@ -68,10 +71,10 @@ export function shuffleFollowFeed(){followState.controller.shuffle()}
 
 export function enterFollow(fresh=false){followState.controller.enter(fresh)}
 
-export async function openFollowDetail(id,push=true,mediaIndex=null,preserveReturn=false){
+export async function openFollowDetail(id,push=true,mediaIndex=null,preserveReturn=false,resume=null){
   if(push){
     if(!location.pathname.startsWith('/posts/')&&!preserveReturn)writeShell({followDetailReturnPath:location.pathname+location.search});
-    requestOverlay(`/posts/${+id}`,'follow',()=>openFollowDetail(id,false,mediaIndex,preserveReturn));
+    requestOverlay(`/posts/${+id}`,'follow',()=>openFollowDetail(id,false,mediaIndex,preserveReturn,resume));
     return;
   }
   releaseHoverPreviews();
@@ -88,7 +91,7 @@ export async function openFollowDetail(id,push=true,mediaIndex=null,preserveRetu
   const stage=await loadStage(mediaState.stageHost);
   await stage.open({kind:'follow',id,mediaIndex,mediaView:followState.followMediaView,
     relatedLimit:preferencesState.appSettings.relatedLimit>0?+preferencesState.appSettings.relatedLimit:0,
-    helpers:followState.followFeedHelpers,actions:followState.followDetailActions,resume:push?null:urlResume()});
+    helpers:followState.followFeedHelpers,actions:followState.followDetailActions,resume:resume??(push?null:urlResume())});
   scheduleStickySurfaces();
 }
 
@@ -116,8 +119,8 @@ followState.followFeedActions = {
   loaded:drawer=>renderFollowDrawer(drawer),
   openDetail:id=>openFollowDetail(id),
   openAuthor:name=>navigationState.navigatePath(entityPath('creator',name)),
-  openManage:()=>navigationState.navigatePath(followManageEntry()),
   toggleSelection:(id,range)=>toggleFollowSelection(id,range),
+  selectRectangle:selectCardRectangle,
   setImagesOnly:on=>{preferencesState.appSettings.followImagesOnly=!!on;preferencesState.saveSettings();syncPhotoWalls()},
   setPhotoLayout:layout=>{storePhotoLayout(layout);syncPhotoWalls()},
   canFlip:()=>!selectMode&&!censorOn()&&!window.__scrolling&&!catalogState.reduceMotion(),
@@ -126,7 +129,7 @@ followState.followFeedActions = {
   checkReport:report=>followCheckToast(report),
 };
 followState.followFeedShell = {
-  skeleton:()=>followState.followSkeletonHtml('正在读取关注内容'),
+  skeleton:()=>followState.followSkeletonHtml(t('shell:skeleton.loadingFollowing')),
   /* 关注详情底下没画着列表（深链进来，或后退前进落到压在列表上的详情、中间去过别的页）：让出 `#stats`，
      不画列表，等关掉详情再按地址打开。关注详情已经开着（组内换条）就不动。 */
   ground:()=>{
@@ -143,8 +146,10 @@ followState.followFeedShell = {
 followState.followDetailActions = createFollowDetailActions({view:followView,adoptView:adoptFollowView,
     rememberReturn:path=>writeShell({followDetailReturnPath:path}),close:()=>void closeFollowDetail(),
     open:(id,index,preserve)=>void openFollowDetail(id,true,index,preserve),drawer:renderFollowDrawer,
-    openAuthor:name=>navigationState.navigatePath(entityPath('creator',name))},
-    {toast:(message,{undo}={})=>receiptsState.actionReceipt(message,{undo}),failure:receiptsState.actionFailure});
+    openAuthor:name=>navigationState.navigatePath(entityPath('creator',name)),
+    presented:item=>{presentPost(item.id,item.title,item.author);loadingState.syncPageTitle(location.href)}},
+    {toast:(message,{undo}={})=>receiptsState.actionReceipt(message,{undo}),failure:receiptsState.actionFailure,
+     canFlip:followState.followFeedActions.canFlip});
 }
 
 export function connectFollowController(){
@@ -154,10 +159,14 @@ export function connectFollowController(){
       writeSession:patch=>writeShell({...(patch.discoverySeed===undefined?{}:{followDiscoverySeed:patch.discoverySeed}),
         ...(patch.revision===undefined?{}:{followRevision:patch.revision}),...(patch.scrollY===undefined?{}:{followScrollY:patch.scrollY})}),
       preferences:()=>({selectMode,selected:followSelected,photoSize:photoSize(),photoLayout:photoLayout(),imagesOnly:!!preferencesState.appSettings.followImagesOnly}),
-      live:followFeedLive,push:pushFollowFeed,route:navigationState.route,openPage:openRoutedPage,
+      live:followFeedLive,push:pushFollowFeed,route:path=>{
+        navigationState.route(path);
+        rememberPageState('follow',{view:followView(),seed:followDiscoverySeed,revision:followRevision});
+      },openPage:openRoutedPage,
       rollSeed:()=>Number(receiptsState.rollSeed()),enterSeed:()=>Math.floor(Math.random()*0xffffffff),
       revealFeed:()=>{releaseHoverPreviews();enterManagementSurface();showManagementBody({manage:false})},
-      syncPhotoWalls,scrollTop:()=>window.scrollTo({top:0,behavior:'smooth'}),
+      syncPhotoWalls,scrollTop:()=>{void pageNavigationReady(()=>location.pathname==='/follow',
+        $('#stats').querySelector('[data-filter-frame]'))},
     },followState.followFeedHelpers,followState.followFeedActions);
     followState.followFeedActions=followState.controller.actions;
     followState.followFeedProps=followState.controller.props;

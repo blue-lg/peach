@@ -19,9 +19,10 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from peach import frame_capture
+from peach import frame_capture, junk
 from peach.config import DATABASE_PATH, FFMPEG_DIR, GENERATED_DIR, LOG_DIR, STATE_DIR
 from peach.ffmpeg import FFmpegResolver
+from peach.interface_text import dev as t, dev_log
 from peach.jobs import (
     ACTIVE_ASSET_SQL,
     DiskGuard,
@@ -38,7 +39,7 @@ from peach.strm import background_rows, skip_background_read
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="生成视频关键帧九宫格")
+    parser = argparse.ArgumentParser(description=t("sheets.description"))
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--location")
     parser.add_argument("--frames", type=int, default=9)
@@ -48,14 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--disk-check-secs",
         type=float,
         default=20.0,
-        help="运行期复查磁盘余量的间隔；0 表示每条都查",
+        help=t("sheets.helpDiskCheckSecs"),
     )
     parser.add_argument(
         "--asset",
         type=int,
         action="append",
-        help="按 id 只抽指定资产，绕过来源与批量筛选。用于修复个别失败条目，"
-             "避免为一条重跑整个来源的待抽队列",
+        help=t("sheets.helpAsset"),
     )
     parser.add_argument("--allow-metered", action="store_true")
     parser.add_argument("--db", type=Path, default=DATABASE_PATH)
@@ -131,14 +131,14 @@ def make_sheet(ffmpeg: str, path: str, duration: float, destination: Path,
 
 def _require_previews_enabled() -> None:
     if metadata_only():
-        raise JobPolicyError("视频预览生成已关闭，请先在媒体库设置中开启")
+        raise JobPolicyError(t("sheets.previewsOff"))
 
 
 def _preview_active(stop, reasons) -> bool:
     if stop.is_set():
         return False
     if metadata_only():
-        reasons.append("视频预览生成已关闭")
+        reasons.append("previews are turned off")
         stop.set()
         return False
     return True
@@ -147,7 +147,7 @@ def _preview_active(stop, reasons) -> bool:
 def run(args: argparse.Namespace) -> int:
     _require_previews_enabled()
     if args.workers < 1 or args.frames < 2 or args.limit < 0:
-        raise SystemExit("workers 必须大于 0，frames 至少为 2，limit 不能为负数")
+        raise SystemExit(t("sheets.badArguments"))
     resolver = FFmpegResolver(FFMPEG_DIR)
     ffmpeg = resolver.ffmpeg()
     if ffmpeg is None:
@@ -162,14 +162,15 @@ def run(args: argparse.Namespace) -> int:
     lock = threading.RLock()
 
     with log_path.open("w", encoding="utf-8", buffering=1) as log_file:
-        def log(message: str) -> None:
+        def log(key: str, **params) -> None:
+            """控制台一行跟本机语言，日志文件一行固定英文。"""
             with lock:
-                line = f"[{time.strftime('%H:%M:%S')}] {message}"
-                print(line, flush=True)
-                log_file.write(line + "\n")
+                stamp = f"[{time.strftime('%H:%M:%S')}] "
+                print(stamp + t(key, **params), flush=True)
+                log_file.write(stamp + dev_log(key, **params) + "\n")
 
         if args.allow_metered:
-            log("已显式允许计费来源")
+            log("sheets.logMeteredAllowed")
         connection = sqlite3.connect(args.db)
         if args.asset:
             # 点名重抽时不套 snapshot_path IS NULL：修完时长要重抽的那条，可能已经带着
@@ -194,10 +195,13 @@ def run(args: argparse.Namespace) -> int:
             parameters += (args.limit,)
         tasks = background_rows(connection.execute(sql, parameters).fetchall(), 2)
         connection.close()
+        checked = junk.isolate(args.db, asset_ids=[row[0] for row in tasks])
+        tasks = [row for row in tasks if row[0] not in checked['ids']]
+        log("sheets.logJunkCheck", isolated=checked['isolated'], review=checked['review'])
         total = len(tasks)
-        log(f"待处理 {total:,} 个视频 workers={args.workers} frames={args.frames} 日志={log_path}")
+        log("sheets.logPending", total=f"{total:,}", workers=args.workers, frames=args.frames, path=log_path)
         if not total:
-            log("没有待处理项；可能需要先运行 probe")
+            log("sheets.logNothing")
             return 0
 
         pending: queue.Queue = queue.Queue()
@@ -236,12 +240,12 @@ def run(args: argparse.Namespace) -> int:
                             with lock:
                                 counters["failed"] += 1
                                 failure_reasons[reason] += 1
-                            log(f"[fail] asset {asset_id} {reason} {path}")
+                            log("sheets.logFailed", asset=asset_id, reason=reason, path=path)
                 except Exception as exc:
                     with lock:
                         counters["failed"] += 1
                         failure_reasons["exception"] += 1
-                    log(f"[fail] asset {asset_id} exception {type(exc).__name__} {path}")
+                    log("sheets.logFailed", asset=asset_id, reason=f"exception {type(exc).__name__}", path=path)
                 finally:
                     with lock:
                         counters["done"] += 1
@@ -249,13 +253,14 @@ def run(args: argparse.Namespace) -> int:
                             elapsed = time.time() - started
                             rate = counters["done"] / elapsed if elapsed else 0
                             eta = (total - counters["done"]) / rate / 3600 if rate else 0
-                            log(f"{counters['done']:,}/{total:,} 失败 {counters['failed']} 已存在 {counters['existing']} 剩余 {eta:.1f} 小时")
+                            log("sheets.logProgress", done=f"{counters['done']:,}", total=f"{total:,}",
+                                failed=counters['failed'], existing=counters['existing'], hours=f"{eta:.1f}")
                         try:
                             guard.check()
                         except JobPolicyError as exc:
                             if not stop.is_set():
                                 stop_reason.append(str(exc))
-                                log(f"[stop] {exc}")
+                                log("sheets.logStop", reason=exc)
                             stop.set()
 
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(args.workers)]
@@ -279,14 +284,15 @@ def run(args: argparse.Namespace) -> int:
             connection.executemany("UPDATE asset SET snapshot_path=? WHERE id=?", buffer)
             connection.commit()
         elapsed = time.time() - started
-        log(f"完成 {counters['done']:,}，失败 {counters['failed']}，已存在 {counters['existing']}，耗时 {elapsed/3600:.2f} 小时")
+        log("sheets.logDone", done=f"{counters['done']:,}", failed=counters['failed'],
+            existing=counters['existing'], hours=f"{elapsed/3600:.2f}")
         if failure_reasons:
-            breakdown = "，".join(f"{reason} {count}" for reason, count in failure_reasons.most_common())
-            log(f"失败原因：{breakdown}")
+            log("sheets.logFailureReasons",
+                reasons=[f"{reason} {count}" for reason, count in failure_reasons.most_common()])
         connection.close()
         if stop_reason:
             # 已完成的部分都已入库；磁盘闸门中止不能报成正常完成，否则续跑决策会被误导。
-            log(f"任务中止：{stop_reason[0]}")
+            log("sheets.logStopped", reason=stop_reason[0])
             return DiskSpaceDenied.exit_code
     return 0
 

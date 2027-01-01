@@ -3,12 +3,14 @@
   height:var(--topH);padding:0 16px;border-bottom:1px solid var(--line-soft);
   background:color-mix(in srgb,var(--ground) 88%,transparent);
   backdrop-filter:saturate(1.8) blur(20px);-webkit-backdrop-filter:saturate(1.8) blur(20px)}
-.ib{background:none;border:0;border-radius:var(--control-radius);cursor:pointer;width:40px;height:40px;
+.ib{background:none;border:0;border-radius:var(--control-radius);cursor:pointer;width:var(--control-h-large);height:var(--control-h-large);
   flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--ink-2);
   padding:0;line-height:0;transition:background .12s,color .12s}
-.top .ib[hidden]{display:none}
+.top .ib:is([hidden],[data-toolbar-hidden]){display:none}
 .ib svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:2;
   stroke-linecap:round;stroke-linejoin:round;display:block}
+#notificationCenter{position:relative}
+#notificationCenter>[data-notification-dot]{position:absolute;z-index:1;inset-block-start:2px;inset-inline-end:2px;width:8px;height:8px;border-radius:50%;background:var(--color-accent-500);pointer-events:none}
 .ib:hover{color:var(--ink);background:var(--hover)}
 .ib[aria-pressed="true"]{background:var(--hover);color:var(--ink)}
 .brand{display:flex;align-items:center;gap:9px;flex:none;text-decoration:none;color:inherit;height:32px}
@@ -16,10 +18,14 @@
 .brand h1{font-family:Bahnschrift,"Segoe UI Variable Display","Microsoft YaHei UI","PingFang SC",sans-serif;font-weight:600;margin:0;font-size:var(--fs-xl);line-height:1;letter-spacing:.08em}
 .brand .sub{font-size:var(--fs-xs);line-height:1;letter-spacing:.14em;color:var(--muted);padding-top:2px}
 .search{flex:1;max-width:620px;margin:0 auto;display:flex;align-items:center;gap:8px;
-  background:var(--surface);border:1px solid var(--line);border-radius:var(--pill-radius);padding:8px 16px;position:relative;
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--pill-radius);height:var(--control-h-large);padding:0 16px;position:relative;
   transition:box-shadow .12s ease}
 .search:focus-within{box-shadow:inset 0 0 0 2px var(--color-border-button-active)}
 .search input{flex:1;min-width:0;background:none;border:0;outline:none;font-size:var(--fs-lg)}
+.search:has(#aiSearchAction:not(:empty)){--search-action-inset:4px;padding-inline-end:var(--search-action-inset)}
+.search #aiSearchAction{position:relative;z-index:1;flex:none;display:flex;align-self:stretch;margin-block:var(--search-action-inset)}
+.search #aiSearchAction>a{height:100%;border-radius:var(--pill-radius)}
+.search #aiSearchAction:empty{display:none}
 .search>svg{width:21px;height:21px;flex:none;stroke:var(--muted);fill:none;stroke-width:2;stroke-linecap:round}
 /* 补全按种类分组，一次可能有七组，所以下拉栏自己滚：滚到底不把页面接着往下带，
    否则在搜索框里翻补全会把身后的列表也翻走。 */
@@ -29,6 +35,7 @@
   background:color-mix(in srgb,var(--surface) 96%,var(--ground));
   box-shadow:0 22px 56px -20px #000b;backdrop-filter:saturate(1.5) blur(26px)}
 .searchmenu[hidden]{display:none}
+.searchmenu>.ovtrack{pointer-events:auto;touch-action:none}
 /* 栏里的行、组与页签归 `search` 岛（`frontend/src/react/search/search.css`）。两栏与否看下拉栏自己
    有多宽，不看窗口，所以容器查询名挂在这块面上。 */
 .searchmenu{container:searchmenu/inline-size}

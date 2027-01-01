@@ -94,15 +94,24 @@ class SharedRuleTests(unittest.TestCase):
         下行间会不会多出空行。两条都属于「写的时候一切正常、几天后有人真去开那份表才
         发现坏了」，靠人眼复查拦不住。
 
-        这两条此前在 46 个读写点各写一遍，而且已经开始藏：有两处把参数顺序写成
-        `"w", newline="", encoding="utf-8-sig"`，按规范顺序 grep 根本扫不到。所以这里
-        断言的是字面量本身只出现一次，而不是某个固定写法。
+        在处理 CSV 的模块里查编码字面量，覆盖不同引号和参数顺序。第三方软件的
+        INI、JSON 等配置有各自的编码约定。
         """
         offenders = []
         for path in _python_sources():
             if path.name == "review_csv.py":
                 continue
-            if '"utf-8-sig"' in path.read_text(encoding="utf-8"):
+            source = path.read_text(encoding="utf-8")
+            if "utf-8-sig" not in source.lower():
+                continue
+            nodes = list(ast.walk(ast.parse(source)))
+            strings = {n.value.lower() for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            handles_csv = any(
+                isinstance(n, ast.ImportFrom) and n.module == "csv"
+                or isinstance(n, ast.Import) and any(a.name == "csv" for a in n.names)
+                for n in nodes
+            ) or any(".csv" in value for value in strings)
+            if handles_csv and "utf-8-sig" in strings:
                 offenders.append(path.name)
         self.assertEqual(
             offenders, [],

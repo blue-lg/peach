@@ -2,12 +2,16 @@
  * 条目与分页的形状以 `/api/items`（`src/peach/web_router.py`）为准。 */
 
 import type { FaceRef } from '@peach/card-art';
+import type { TextPart } from '../../core/server-text';
+import type { EmptyStateContent } from '../components/empty-state';
 /** 卡片署名行上一个实体的引用：头像取图与取景都从这里来。 */
-export interface MediaEntityRef extends FaceRef { id: number }
+export interface MediaEntityRef extends FaceRef { id: number; name?: string }
 
 /** `/api/items` 的一条。只列卡片读到的字段，其余原样带着，壳的缓存要的是整条。 */
 export interface MediaItem {
   id: number;
+  root_id?: string;
+  library_id?: string;
   name?: string;
   code?: string;
   is_jav?: boolean;
@@ -16,6 +20,14 @@ export interface MediaItem {
   cost?: string;
   size?: number | null;
   duration?: number | null;
+  width?: number | null;
+  height?: number | null;
+  rating?: number | null;
+  o_count?: number | null;
+  /** 当前档案点过「喜欢」：列表接口给 1，详情页写回的同一条是 `true`。 */
+  liked?: boolean | number | null;
+  first_seen?: string | null;
+  last_played?: string | number | null;
   release_date?: string | null;
   play_seconds?: number | null;
   play_count?: number | null;
@@ -37,21 +49,27 @@ export interface MediaItem {
   creator_entity?: MediaEntityRef | null;
   studio?: string;
   why?: string;
+  /** `why` 按「 · 」拆开的每一条理由的 code（`/api/related`）；没有就照原文显示。 */
+  why_codes?: string[];
+  /** 接着看：与当前作品共有的标签，稀有的在前（`/api/related`）。 */
+  why_tags?: string[];
   feedback?: string;
   disposal?: string;
   disposal_reason?: 'manual' | 'junk' | 'duplicate' | 'missing' | null;
   watch_later?: boolean;
   part_group?: {
-    key: string; seed_id: number; count: number; title?: string; total_size?: number; total_duration?: number;
+    key: string; seed_id: number; count: number; title?: string; title_code?: string; total_size?: number;
+    total_duration?: number;
   } | null;
-  edition_group?: { key: string; seed_id: number; count: number; editions: string[] } | null;
+  /** 同番号的几个版本。`editions` 是 zh-CN 原文，同序的 `editions_parts` 按段给当前语言拼。 */
+  edition_group?: { key: string; seed_id: number; count: number; editions: string[]; editions_parts?: TextPart[][] } | null;
   [field: string]: unknown;
 }
 
 /** `/api/items` 的一页。第一页带总数，往后的页只说还有没有。 */
 export interface MediaPage { items: MediaItem[]; total?: number; work_total?: number; has_more?: boolean }
 
-export interface MediaPageOptions { limit: number; sort?: string; dir?: string }
+export interface MediaPageOptions { limit?: number; sort?: string; dir?: string; filters?: Readonly<Record<string, string>> }
 
 /** 这一屏卡片的版式。`active` 是番号版式开关生效（JAV 模式或首页版式），`size` 是大图／小图，
  *  `portrait` 是这一屏整列都是竖屏（显式筛了竖屏），`javImage` 是「JAV 默认封面」设置。 */
@@ -92,8 +110,11 @@ export interface MediaCardActions {
   toggleTag(tag: string): void;
   /** 切换一张的选中；`range` 是按住 Shift 连选。 */
   toggleSelection(id: number, range: boolean): void;
+  selectCardRectangle?(ids: number[], add: boolean): void;
   /** 切换稍后看。写 ledger；成功与撤销都把新值回给 `onChange`，失败由壳报。 */
   watchLater(item: MediaItem, onChange: (on: boolean) => void): Promise<void>;
+  /** 设置星级；成功与撤销回传服务端评分，忙态和原位错误由调用方呈现。 */
+  rate(item: MediaItem, star: number, onChange: (rating: number | null) => void, signal?: AbortSignal): Promise<void>;
   /** 回收站卡上那枚键：还原或移入回收站。写 ledger，做完重读目录并给撤销；失败由壳报，再抛出。 */
   resourceOperation(item: MediaItem, operation: 'restore' | 'dispose'): Promise<void>;
   /** Mix 翻页要的相关作品，每个种子只取一次，和点开后的队列共用。 */
@@ -110,6 +131,8 @@ export interface CatalogGridProps {
   mode: 'catalog' | 'entity' | 'items';
   /** 独立全屏播放墙。 */
   wall?: boolean;
+  /** 历史返回时复用同一集合已经加载的分页。 */
+  restoreNavigation?: boolean;
   helpers: MediaCardHelpers;
   actions: MediaCardActions;
   layout: MediaCardLayout;
@@ -127,6 +150,8 @@ export interface CatalogGridProps {
 
   /* catalog 模式 */
   filters?: Readonly<Record<string, string>>;
+  /** 列头筛选的实体范围，与作品请求共用同一组筛选。 */
+  facetScope?: Readonly<Record<string, string>>;
   batchSize?: number;
   groupCollapse?: boolean;
   /** 首页默认列表排除竖屏（另有竖屏带承接）；判据归壳。 */
@@ -135,13 +160,15 @@ export interface CatalogGridProps {
   mix?: boolean;
   /** 每接一页插一条竖屏带。 */
   shorts?: boolean;
+  /** 竖屏带一条放几张（设置页那一项）；缺省 `SHORTS_BATCH`。 */
+  shortsLimit?: number;
   /** 每接一页报一次：总数与此刻显示的卡数（Mix 与竖屏带不算）。壳据此推筛选条的读数、重画批量条，
    *  回收站把读数写在说明行上。 */
   onCount?(total: number, shown: number): void;
   /** 首屏取数失败：没有读数可报，壳据此把筛选条那条读数微光收起。 */
   onCountFailed?(): void;
-  /** 空态 HTML。`libraryEmpty` 是整个馆藏都还没有作品。 */
-  emptyHtml?(state: { trash: boolean; libraryEmpty: boolean }): string;
+  /** 空态：回收站、馆藏全空、筛选无结果各一份数据，由网格画成 `EmptyStateView`。`libraryEmpty` 是整个馆藏都还没有作品。 */
+  empty?(state: { trash: boolean; libraryEmpty: boolean }): EmptyStateContent | null;
   /** 此刻能不能自动续页：管理区或索引页盖在目录上时不续。 */
   canLoadMore?(): boolean;
 

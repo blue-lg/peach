@@ -28,7 +28,7 @@ export function useMovingSurface(mode: 'selection' | 'hover') {
     let animation: ReturnType<typeof animate> | undefined;
     const selector = mode === 'selection'
       ? '[role="tab"],label[data-rac]'
-      : '[role="option"],button';
+      : '[role="option"],[role="menuitem"],button';
     const items = () => [...host.querySelectorAll<HTMLElement>(selector)]
       .filter((node) => node.getBoundingClientRect().width > 0);
     const hide = () => {

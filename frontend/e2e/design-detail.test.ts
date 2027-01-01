@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import type { Browser, Page } from 'playwright-core';
 import { DETAIL, openFollowFeed } from './follow-fixture.ts';
 import { settle, visit, VIEWPORTS, type Viewport, type Visit } from './harness.ts';
-import { muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
+import { assertLandscapeActions, muteVideos, openImmerse, pickClips, pinQueue, settledClip } from './immerse-fixture.ts';
 import { ITEM, openItemPage } from './item-fixture.ts';
 import { DESKTOP, MOBILE, tokenColor, installDesignBrowser } from './design-fixture.ts';
 
@@ -66,7 +66,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('关注详情：没有预览的那一格占 16:9；标签按来源记下的类型取 r34 色板，未知类型取中性灰', { timeout: 60_000 }, async () => {
+  it('关注详情：无预览媒体占 16:9；标签保留来源分类并复用详情标签外观', { timeout: 60_000 }, async () => {
     const opened = await openFollowFeed(browser, `/posts/${DETAIL.bare}`, DESKTOP,
       { ready: '#stage [data-follow-detail-tags]' });
     try {
@@ -77,6 +77,14 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
           [tag.dataset.followTag, getComputedStyle(tag).getPropertyValue('--tag-color').trim()])),
       }));
       assert.equal(shown.placeholder, '16 / 9');
+      const chip = await page.locator('#stage [data-detail-tag]').first().evaluate(node => {
+        const style = getComputedStyle(node), probe = document.createElement('span');
+        probe.style.backgroundColor = 'color-mix(in srgb,var(--tag-color) 10%,var(--surface))'; node.append(probe);
+        const expected = getComputedStyle(probe).backgroundColor; probe.remove();
+        return { fill: style.backgroundColor, expected, height: node.getBoundingClientRect().height };
+      });
+      assert.equal(chip.fill, chip.expected);
+      assert.ok(chip.height >= 20 && chip.height <= 32);
       const muted = await tokenColor(page, '#stage [data-follow-detail]', '--muted');
       const unknown = await page.evaluate(() => {
         const tag = document.querySelector<HTMLElement>('#stage [data-follow-detail-tags] [data-follow-tag="odd"]')!;
@@ -88,7 +96,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
         return value;
       });
       assert.deepEqual({ ...shown.tags, odd: unknown }, {
-        ow: '#d675d6', tracer: '#68c76f', kou: '#e36c6c', solo: '#55a7ff', animated: '#f5a24a', odd: muted,
+        ow: '#d675d6', tracer: '#68c76f', kou: '#e36c6c', solo: '#6c9bd6', animated: '#f5a24a', odd: muted,
       });
       assert.deepEqual(opened.problems, []);
     } finally {
@@ -96,22 +104,30 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('关注详情标题：来源外链标与标题第一行同心，标题折行时仍贴第一行', { timeout: 60_000 }, async () => {
+  it('关注详情的标题工具使用馆藏按钮尺寸', { timeout: 60_000 }, async () => {
     const opened = await openFollowFeed(browser, `/posts/${DETAIL.gallery}`, DESKTOP,
       { ready: '#stage [data-follow-origin]' });
     try {
-      const page = opened.page;
-      const measure = () => page.evaluate(() => {
-        const name = document.querySelector('#stage [data-follow-detail-name]')!;
-        const mark = document.querySelector('#stage [data-follow-origin] svg')!.getBoundingClientRect();
-        return { line: name.getBoundingClientRect().top + parseFloat(getComputedStyle(name).lineHeight) / 2,
-          mark: (mark.top + mark.bottom) / 2 };
-      });
-      const single = await measure();
-      assert.ok(Math.abs(single.mark - single.line) <= 0.5, `外链标与标题第一行不同心：${JSON.stringify(single)}`);
-      await page.evaluate(() => { document.querySelector('#stage [data-follow-detail-name]')!.textContent = '很长的标题'.repeat(12) });
-      const wrapped = await measure();
-      assert.ok(Math.abs(wrapped.mark - wrapped.line) <= 0.5, `标题折行后外链标离开了第一行：${JSON.stringify(wrapped)}`);
+      const library = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
+      try {
+        const read = (page: Page, selector: string) => page.locator(`#stage [data-title-tools] ${selector}`).evaluate(button => {
+          const title = button.closest('[data-item-title]')!.querySelector('[data-detail-title]')!;
+          const style = getComputedStyle(button);
+          return {
+            bounds: [style.width, style.height, style.borderRadius],
+            belowTitle: button.getBoundingClientRect().top >= title.getBoundingClientRect().bottom,
+            clamp: getComputedStyle(title).webkitLineClamp,
+          };
+        });
+        const expected = await read(library.page, '[data-item-edit-open]');
+        assert.equal(expected.belowTitle, true);
+        assert.equal(expected.clamp, '2');
+        assert.deepEqual(await read(opened.page, '[data-follow-origin]'), expected);
+        assert.deepEqual(await read(opened.page, '[data-follow-tags-edit]'), expected);
+        assert.deepEqual(await read(opened.page, '[data-follow-media-hide]'), expected);
+      } finally {
+        await library.close();
+      }
     } finally {
       await opened.close();
     }
@@ -169,7 +185,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('作品详情身份区：各组按内容宽并排换行，名字行框容得下下伸部；系列是整行宽的图标链接，不是标签胶囊', { timeout: 60_000 }, async () => {
+  it('作品详情身份区：各组按内容宽并排换行，名字在头像下居中、行框容得下下伸部；系列是整行宽的图标链接，不是标签胶囊', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
@@ -195,7 +211,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       assert.deepEqual(shown.primary, ['flex', 'wrap']);
       assert.equal(shown.narrower, true, '组按内容宽，共演作品不会一组占满一行');
       assert.ok(shown.name.ratio >= 1.5, `名字行高 ${shown.name.ratio} 倍字号，拉丁字母的下伸部会被省略号那层 overflow 裁掉`);
-      assert.deepEqual([shown.name.overflow, shown.name.align], ['ellipsis', 'left']);
+      assert.deepEqual([shown.name.overflow, shown.name.align], ['ellipsis', 'center']);
       assert.equal(shown.cursor, 'pointer');
       assert.notEqual(shown.face, 'rgba(0, 0, 0, 0)', '没图的头像画首字盘');
       assert.deepEqual(shown.series, { display: 'flex', wrap: 'anywhere', border: '0px', full: true });
@@ -282,7 +298,36 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('作品详情标签与反馈键：标签和卡片同一张脸，筛选那半边悬停抬填充；反馈条每一枚悬停都换色', { timeout: 60_000 }, async () => {
+  it('作品详情标签多时先露 20 个，展开键报出剩下几个，展开后能收回', { timeout: 60_000 }, async () => {
+    const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
+    try {
+      const page = opened.page;
+      const base = await page.evaluate(() => fetch('/api/item?id=14').then((response) => response.json()));
+      const tags = Array.from({ length: 30 }, (_, index) => ({ k: `折叠标签${String(index).padStart(2, '0')}`, cat: 'scene' }));
+      await page.route((url) => url.pathname === '/api/item', (route) => route.fulfill({ json: { ...base, tags } }));
+      await page.goto(new URL('/assets/14', page.url()).href, { waitUntil: 'load' });
+      const more = page.locator('#stage [data-tags-more]');
+      await more.waitFor({ timeout: 15_000 });
+      const chips = page.locator('#stage [data-detail-tags] [data-detail-tag]');
+      assert.deepEqual([await chips.count(), (await more.innerText()).trim()], [20, '还有 10 个']);
+      await more.click();
+      assert.deepEqual([await chips.count(), (await more.innerText()).trim()], [30, '收起']);
+      await more.click();
+      assert.equal(await chips.count(), 20);
+      assert.equal(await page.locator('#stage [data-detail-tags] [data-tag-plus]').count(), 0, '侧栏标签只读，不该有加号');
+      // 增删收进了「编辑资料」：框里同样先露 20 个，收起时加号照样在。
+      await page.locator('#stage [data-item-edit-open]').click();
+      const editor = page.locator('[data-item-edit-dialog]');
+      await editor.waitFor();
+      assert.equal(await editor.locator('[data-detail-tags] [data-detail-tag]').count(), 20);
+      assert.equal(await editor.locator('[data-detail-tags] [data-tag-plus]').isVisible(), true, '收起时加号照样在');
+      assert.deepEqual(withoutPlayer(opened.problems), []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('作品详情的标签复用卡片样式，标题下的回收按钮悬停换色', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
@@ -305,7 +350,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
         await tokenColor(page, '#stage [data-item-detail]', '--hover'));
 
       const buttons = ['[data-fb="like"]', '[data-fb="reason"]', '[data-stage-action="dislike"]', '[data-stage-action="seen"]', '[data-stage-action="later"]', '[data-fb="playlist"]',
-        '[data-fb="quality"]', '[data-fb="dispose"]'];
+        '[data-fb="quality"]'];
       const unchanged: string[] = [];
       for (const selector of buttons) {
         const button = page.locator(`#stage [data-stage-actions] ${selector}`);
@@ -319,6 +364,17 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
         if (await color() === rest) unchanged.push(selector);
       }
       assert.deepEqual(unchanged, [], '漏写配色的那一枚全程停在 --muted，看着像不能点');
+      const dispose = page.locator('#stage [data-title-tools] [data-item-delete]');
+      await page.mouse.move(0, 0);
+      const read = () => dispose.evaluate(node => ({ color: getComputedStyle(node).color,
+        background: getComputedStyle(node).backgroundColor, hold: node.hasAttribute('data-hold-confirm') }));
+      const rest = await read();
+      assert.equal(rest.hold, false);
+      assert.equal(rest.color, await tokenColor(page, '#stage [data-item-detail]', '--muted'));
+      await dispose.hover();
+      const hovered = await read();
+      assert.equal(hovered.color, await tokenColor(page, '#stage [data-item-detail]', '--meter'));
+      assert.notEqual(hovered.background, rest.background);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();
@@ -334,11 +390,12 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       const field = page.locator('#stage [data-item-preference] textarea');
       await field.focus();
       const ring = await field.evaluate((node) => {
-        node.getAnimations().forEach((animation) => animation.finish());
-        return getComputedStyle(node).boxShadow;
+        const group = node.parentElement!;
+        group.getAnimations().forEach(animation => animation.finish());
+        return getComputedStyle(group).boxShadow.split(/,\s*(?![^()]*\))/).filter(layer => !layer.startsWith('rgba(0, 0, 0, 0)'));
       });
       const active = await tokenColor(page, '#stage [data-item-detail]', '--color-border-button-active');
-      assert.equal(ring, `${active} 0px 0px 0px 2px inset`);
+      assert.deepEqual(ring, [`${active} 0px 0px 0px 2px inset`], '外壳上只有那一圈可见的 2px 内环');
 
       const related = await page.evaluate(() => {
         const block = document.querySelector('#stage [data-item-related]')!;
@@ -361,24 +418,24 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('作品详情队列与说明块：版次徽章和标题同一行、不斜体；脱盘说明块铺满播放器格', { timeout: 60_000 }, async () => {
+  it('作品详情队列与说明块：标题独占第一行，版次徽章排在下一行、不斜体不压缩；脱盘说明块铺满播放器格', { timeout: 60_000 }, async () => {
     const editions = await openItemPage(browser, `/assets/${ITEM.edition}?editions=${ITEM.edition}`, DESKTOP,
       { ready: '#stage [data-queue-edition]' });
     try {
       const shown = await editions.page.evaluate(() => {
         const badge = document.querySelector('#stage [data-queue-edition]')!;
-        const head = badge.parentElement!;
-        const name = head.querySelector('b')!.getBoundingClientRect();
+        const meta = badge.parentElement!;
+        const title = meta.parentElement!.querySelector('[data-queue-head] b')!.getBoundingClientRect();
         const box = badge.getBoundingClientRect();
         return {
-          head: [getComputedStyle(head).display, getComputedStyle(head).flexDirection],
-          badge: [getComputedStyle(badge).fontStyle, getComputedStyle(badge).flexShrink, getComputedStyle(badge).maxWidth],
-          sameRow: box.top < name.bottom && box.bottom > name.top,
+          meta: [meta.matches('[data-queue-meta]'), getComputedStyle(meta).display, getComputedStyle(meta).flexDirection],
+          badge: [getComputedStyle(badge).fontStyle, getComputedStyle(badge).flexShrink],
+          below: box.top >= title.bottom - 1,
           heading: getComputedStyle(document.querySelector('#stage [data-mix-queue-head] h2')!).fontWeight,
         };
       });
-      assert.deepEqual(shown, { head: ['flex', 'row'], badge: ['normal', '1', '50%'], sameRow: true, heading: '600' },
-        '`<i>` 默认斜体，徽章不是强调语气；长版次字样最多占一半宽，番号不被挤没');
+      assert.deepEqual(shown, { meta: [true, 'flex', 'row'], badge: ['normal', '0'], below: true, heading: '600' },
+        '`<i>` 默认斜体，徽章不是强调语气；徽章放在标题下一行，番号与标题独占一行不被挤没');
       /* 队列头的按钮是关闭一类的操作，走控件圆角，不是圆形标签。 */
       const head = await editions.page.evaluate(() => {
         const button = document.querySelector('#stage [data-mix-queue-head] button')!;
@@ -413,7 +470,10 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
-      const picker = page.locator('#stage [data-tag-picker]');
+      // 标签增删收进了「编辑资料」：选择器长在编辑框里。
+      await page.locator('#stage [data-item-edit-open]').click();
+      await page.locator('[data-item-edit-dialog]').waitFor();
+      const picker = page.locator('[data-item-edit-dialog] [data-tag-picker]');
       /* 关闭动效只有 150ms，点完再读计算样式会在负载高时读到已收起；改记选择器上真正开播过的动效。 */
       await page.evaluate(() => {
         const played: string[] = [];
@@ -426,7 +486,10 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       const cycle = async () => {
         await page.locator('#tagPlus').click();
         await page.locator('#tagPickSearch').waitFor();
-        await page.locator('#stage [data-rating-value]').click();
+        if (await page.evaluate(() => !matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+          await page.waitForFunction(() => (window as unknown as { pickerMotion: string[] }).pickerMotion.includes('board-menu-in'));
+        }
+        await page.locator('[data-item-edit-dialog] [data-edit-section] h4').first().click();
         await picker.waitFor({ state: 'hidden' });
         return played();
       };
@@ -499,6 +562,13 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       assert.deepEqual([box.x, box.y, box.width], [8, 8, MOBILE.width - 16]);
       assert.equal((await styleOf(page, '#stage > [data-stage-scroll]', ['overflow-y']))!['overflow-y'], 'auto');
       assert.deepEqual(await styleOf(page, '#stage [data-stage-media]', ['position', 'top']), { position: 'sticky', top: '0px' });
+      const scroll = page.locator('#stage > [data-stage-scroll][data-scroll-edges]');
+      const initialMask = await scroll.evaluate(node => getComputedStyle(node).maskImage);
+      await scroll.evaluate(node => { node.scrollTop = 32 });
+      const upperEdge = page.locator('#stage > .ui-ov-edges.ui-can-scroll-top > .ui-ov-edge-top');
+      await upperEdge.waitFor({ state: 'attached' });
+      assert.equal(await scroll.evaluate(node => getComputedStyle(node).maskImage), initialMask);
+      assert.equal(await upperEdge.isVisible(), false);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();
@@ -511,7 +581,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       const node = document.querySelector(selector);
       return node ? [getComputedStyle(node).touchAction, getComputedStyle(node).userSelect] : null;
     }), selectors);
-    const controls = ['#closeStage', '#likeBtn', '#stage [data-stage-action]', '#stage [data-title-fold]', '#tagPlus',
+    const controls = ['#closeStage', '#likeBtn', '#stage [data-stage-action]', '#stage [data-title-fold]', '#stage [data-item-edit-open]',
       '#stage [data-detail-tag] [data-tag]'];
     const stage = await openItemPage(browser, `/assets/${ITEM.plain}`, MOBILE);
     try {
@@ -557,12 +627,14 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
         ['background-color', 'color', 'padding-top', 'padding-left', 'backdrop-filter', 'white-space']),
       { 'background-color': PLAYER_BLACK, color: 'rgb(255, 255, 255)', 'padding-top': '5px', 'padding-left': '9px',
         'backdrop-filter': 'blur(16px)', 'white-space': 'nowrap' });
-      assert.deepEqual(await styleOf(page, '#stage #playerStatsBtn', ['left', 'top', 'width', 'height', 'border-top-left-radius', 'background-color']),
-        { left: '11px', top: '11px', width: '40px', height: '40px', 'border-top-left-radius': '50%', 'background-color': PLAYER_BLACK });
+      assert.deepEqual(await styleOf(page, '#stage #playerStatsBtn', ['width', 'height', 'border-top-left-radius', 'background-color']),
+        { width: '40px', height: '40px', 'border-top-left-radius': '50%', 'background-color': PLAYER_BLACK });
+      assert.deepEqual(await styleOf(page, '#stage [data-player-toolbar]', ['left', 'top', 'flex-wrap']),
+        { left: '11px', top: '11px', 'flex-wrap': 'wrap' });
       /* 音量胶囊和右边那枚同一排，毛玻璃同一档：只有一边磨砂，展开后它就比邻居更透。 */
       assert.equal((await styleOf(page, `${PLAYER_BAR} > .vjs-volume-panel`, ['backdrop-filter']))!['backdrop-filter'], 'blur(16px)');
-      assert.deepEqual(await styleOf(page, '#stage #playerNet', ['left', 'top', 'height', 'white-space']),
-        { left: '58px', top: '11px', height: '40px', 'white-space': 'nowrap' }, '速率断成两行会顶破 40px 的胶囊');
+      assert.deepEqual(await styleOf(page, '#stage #playerNet', ['height', 'white-space']),
+        { height: '40px', 'white-space': 'nowrap' }, '速率断成两行会顶破 40px 的胶囊');
       /* sprite 里的仪表盘是描边图形，容器不声明就按 SVG 默认填成黑块，压在黑底上等于没有图标。
          演示库的片子放不出来、角标没有速率可写，量的是临时塞进去的一枚 svg。 */
       const gauge = await page.evaluate(() => {
@@ -589,11 +661,12 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('播放器的设置面板与右键菜单：同一档黑、浮层圆角、48px 的行；右键菜单悬停抬一层白', { timeout: 60_000 }, async () => {
+  it('播放失败时设置面板用深色实底，右键菜单保留半透明底色和 48px 的行', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
       await page.locator('#stage #playerStatsBtn').waitFor();
+      await page.locator('#stage .video-js.vjs-error').waitFor({ state: 'attached' });
       const menu = '#stage .vjs-peach-settings-menu';
       /* 关闭态不能是 display:none：它没有可过渡的中间态，面板只会瞬间消失。 */
       assert.deepEqual(await styleOf(page, menu, ['display', 'opacity', 'visibility']),
@@ -601,7 +674,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       await page.locator('#stage .vjs-peach-settings-toggle').dispatchEvent('click');
       const floating = await tokenOf(page, menu, '--floating-radius');
       const settings = (await styleOf(page, menu, ['background-color', 'border-top-left-radius', 'width', 'backdrop-filter']))!;
-      assert.equal(settings['background-color'], PLAYER_BLACK);
+      assert.equal(settings['background-color'], 'rgb(21, 21, 21)');
       assert.equal(settings['backdrop-filter'], 'blur(16px)', '设置面板的毛玻璃没生效');
       assert.equal(settings['border-top-left-radius'], floating);
       assert.ok(parseFloat(settings.width!) <= 274, `设置面板宽 ${settings.width}`);
@@ -669,7 +742,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     bar: '[data-immerse-bar]', close: '[data-immerse-close]',
   };
 
-  it('沉浸模式桌面照 Shorts 三段：9:16 舞台居中、动作列贴舞台右侧 12px、作者标题在左下；横片换成 16:9，动作列收进框里；浅色主题下仍是深色层', { timeout: 90_000 }, async () => {
+  it('桌面沉浸的横竖舞台居中，右侧留 12px 给动作列，横片的动作列垂直居中，浅色主题下仍是深色层', { timeout: 90_000 }, async () => {
     const opened = await visit(browser, '/', DESKTOP);
     try {
       const { page } = opened;
@@ -701,7 +774,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
           })(),
           circle: read('[data-immerse-circle]', ['width', 'height', 'border-radius', 'background-color', 'color']),
           glyph: read('[data-immerse-circle] svg', ['width', 'height', 'fill', 'stroke']),
-          author: read('[data-immerse-author]>a', ['color', 'font-weight']),
+          author: read('[data-immerse-owner]', ['color', 'font-weight']),
           title: read('[data-immerse-title]', ['font-size', 'font-weight', 'text-overflow', 'white-space', 'pointer-events']),
           caption: read('[data-immerse-ui]', ['pointer-events']),
           progress: read('[data-immerse-bar] i', ['height']),
@@ -751,13 +824,13 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       await settledClip(page);
       const landscape = await rectsOf(page, IMMERSE);
       assert.deepEqual(landscape.stage, { left: 230.4, top: 169.6, right: 1049.6, bottom: 630.4, width: 819.2, height: 460.8 });
-      assert.deepEqual([landscape.actions.right, landscape.actions.bottom], [1037.6, 612.4]);
+      await assertLandscapeActions(page);
       assert.equal(landscape.ui.width, 404.8);
 
       await page.evaluate(() => { document.documentElement.dataset.theme = 'light' });
       assert.deepEqual(await page.evaluate(() => [
         getComputedStyle(document.querySelector('[data-immerse]')!).backgroundColor,
-        getComputedStyle(document.querySelector('[data-immerse-author]>a')!).color,
+        getComputedStyle(document.querySelector('[data-immerse-owner]')!).color,
       ]), ['rgb(15, 15, 15)', 'rgb(241, 241, 241)']);
       assert.deepEqual(opened.problems.filter((line) => !line.includes('VIDEOJS')), []);
     } finally {
@@ -802,10 +875,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     await opened.page.reload({ waitUntil: 'load' });
     await opened.page.locator('#drawer [data-sidebar-group="时长"]').waitFor({ state: 'attached', timeout: 15_000 });
     await settle(opened.page);
-    return { ...opened, close: async () => {
-      await opened.page.unrouteAll({ behavior: 'ignoreErrors' });
-      await opened.close();
-    } };
+    return opened;
   }
 
   it('侧栏当前项自己不铺底，由挂在抽屉上的那块玻璃标出；悬停时玻璃跟过去，离开这一列回到当前项', { timeout: 60_000 }, async () => {
@@ -833,7 +903,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       assert.deepEqual(current.fill, ['rgba(0, 0, 0, 0)', 'none', 'none'], '当前项自己铺了底，静止时就是两层底叠着');
       assert.equal(current.color, await tokenColor(page, '#drawer', '--glass-text'), '当前项的字色不是玻璃上的字色');
       const idle = await read('studios');
-      assert.equal(idle.color, await tokenColor(page, '#drawer', '--color-text-secondary'), '未选中项的字色不是次要文字色');
+      assert.equal(idle.color, await tokenColor(page, '#drawer', '--glass-text-secondary'), '未选中项使用玻璃背景的次要文字色');
 
       await page.locator('#drawer [data-sidebar-nav] [data-nav="studios"]').hover();
       const hovered = await read('studios');
@@ -885,7 +955,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
         return {
           toggle: [Math.round(toggle.width), Math.round(toggle.height)],
           groups: [...new Set([...drawer.querySelectorAll('[data-sidebar-group]')].map((group) => getComputedStyle(group).display))],
-          labels: [...new Set([...drawer.querySelectorAll('[data-sidebar-nav] button span')].map((span) => getComputedStyle(span).maxWidth))],
+          labels: [...new Set([...drawer.querySelectorAll('[data-sidebar-nav] [data-nav] span')].map((span) => getComputedStyle(span).maxWidth))],
         };
       });
       assert.deepEqual(rail, { toggle: [36, 20], groups: ['none'], labels: ['0px'] }, '收起的窄栏不是一列图标');
@@ -895,7 +965,7 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
     }
   });
 
-  it('时长拉条：已选段是 accent 渐变，两端读数常显、推到端点也不越出轨道，刚动过的那枚压在上面', { timeout: 60_000 }, async () => {
+  it('时长筛选用 Board 双滑块，已选段是 accent 渐变，两端数字框常显且不越出侧栏', { timeout: 60_000 }, async () => {
     const opened = await openSidebar(DESKTOP);
     try {
       const { page } = opened;
@@ -903,35 +973,33 @@ describe('设计决定：关注详情、作品详情、播放器与侧栏', () =
       await page.locator('#drawer [data-sidebar-group="时长"] [data-sidebar-collapse]:not([inert])').waitFor({ timeout: 5_000 });
       const read = () => page.evaluate(() => {
         const range = document.querySelector('#durationRange')!;
-        const bounds = range.getBoundingClientRect();
+        const bounds = document.querySelector('#drawer')!.getBoundingClientRect();
         return {
-          fill: getComputedStyle(range.querySelector('[data-sidebar-range-fill]')!).backgroundImage,
-          tips: [...range.querySelectorAll<HTMLElement>('[data-sidebar-range-tip]')].map((tip) => {
-            const box = tip.getBoundingClientRect();
+          // Board RangeSlider 的已选段按两端百分比写在行内样式上；两端都是 0% 时浏览器把它并成 `inset-inline`。
+          fill: getComputedStyle(range.querySelector('[style*="inset-inline"]')!).backgroundImage,
+          fields: [...document.querySelectorAll<HTMLInputElement>('[data-sidebar-duration-numbers] input')].map(input => {
+            const box = input.getBoundingClientRect();
             return {
-              end: tip.dataset.rangeEnd, text: tip.textContent, layer: getComputedStyle(tip).zIndex,
-              visible: getComputedStyle(tip).visibility === 'visible' && box.width > 0,
+              value: input.value, placeholder: input.placeholder,
+              visible: getComputedStyle(input).visibility === 'visible' && box.width > 0,
               inside: box.left >= bounds.left - 1 && box.right <= bounds.right + 1,
             };
           }),
         };
       });
       const resting = await read();
-      const accent = await tokenColor(page, '#drawer', '--color-accent-400');
-      assert.ok(resting.fill.startsWith('linear-gradient(90deg') && resting.fill.includes(accent),
-        `已选段不是从 accent-400 起的横向渐变：${resting.fill}`);
-      assert.deepEqual(resting.tips, [
-        { end: 'min', text: '0 分钟', layer: '1', visible: true, inside: true },
-        { end: 'max', text: '不限', layer: '2', visible: true, inside: true },
-      ], '两端读数要常显、贴着轨道两端不越界，没动过时右端那枚在上');
+      const accent = await tokenColor(page, '#durationRange', '--color-accent-500');
+      assert.ok(resting.fill.startsWith('linear-gradient(to right') && resting.fill.includes(accent),
+        `已选段不是从 accent-500 起的横向渐变：${resting.fill}`);
+      assert.deepEqual(resting.fields, [
+        { value: '0', placeholder: '不限', visible: true, inside: true },
+        { value: '', placeholder: '不限', visible: true, inside: true },
+      ], '两个数字框须完整可见，空上限显示不限');
 
-      await page.locator('#durMin').focus();
+      await page.locator('#durationRange input[type="range"]').first().focus();
       await page.keyboard.press('ArrowRight');
-      await page.waitForFunction(() => document.querySelector('[data-sidebar-range-tip][data-range-end="min"]')?.hasAttribute('data-range-active'),
+      await page.waitForFunction(() => (document.querySelector('#durMinNumber') as HTMLInputElement)?.value === '1',
         undefined, { timeout: 5_000 });
-      const moved = await read();
-      assert.deepEqual(moved.tips.map((tip) => [tip.end, tip.layer, tip.inside]), [['min', '2', true], ['max', '1', true]],
-        '刚动过的那一端没有压到上面');
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();

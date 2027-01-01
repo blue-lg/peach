@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +15,7 @@ from peach.platform import (
     UNMAPPED_ROOT,
     is_unmapped,
     is_windows_path,
+    location_mount_values,
     location_mounts,
     location_roots,
     resolve_location,
@@ -30,7 +32,7 @@ from peach.repository import MediaAsset
 
 POSIX_ONLY = unittest.skipIf(os.name == "nt", "路径翻译只在非 Windows 上发生")
 
-#: 测试固定使用程序默认的数据库路径前缀，不依赖本机 config.toml。
+#: 测试显式声明数据库路径前缀，不依赖本机 config.toml。
 LOCATIONS = {"local": (r"R:\media",), "115": ("B:/",), "pikpak": ("A:/",)}
 
 
@@ -108,6 +110,19 @@ class LocationResolutionTests(unittest.TestCase):
 
 
 class MountSourceTests(unittest.TestCase):
+    def test_mixed_mount_mapping_keeps_each_roots_position(self):
+        declared = {'local': ('R:\\one', 'S:\\two')}
+        with tempfile.TemporaryDirectory() as temporary:
+            mounted = Path(temporary).resolve()
+            with with_media({'local': ('', str(mounted))}, declared), patch.dict(os.environ, {MOUNTS_ENV: ''}):
+                self.assertEqual(location_mounts()['local'][1], mounted)
+                first = translate_ledger_path('R:\\one\\a.mp4')
+                if os.name == 'nt':
+                    self.assertEqual(first, Path('R:\\one\\a.mp4'))
+                else:
+                    self.assertTrue(is_unmapped(first))
+                self.assertEqual(translate_ledger_path('S:\\two\\b.mp4'), mounted / 'b.mp4')
+
     """挂载表按来源 ID 取自设置文件；`PEACH_MEDIA_MOUNTS` 仍然压过它。"""
 
     def test_empty_source_uses_the_settings_parser_shape(self):
@@ -127,6 +142,16 @@ class MountSourceTests(unittest.TestCase):
                 self.assertEqual(
                     location_mounts(),
                     {"local": (Path("/mnt/other"),), "115": (Path("/mnt/115"),)})
+
+    def test_smb_addresses_stay_verbatim_for_scanning_and_are_unmapped_as_local_directories(self):
+        """`smb://` 包成 Path 会变成 `smb:\\…` 或 `smb:/…`，扫描认不出是 SMB（#693）。"""
+        address = "smb://192.0.2.20:4450/Share"
+        with with_media({"local": (address, "/mnt/res")}, {"local": (r"X:\share", r"R:\media")}):
+            with patch.dict("os.environ", {MOUNTS_ENV: ""}):
+                self.assertEqual(location_mount_values()["local"], (address, "/mnt/res"))
+                smb, local = location_mounts()["local"]
+                self.assertTrue(is_unmapped(smb))
+                self.assertEqual(local, Path("/mnt/res"))
 
     def test_a_fresh_machine_has_no_mounts_at_all(self):
         """内建默认为空：没挂的来源按脱盘处理，绝不猜一个本机路径。"""
@@ -175,7 +200,28 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(translate_ledger_path("/tmp/one.mp4"), Path("/tmp/one.mp4"))
 
     def test_system_volume_is_the_disk_gate_target(self):
-        self.assertEqual(system_volume(), Path("C:/") if os.name == "nt" else Path("/"))
+        volume = system_volume()
+        self.assertTrue(volume.is_absolute())
+        self.assertTrue(volume.is_dir())
+        self.assertEqual(volume, Path(volume.anchor))
+
+
+class SystemVolumeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows 系统目录 API')
+    def test_system_directory_can_be_on_another_drive(self):
+        import ctypes
+        def windows_directory(buffer, size):
+            buffer.value = 'Z:\\Windows'
+            return len(buffer.value)
+        with patch.object(ctypes.windll.kernel32, 'GetWindowsDirectoryW', side_effect=windows_directory):
+            self.assertEqual(system_volume(), Path('Z:/'))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 系统目录 API')
+    def test_missing_system_directory_is_reported(self):
+        import ctypes
+        with patch.object(ctypes.windll.kernel32, 'GetWindowsDirectoryW', return_value=0):
+            with self.assertRaises(OSError):
+                system_volume()
 
 
 class RootBoundaryTests(unittest.TestCase):
@@ -197,6 +243,23 @@ class RootBoundaryTests(unittest.TestCase):
             shouting = Path(tmp).resolve() / "MEDIA" / "one.mp4"
             insensitive = (Path(tmp).resolve() / "MEDIA").is_dir()
             self.assertEqual(within_root(shouting, root), insensitive)
+
+    @unittest.skipUnless(os.name == "nt", "盘符只在 Windows 上有意义")
+    def test_windows_roots_answer_from_the_path_text_without_touching_the_drives(self):
+        """网盘盘符每次 stat 都是一趟网络往返：大小写不同和跨盘符都不该去问盘。"""
+        with patch.object(Path, "samefile", side_effect=AssertionError("不该 stat 盘符")):
+            self.assertTrue(within_root(Path("B:/Media/a.mp4"), Path("b:/media")))
+            self.assertFalse(within_root(Path("A:/media/a.mp4"), Path("B:/")))
+            self.assertFalse(within_root(Path("B:/other/a.mp4"), Path("C:/media")))
+
+    def test_boundary_answers_from_the_path_text_without_touching_any_disk(self):
+        """每个媒体请求都走到这里：字面不匹配时也不 stat 授权根，挂死的网盘不连带请求。"""
+        refused = AssertionError("不该 stat 授权根")
+        with patch.object(Path, "samefile", side_effect=refused), patch("os.stat", side_effect=refused):
+            self.assertFalse(within_root(Path("/mnt/res/other/b.mp4"), Path("/mnt/res/media")))
+            self.assertFalse(within_root(Path("//nas/share/b.mp4"), Path("B:/")))
+            self.assertEqual(within_root(Path("/mnt/RES/media/b.mp4"), Path("/mnt/res/media")),
+                             os.name == "nt" or sys.platform == "darwin")
 
     def test_root_online_needs_a_readable_mount_not_just_a_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -241,15 +304,22 @@ class OfflineModeTests(unittest.TestCase):
                     backend.file_for(MediaAsset(3, r"R:\media\nope.mp4", None))
         self.assertNotIsInstance(caught.exception, MediaOffline)
 
-    def test_source_status_reports_each_root_separately(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            live = Path(tmp).resolve()
-            dead = live / "gone"
-            status = FilesystemBackend([live, dead], live / "snapshots").source_status()
-        self.assertEqual([row["online"] for row in status], [True, False])
-
 
 class MountReachabilityTests(unittest.TestCase):
+    def test_an_offline_root_does_not_disable_other_roots_of_the_same_source(self):
+        from peach.mount_reachability import MountReachability, MountRoot
+        monitor = MountReachability([
+            MountRoot('local', '本地磁盘', 'D:/JAV', self.root, 'root-one', 'library-one'),
+            MountRoot('local', '本地磁盘', 'E:/JAV', None, 'root-two', 'library-one'),
+        ], probe=lambda _path: 'ok', retry_delay=0)
+        self.addCleanup(monitor.stop)
+        monitor._states[self.root].state = 'ok'
+        row = monitor.sources()[0]
+        self.assertTrue(row['online'])
+        self.assertEqual([(root['root_id'], root['online']) for root in row['roots']],
+                         [('root-one', True), ('root-two', False)])
+        self.assertEqual(monitor.summary()['state'], 'degraded')
+
     def setUp(self):
         from peach.mount_reachability import MountReachability, MountRoot
         self.tmp = tempfile.TemporaryDirectory()
@@ -285,6 +355,14 @@ class MountReachabilityTests(unittest.TestCase):
         for error, expected in ((PermissionError(), "permission_denied"), (OSError(), "unavailable")):
             with patch("peach.platform.os.scandir", side_effect=error):
                 self.assertEqual(root_status(self.root), expected)
+
+    def test_disconnected_network_mount_is_unreachable_not_missing_or_denied(self):
+        # Windows 把网络路径断开（53/67）映射成 FileNotFoundError，设备未就绪（21）映射成 PermissionError。
+        for error_type, winerror in ((FileNotFoundError, 53), (FileNotFoundError, 67), (PermissionError, 21)):
+            error = error_type(2, "network")
+            error.winerror = winerror
+            with self.subTest(winerror=winerror), patch("peach.platform.os.scandir", side_effect=error):
+                self.assertEqual(root_status(self.root), "unavailable")
 
     def test_failure_while_reading_the_first_entry_is_not_online(self):
         class Entries:

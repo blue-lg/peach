@@ -3,13 +3,13 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import patch
 
-from peach import folder_rules, media_folders, scan, web_folders
+from peach import folder_rules, interface_text, media_folders, scan, web_folders
 from peach.entities import upsert_asset_entity
 from peach.field_owners import write_owned_fields
 from peach.migrations import upgrade
+from peach.settings_file import PeachConfig
 from peach.web_catalog import q_items
 from peach.web_state import WebContract
 
@@ -25,10 +25,10 @@ class MediaFolderTests(unittest.TestCase):
         upgrade(self.path, ROOT / 'migrations')
         self.contract = WebContract(self.path, candidate_root=self.root / 'generated',
                                     follow_state_root=self.root / 'state', snapshot_root=self.root / 'snapshots')
-        self.config = SimpleNamespace(locations={'local': ('R:\\Media',), '115': ('A:\\收藏',)},
-                                      library_names={}, library_icons={})
-        self.addCleanup(patch.stopall)
-        patch('peach.web_folders.settings_file.active', return_value=self.config).start()
+        self.config = PeachConfig(self.root, self.root / 'config.toml', present=True,
+                                  directories={'database': '.'},
+                                  locations={'local': ('R:\\Media',), '115': ('A:\\收藏',)})
+        self.enterContext(patch('peach.web_folders.settings_file.active', return_value=self.config))
         self.rows = [('local', 'R:\\Media\\精选\\作者甲\\a.mp4'),
                      ('local', 'R:\\Media\\精选\\作者甲\\视频\\b.mp4'),
                      ('local', 'R:\\Media\\精选\\作者甲2\\c.mp4'),
@@ -64,13 +64,24 @@ class MediaFolderTests(unittest.TestCase):
         self.assertEqual(len(self.read(loc='115')['roots']), 1)
         self.assertEqual(self.read(library='不存在')['roots'], [])
 
+    def test_counts_follow_the_parent_directory_whatever_the_path_spelling(self):
+        """同一目录的不同写法计到同一个节点；以分隔符结尾的路径计到上一层，不跟同前缀的文件走。"""
+        spellings = ['R:/Media/精选/作者甲/e.mp4', 'R:\\Media\\精选\\\\作者甲\\f.mp4',
+                     'r:\\media\\精选\\作者甲\\g.mp4', 'R:\\Media\\精选\\作者甲\\']
+        with self.contract.write_transaction() as connection:
+            connection.executemany("INSERT INTO asset(location,path,name,medium) VALUES('local',?,'x','video')",
+                                   [(path,) for path in spellings])
+        with self.contract.read_connection() as connection:
+            index = media_folders.directory_index(connection, self.config)
+        self.assertEqual(index[self.key()]['files'], 5)
+        self.assertEqual(index[self.key('R:\\Media\\精选')]['files'], 7)
+
     def test_path_scope_is_case_insensitive_and_observes_component_boundary(self):
         with self.contract.read_connection() as connection:
             clause, args = media_folders.path_predicate('local', 'r:\\media\\精选\\作者甲')
             self.assertEqual([row[0] for row in connection.execute('SELECT id FROM asset a WHERE ' + clause, args)], [1, 2])
             clause, args = media_folders.path_predicate('local', 'R:\\Media\\精选\\作者甲', False)
             self.assertEqual([row[0] for row in connection.execute('SELECT id FROM asset a WHERE ' + clause, args)], [1])
-        patch('peach.web_catalog.settings_file.active', return_value=self.config).start()
         self.assertEqual(sorted(row['id'] for row in q_items(self.contract, {'folder': self.key()})['items']), [1, 2])
         self.assertEqual(q_items(self.contract, {'folder': 'missing'})['total'], 0)
 
@@ -103,14 +114,20 @@ class MediaFolderTests(unittest.TestCase):
         preview = web_folders.w_folder_preview(self.contract, body)
         with self.contract.write_transaction() as connection:
             write_owned_fields(connection, [1], {'creator': '其他人'}, 'user:manual')
-        with self.assertRaisesRegex(ValueError, '重新预览'):
+        with self.assertRaisesRegex(ValueError, '重新预览') as caught:
             web_folders.w_folder_rule(self.contract, {**body, 'action': 'save', 'expected_revision': 0,
                                                      'plan_version': preview['plan_version']})
+        self.assertEqual(caught.exception.code, 'errors.folderRules.planChanged')
+        self.assertEqual(interface_text.text(f'server:{caught.exception.code}', language='en'),
+                         'The directory contents or credits have changed. Preview again.')
 
     def test_conflicts_keep_manual_and_external_relations(self):
         with self.contract.write_transaction() as connection:
             write_owned_fields(connection, [1], {'creator': '其他人'}, 'user:manual')
             upsert_asset_entity(connection, kind='creator', name='其他人', asset_id=1, role='creator', source='user:manual')
+        preview = web_folders.w_folder_preview(self.contract, self.rule())
+        self.assertEqual([(row['reason'], row['reason_code']) for row in preview['conflicts']],
+                         [('已有不同的归属', 'labels.folderRules.conflict.differentOwner')])
         result = self.save()
         self.assertEqual((result['applied'], result['conflicts']), (1, 1))
         with self.contract.read_connection() as connection:
@@ -171,7 +188,7 @@ class MediaFolderTests(unittest.TestCase):
     def test_performer_and_seller_use_existing_entity_contracts(self):
         self.save(purpose='performer', name='演示人物')
         with self.contract.read_connection() as connection:
-            self.assertEqual(connection.execute("SELECT count(*) FROM asset_tag WHERE tag='演员:演示人物'").fetchone()[0], 2)
+            self.assertEqual(connection.execute("SELECT count(*) FROM asset_tag WHERE tag='performer:演示人物'").fetchone()[0], 2)
         self.save(purpose='seller', name='演示卖家')
         with self.contract.read_connection() as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM entity_classification WHERE value='seller' AND status='approved'").fetchone()[0], 1)

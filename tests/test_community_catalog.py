@@ -1,16 +1,25 @@
 """社区来源的解析与封面比对：AVBase、JavBus、javdb 各自的页面形状，以及图源印证与只有一个图源时的退路。"""
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
+import httpx
 from PIL import Image
 
-from peach.community_catalog import COMMUNITY_SOURCES, IMAGE_LIMIT, community_sources_for, verified_cover
+from peach.community_catalog import COMMUNITY_SOURCES, IMAGE_LIMIT, _download, community_sources_for, verified_cover
 from peach.http import HttpResponse
 from peach.jav_cover_fetch import Candidate, NotFound, Unavailable, _fetch
-from peach.sources import (SITE_SOURCES, AVBaseSource, FailureReason, JavBusSource, JavDBSource, Page, Session,
-                           SourceFailure)
-from peach.sources.javdb import actresses as javdb_actresses
+from peach.javdb_genres import page_genres
+from peach.javdb_public import (PUBLIC_API, PublicBudgetExceeded, PublicIdentityAmbiguous, PublicNotFound,
+                                PublicSourcePaused, PublicSourceUnavailable)
+from peach.library_processing import _previous_order
+from peach.scraping_access import SourcePaused
+from peach.sources import (SITE_SOURCES, AVBaseSource, FailureReason, JavBusSource, JavDBPublicSource, JavDBSource,
+                           Page, Session, SourceFailure)
+from peach.sources.javdb import actresses as javdb_actresses, public_record
 
 
 def gradient(width, height, rising=True):
@@ -253,6 +262,7 @@ class CommunityCatalogTests(unittest.TestCase):
     def test_javdb_payload_equals_the_snapshot_shape_field_for_field(self):
         expected = {
             "id": "ABW-358", "source_url": "https://javdb.com/v/Zb7mX", "title": TITLE,
+            "origin_title": "", "display_title": TITLE, "source_id": "Zb7mX", "javdb_rule": 2,
             "actresses": [{"japanese_name": "涼森れむ", "profile_source": "javdb", "external_id": "a"}],
             "maker": "プレステージ", "label": "", "series": "", "director": "", "release_date": "2023-05-23",
             "runtime": 210, "genres": [], "cover_urls": [JAVDB_COVER], "cover_url": JAVDB_COVER}
@@ -311,6 +321,81 @@ class VerifiedCoverTests(unittest.TestCase):
         works = [("avbase", {"cover_urls": []}), ("javdb", {"cover_urls": [JAVDB_COVER]})]
         with self.assertRaisesRegex(NotFound, '无 JavDB 水印'):
             verified_cover(serve({JAVDB_COVER: gradient(800, 534)}), "IPX-060", works)
+
+    def test_a_javdb_only_cover_is_used_when_the_watermark_fallback_is_on(self):
+        """#531：设置打开后，只剩 JavDB 水印图时用它补空；别家有图时照旧用别家的。"""
+        works = [("avbase", {"cover_urls": []}), ("javdb", {"cover_urls": [JAVDB_COVER]})]
+        candidate, size, _data, origins = verified_cover(
+            serve({JAVDB_COVER: gradient(800, 534)}), "IPX-060", works, allow_watermarked=True)
+        self.assertEqual((candidate.url, size, origins), (JAVDB_COVER, (800, 534), ()))
+        both = [("javbus", {"cover_urls": [JAVBUS_COVER]}), ("javdb", {"cover_urls": [JAVDB_COVER]})]
+        candidate, *_rest = verified_cover(
+            serve({JAVBUS_COVER: gradient(800, 538), JAVDB_COVER: gradient(800, 534)}), "ABW-358", both,
+            allow_watermarked=True)
+        self.assertEqual(candidate.url, JAVBUS_COVER)
+
+    def test_a_picture_cut_off_on_the_network_keeps_the_answer_retryable(self):
+        """#342：JavBus 那张断在连接、5xx 或冷却上时，剩下的 javdb 图凑不成答复，不能当「没有」记一周。"""
+        works = [("javbus", {"cover_urls": [JAVBUS_COVER]}), ("javdb", {"cover_urls": [JAVDB_COVER]})]
+        pages = {JAVBUS_COVER: gradient(800, 538), JAVDB_COVER: gradient(800, 534)}
+
+        def failing(failure, pages=pages):
+            def call(request, timeout, limit):
+                if request.url == JAVBUS_COVER:
+                    if isinstance(failure, int):
+                        return HttpResponse(failure, {}, b"", request.url)
+                    raise failure
+                return serve(pages)(request, timeout, limit)
+            return call
+
+        conflicting = {**pages, JAVBUS_COVER: gradient(800, 538, rising=False),
+                       DMM_COVER: gradient(800, 538, rising=False)}
+        failures = ((httpx.ConnectError("proxy down"), Unavailable), (httpx.ReadTimeout("read timeout"), Unavailable),
+                    (503, Unavailable), (404, Unavailable), (SourcePaused("errors.scrapingAccess.coolingDown"), SourcePaused))
+        for failure, expected in failures:
+            with self.subTest(failure=failure), patch("peach.jav_cover_fetch.time.sleep"):
+                # 只剩 javdb 带水印的那张；或另两家各给一张对不上：没下到的 JavBus 那张都可能改变结论。
+                for served, answered, reason in (
+                        (pages, works, "^已检查的封面中没有找到无 JavDB 水印的版本，另有 1 张下载失败$"),
+                        (conflicting, [*works, ("avbase", {"cover_urls": [DMM_COVER]})],
+                         "^dmm、javdb 给的封面不是同一张图.*；另有 1 张封面没下载到$")):
+                    with self.assertRaisesRegex(expected, reason) as caught:
+                        verified_cover(failing(failure, served), "ABW-358", answered)
+                    self.assertNotIsInstance(caught.exception, NotFound)
+                # 下到的图全出自一个图源时照旧用它：别家那张没下到不挡已经能用的封面。
+                candidate, _size, _data, origins = verified_cover(
+                    failing(failure, {DMM_COVER: gradient(800, 538)}), "ABW-358",
+                    [works[0], ("avbase", {"cover_urls": [DMM_COVER]})])
+                self.assertEqual((candidate.url, origins), (DMM_COVER, ()))
+        with self.assertRaisesRegex(NotFound, "无 JavDB 水印"):
+            verified_cover(serve(pages), "ABW-358", [("javbus", {"cover_urls": []}), works[1]])
+
+    def test_a_site_cut_off_while_another_answers_keeps_the_cover_retryable(self):
+        """#342：JavBus 作品页断线、AVBase 说没有、javdb 答上；只剩 javdb 带水印的图，不是「来源没有封面」。
+
+        javdb 一档的接口固定为未取得，由详情页答上（ADR-0160）：全局 `PUBLIC_API` 用真实传输，不拦会连外网。
+        """
+        from peach.library_processing import LibraryMetadataProvider
+        self.enterContext(patch.object(PUBLIC_API, "movie", side_effect=PublicSourceUnavailable("errors.javdbPublic.unavailable")))
+        pages = {JAVDB_SEARCH: JAVDB_RESULTS, JAVDB_DETAIL: JAVDB_PAGE, JAVDB_COVER: gradient(800, 534)}
+        asked = []
+
+        def transport(request, timeout, limit):
+            asked.append(request.url)
+            if request.url == JAVBUS_WORK:
+                raise httpx.ConnectError("proxy down")
+            return serve(pages)(request, timeout, limit)
+
+        provider = LibraryMetadataProvider.__new__(LibraryMetadataProvider)
+        provider.transport = transport
+        covers = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch("peach.jav_cover_fetch.time.sleep"), \
+                patch("peach.jav_cover_fetch.best_cover", side_effect=NotFound("errors.javCoverFetch.noCandidates")), \
+                self.assertRaisesRegex(Unavailable, "JavBus") as caught:
+            provider.cover("ABW-358", covers)
+        self.assertNotIsInstance(caught.exception, NotFound)
+        self.assertFalse((covers / "ABW-358.jpg").exists())
+        self.assertIn(JAVDB_DETAIL, asked)
 
     def test_a_small_official_cover_counts_as_the_second_origin(self):
         works = [("javdb", {"cover_urls": [JAVDB_COVER]})]
@@ -413,8 +498,129 @@ class SourceChoiceTests(unittest.TestCase):
         self.assertEqual(community_sources_for(""), ())
 
     def test_a_korean_mib_code_asks_nobody(self):
-        """`YUJ-103` 在 JAV 目录站上是另一部片，问回来的值只能靠人一条条认出来。"""
-        self.assertEqual(community_sources_for("YUJ-103"), ())
+        """MIB 番号与日本片同形，问 JAV 目录站拿回的是别的作品，只能靠人一条条认出来。"""
+        self.assertEqual(community_sources_for("AIN-203"), ())
+
+
+#: 接口类别按 (作品类型, id) 换回详情页原词；测试只登记这几项。
+PUBLIC_GENRES = {"0:28": "單體作品", "0:57": "美臀", "0:74": "肛門・肛交", "3:11": "私人攝影"}
+PUBLIC_MOVIE = {
+    "id": "Zb7mX", "type": 0, "number": "ABW-358", "title": "顯示標題", "origin_title": TITLE,
+    "maker_name": "PRESTIGE,プレステージ", "publisher_name": None, "series_name": None, "director_name": None,
+    "release_date": "2023-05-23", "duration": 210,
+    "cover_url": "https://tp.spfcas.com/rhe951l4q/covers/zb/Zb7mX.jpg",
+    "actors": [{"id": "a", "name": "涼森れむ", "gender": 0}, {"id": "m", "name": "男優", "gender": 1}],
+    "tags": [{"id": "28", "name": "单体作品"}, {"id": "57", "name": "屁股"}, {"id": "74", "name": "肛交"},
+             {"id": "299", "name": "数位马赛克"}]}
+
+
+class PublicSourceTests(unittest.TestCase):
+    """刮削的 javdb 一问走匿名接口：记录与详情页同形，类别按 id 换回原词，失败按缺失、歧义、冷却分档。"""
+
+    def setUp(self):
+        for patcher in (patch.dict("peach.javdb_genres.GENRES", PUBLIC_GENRES, clear=True),
+                        patch("peach.javdb_genres.HIDDEN", frozenset({"0:299"}))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_public_record_has_the_page_snapshot_shape_and_page_genre_words(self):
+        payload = public_record(PUBLIC_MOVIE).payload()
+        page = JavDBSource().parse(Page("https://javdb.com/v/Zb7mX", JAVDB_PAGE), "ABW-358").payload()
+        self.assertEqual(set(payload), set(page))
+        self.assertEqual(payload["genres"], ["單體作品", "美臀", "肛門・肛交"], "译名不进词表，详情页不显示的类别不投出")
+        self.assertEqual((payload["title"], payload["display_title"], payload["origin_title"]),
+                         (TITLE, "顯示標題", TITLE))
+        self.assertEqual(payload["actresses"], [{"japanese_name": "涼森れむ", "profile_source": "javdb", "external_id": "a"}])
+        self.assertEqual((payload["maker"], payload["label"], payload["source_url"], payload["source_id"]),
+                         ("プレステージ", "", "https://javdb.com/v/Zb7mX", "Zb7mX"))
+        record = public_record(PUBLIC_MOVIE)
+        self.assertEqual((record.source, record.provenance), ("javdb", "javdb-api"))
+
+    def test_an_unknown_genre_id_withholds_tags_instead_of_guessing(self):
+        movie = {**PUBLIC_MOVIE, "tags": [*PUBLIC_MOVIE["tags"], {"id": "91", "name": "乳房"}]}
+        self.assertIsNone(page_genres(movie))
+        self.assertNotIn("genres", public_record(movie).payload())
+        self.assertEqual(page_genres({**PUBLIC_MOVIE, "type": 1, "tags": [{"id": "28", "name": "单体作品"}]}), None,
+                         "类别 id 按作品类型分开登记")
+
+    def test_fc2_seller_is_evidence_label_not_studio(self):
+        movie = {**PUBLIC_MOVIE, "type": 3, "number": "FC2-1108030", "maker_name": "至高ぷれみあ！",
+                 "tags": [{"id": "11", "name": "ハメ撮り"}]}
+        payload = public_record(movie).payload()
+        self.assertEqual((payload["maker"], payload["label"], payload["genres"]), ("", "至高ぷれみあ！", ["私人攝影"]))
+
+    def test_query_maps_public_answers_without_holding_the_page_cooldown(self):
+        session = Session(serve({}))
+        cases = ((PublicNotFound("errors.javdbPublic.notFound"), FailureReason.NOT_FOUND),
+                 (PublicIdentityAmbiguous("errors.javdbPublic.identityAmbiguous", {"identities": "Aa1"}), FailureReason.PARSE_ERROR),
+                 (PublicBudgetExceeded("errors.javdbPublic.budgetExceeded"), FailureReason.TIMEOUT))
+        for error, reason in cases:
+            with self.subTest(error=type(error).__name__), patch.object(PUBLIC_API, "movie", side_effect=error):
+                with self.assertRaises(SourceFailure) as caught:
+                    JavDBPublicSource().query("ABW-358", session=session)
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertEqual(caught.exception.cooldown_action, "")
+        with patch.object(PUBLIC_API, "movie", side_effect=PublicIdentityAmbiguous("errors.javdbPublic.identityAmbiguous", {"identities": "x"})):
+            with self.assertRaises(SourceFailure) as caught:
+                JavDBPublicSource().query("ABW-358", session=session)
+        self.assertEqual(caught.exception.detail, "identity_ambiguous")
+        self.assertIs(SITE_SOURCES["javdb"], JavDBPublicSource)
+
+    def test_query_reads_the_detail_page_when_the_api_cannot_answer(self):
+        pages = {JAVDB_SEARCH: JAVDB_RESULTS, JAVDB_DETAIL: JAVDB_PAGE}
+        for error in (PublicSourceUnavailable("errors.javdbPublic.unavailable"), PublicSourcePaused("errors.javdbPublic.sourcePaused")):
+            with self.subTest(error=type(error).__name__), patch.object(PUBLIC_API, "movie", side_effect=error):
+                record = JavDBPublicSource().query("ABW-358", session=Session(serve(pages)))
+            self.assertEqual((record.source, record.provenance, record.code), ("javdb", "javdb-page", "ABW-358"))
+            self.assertEqual(record.payload(), work(JavDBSource(), pages, "ABW-358"))
+        with patch.object(PUBLIC_API, "movie", side_effect=PublicSourceUnavailable("errors.javdbPublic.unavailable")):
+            with self.assertRaises(SourceFailure) as caught:
+                JavDBPublicSource().query("ABW-358", session=Session(serve({
+                    JAVDB_SEARCH: "<title>登入 | JavDB</title>".encode()})))
+        self.assertEqual(caught.exception.reason, FailureReason.AUTH_REQUIRED, "详情页那一问的失败按详情页分档")
+
+    def test_query_returns_the_public_record(self):
+        with patch.object(PUBLIC_API, "movie", return_value=PUBLIC_MOVIE) as movie:
+            record = JavDBPublicSource().query("ABW-358", session=Session(serve({})))
+        movie.assert_called_once_with("ABW-358")
+        self.assertEqual((record.code, record.studio, record.runtime), ("ABW-358", "プレステージ", 210))
+
+    def test_wrapped_public_cover_is_unwrapped_before_comparison(self):
+        body = gradient(800, 538)
+        wrapped = bytes(value ^ 0x7F for value in body)
+        url = PUBLIC_MOVIE["cover_url"]
+        found, outcome = _download(serve({url: wrapped}), Candidate("tp.spfcas.com", url, ""), deadline=None)
+        self.assertEqual((outcome, found.size), ("fetched", (800, 538)))
+
+    def test_same_people_in_another_order_keep_the_previous_candidate_order(self):
+        first = [{"name": "七沢みあ", "external_id": "NPD3"}, {"name": "初川みなみ", "external_id": "E6MM"}]
+        group = {"candidates_json": json.dumps([{"source": "javdb", "value": first}], ensure_ascii=False)}
+        swapped = {"value": list(reversed(first)), "display_value": "初川みなみ、七沢みあ", "warnings": []}
+        self.assertEqual(_previous_order(group, "javdb", swapped)["value"], first)
+        self.assertEqual(_previous_order(group, "javdb", swapped)["display_value"], "七沢みあ、初川みなみ")
+        other = {"value": [first[0]], "display_value": "七沢みあ", "warnings": []}
+        self.assertIs(_previous_order(group, "javdb", other), other)
+        self.assertIs(_previous_order(group, "javbus", swapped), swapped)
+        self.assertIs(_previous_order(None, "javdb", swapped), swapped)
+
+    def test_genre_table_aligns_by_position_infers_hidden_genres_and_refuses_conflicts(self):
+        from scripts.generate_javdb_genres import align
+        rows = [{"type": 0, "api": [{"id": "57", "name": "屁股"}, {"id": "299", "name": "数位马赛克"}],
+                 "html": ["美臀"]},
+                {"type": 0, "api": [{"id": "57", "name": "美臀"}, {"id": "30", "name": "女大学生"}],
+                 "html": ["美臀", "女大學生"]},
+                {"type": 1, "api": [{"id": "30", "name": "3P"}], "html": ["3P"]},
+                {"type": 0, "api": [{"id": "30", "name": "3P"}], "html": ["3P"]},
+                {"type": 0, "api": [{"id": "8", "name": "精选综合"}], "html": []},
+                {"type": 0, "api": [{"id": "65", "name": "苗条"}, {"id": "65", "name": "苗条"}], "html": ["苗條"]},
+                {"type": 0, "api": [{"id": "57", "name": "美臀"}, {"id": "390", "name": "LTX破解"}], "html": ["美臀"]},
+                {"type": 0, "api": [{"id": "65", "name": "苗条"}, {"id": "299", "name": "数位马赛克"}], "html": ["苗條"]}]
+        table, hidden, conflicts, skipped = align(rows)
+        self.assertEqual(table, {"0:57": "美臀", "0:65": "苗條", "1:30": "3P"},
+                         "重复类别先去重；只多出详情页不显示的那项时其余照样对齐")
+        self.assertEqual(hidden, ["0:299"], "只有一部作品为证的 390 不算详情页不显示")
+        self.assertEqual(conflicts, {"0:30": ["3P", "女大學生"]})
+        self.assertEqual(skipped, 2)
 
 
 if __name__ == "__main__":

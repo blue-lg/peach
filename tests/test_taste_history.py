@@ -23,6 +23,37 @@ from peach.taste_history import (
 )
 
 
+class TasteTextTests(unittest.TestCase):
+    """口味分析与统计页按 id 拼出来的 code（维度、证据来源、存储卷、置信度、报告各节）都有中英文。"""
+
+    def test_every_taste_code_built_from_an_id_has_both_languages(self):
+        from peach import interface_text, taste_preferences, web_stats
+        codes = {f"taste.category.{name}" for name in taste_history.CATEGORY_TERMS}
+        codes |= {f"taste.evidence.{name}" for name in taste_history.EVIDENCE_SOURCES}
+        codes |= {f"taste.dimension.{kind}" for kind in taste_preferences.WEIGHTS}
+        codes |= {f"taste.confidence.{level}" for level in ("high", "medium", "early")}
+        codes |= {f"taste.volume.{kind}.{form}" for kind in web_stats.STORAGE_KINDS for form in ("name", "numbered")}
+        codes |= set(web_stats.QUALITY_LABEL_CODES.values())
+        codes |= {f"taste.report.{key}" for key in (
+            "title", "generatedAt", "range", "none", "visits", "bookmarks", "sources", "privacy",
+            "candidate", "signals", "nothingExtracted", "section.categories", "section.tags",
+            "section.creators", "section.domains")}
+        for language in ("zh-CN", "en"):
+            with self.subTest(language):
+                self.assertEqual(sorted(code for code in codes if not interface_text.has(f"server:{code}", language)), [])
+        self.assertEqual(interface_text.text("server:taste.category.feet", None, "en"), "Feet")
+
+    def test_reasons_carry_their_codes_and_render_in_english(self):
+        from peach.taste_preferences import preference_score
+        row = {"entities": {"tag": {1}}}
+        score, reasons = preference_score(row, {"tag": {1: .5}}, {"tag": {1: "恋足"}},
+                                          {"tag": {1: ["watched", "browsing"]}})
+        self.assertEqual(reasons, ["标签偏好：恋足（浏览记录、观看与反馈）"])
+        self.assertEqual(row["reason_codes"], ["taste.reason.line"])
+        self.assertEqual(taste_history.taste_text(row["reason_codes"][0], row["reason_params"][0], "en"),
+                         "Tag preference: 恋足 (Browsing history, Watching and feedback)")
+
+
 class TasteHistoryTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -68,6 +99,12 @@ class TasteHistoryTests(unittest.TestCase):
             failed = refresh_bookmarks([source], store)
         self.assertEqual(failed[0]["status"], "failed")
         self.assertNotIn("私有标题", str(failed))
+        # 资料名不带写死的「书签」后缀，由 `kind` 交给界面按语言写。
+        self.assertEqual((failed[0]["profile"], failed[0]["kind"]), ("default", "bookmarks"))
+        from peach.web_stats import BOOKMARK_PROFILE_CODE, _refresh_warnings
+        warning = _refresh_warnings(failed)
+        self.assertEqual(warning["warning_params"][0]["profile"]["code"], BOOKMARK_PROFILE_CODE)
+        self.assertTrue(warning["warnings"][0].startswith("firefox · default · 书签："), warning["warnings"][0])
         with closing(sqlite3.connect(store)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM history_bookmark").fetchone()[0], 1)
 
@@ -78,7 +115,7 @@ class TasteHistoryTests(unittest.TestCase):
         self.assertEqual(import_history_exports([path], self.root / "store.sqlite")[0]["bookmarks"], 1)
         html = self.root / "普通页面.html"
         html.write_text('<a href="https://example.com">普通页面</a>', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "书签文件未取得"):
+        with self.assertRaisesRegex(ValueError, "书签文件读取失败"):
             import_history_exports([html], self.root / "invalid.sqlite")
         self.assertFalse((self.root / "invalid.sqlite").exists())
 
@@ -276,7 +313,7 @@ class TasteHistoryTests(unittest.TestCase):
         path = self.root / "History"
         path.write_bytes(b"not a sqlite database")
         with mock.patch("peach.taste_history.discover_history_sources", return_value=[]):
-            with self.assertRaisesRegex(ValueError, "历史文件未取得"):
+            with self.assertRaisesRegex(ValueError, "无法读取浏览器历史文件"):
                 configure_browser(self.root / "private.sqlite", "add", {"name": "custom", "path": str(path)})
 
     def test_download_history_does_not_hide_web_history_in_same_profile(self):
@@ -504,10 +541,110 @@ class TasteHistoryTests(unittest.TestCase):
         analysis = dashboard["analysis"]
         self.assertEqual(analysis["confidence"]["level"], "early")
         self.assertTrue(any("足系" in row["text"] for row in analysis["points"]))
+        # 「Peach 偏好」那条除了拼好的一句，还带结构化的标签名与作品数，页面据此画成可点的标签。
+        peach_point = next(row for row in analysis["points"] if row["label_code"] == "taste.point.peach")
+        self.assertEqual(peach_point["items"], [{"name": "feet", "count": 1}])
+        self.assertTrue(all("items" not in row for row in analysis["points"] if row is not peach_point))
         explore_tags = {row["tag"] for row in analysis["explore"]}
         self.assertTrue({"游戏同人", "恋足"}.issubset(explore_tags))
         self.assertTrue(all(row["items"] > 0 for row in analysis["explore"]))
         self.assertIn("不合口味", analysis["next_steps"][-1]["detail"])
+        # 英文界面按 code 重排：维度名换成英文，标签名、创作者名是内容照原样。
+        english = [taste_history.taste_text(row["text_code"], row["text_params"], "en") for row in analysis["points"]]
+        self.assertTrue(any("Feet" in text for text in english))
+        self.assertEqual(taste_history.taste_text(analysis["confidence"]["label_code"], None, "en"), "Still learning")
+        self.assertIn("disliked", taste_history.taste_text(
+            analysis["next_steps"][-1]["detail_code"], analysis["next_steps"][-1]["detail_params"], "en"))
+        self.assertEqual(alice["evidence_codes"], ["taste.evidence.browsing", "taste.evidence.peach"])
+
+    def test_identity_signals_are_judged_once_per_url_and_survive_unrelated_ledger_writes(self):
+        """同一网址重复访问只判一次身份、计数照样按次；账本里与身份无关的写入不触发重判。"""
+        exported = self.root / "history.json"
+        exported.write_text(json.dumps([
+            {"url": "https://onlyfans.com/alice", "dt": 1_700_000_000, "metadata": None},
+            {"url": "https://onlyfans.com/alice", "dt": 1_700_000_100, "metadata": None},
+            {"url": "https://fansly.com/bob", "dt": 1_700_000_200, "metadata": None},
+        ]), encoding="utf-8")
+        store = self.root / "sources" / "history.sqlite"
+        import_history_exports([exported], store, host="test-host")
+        ledger = self.root / "ledger.db"
+        from peach import taste_evidence
+        judged = []
+        original = taste_evidence.browser_entities
+
+        def counted(url, *args, **kwargs):
+            judged.append(url)
+            return original(url, *args, **kwargs)
+
+        with closing(sqlite3.connect(ledger)) as db, \
+                mock.patch.object(taste_evidence, "browser_entities", side_effect=counted):
+            db.row_factory = sqlite3.Row
+            db.executescript(
+                "CREATE TABLE asset(id INTEGER PRIMARY KEY,creator TEXT,studio TEXT,play_count INTEGER,"
+                "play_seconds REAL,o_count INTEGER,rating INTEGER,feedback TEXT,last_played REAL);"
+                "CREATE TABLE asset_preference(profile_id TEXT,asset_id INTEGER,liked INTEGER);"
+                "CREATE TABLE entity(id INTEGER PRIMARY KEY,kind TEXT,canonical_name TEXT,normalized_name TEXT);"
+                "CREATE TABLE entity_alias(entity_id INTEGER,alias TEXT);"
+                "CREATE TABLE asset_entity(asset_id INTEGER,entity_id INTEGER);"
+                "INSERT INTO asset VALUES(1,NULL,NULL,0,0,0,0,NULL,NULL);"
+                "INSERT INTO entity VALUES(2,'creator','Alice Canonical','alice canonical');"
+                "INSERT INTO entity_alias VALUES(2,'alice');")
+            first = build_taste_dashboard(store, db)
+            self.assertEqual(sorted(judged), ["https://fansly.com/bob", "https://onlyfans.com/alice"])
+            db.execute("UPDATE asset SET play_count=5 WHERE id=1")
+            unrelated = build_taste_dashboard(store, db)
+            self.assertEqual(len(judged), 2)
+            db.execute("INSERT INTO entity VALUES(3,'performer','Bob','bob')")
+            build_taste_dashboard(store, db)
+            self.assertEqual(len(judged), 4)
+        visits = {row["name"]: row["web_visits"] for row in first["rankings"]["browser_creators"]}
+        self.assertEqual(visits["Alice Canonical"], 2)
+        self.assertEqual(unrelated["rankings"]["browser_creators"], first["rankings"]["browser_creators"])
+
+    def test_identity_signals_follow_the_rows_they_were_judged_from(self):
+        """口味刷新逐个来源提交历史库：读完行之后、判身份之前又写进一批，判出的信号仍记在
+        读出那批行的版本下，下一次用新行算时不会命中旧信号、按位置错配丢掉新访问。"""
+        def export(name, url, moment):
+            path = self.root / name
+            path.write_text(json.dumps([{"url": url, "dt": moment, "metadata": None}]), encoding="utf-8")
+            return path
+
+        store = self.root / "sources" / "history.sqlite"
+        import_history_exports([export("a.json", "https://onlyfans.com/alice", 1_700_000_000)],
+                               store, host="test-host")
+        original = taste_history._linked_signals
+        writes = []
+
+        def commit_then_judge(history_store, cached, ledger_connection):
+            if not writes:
+                writes.append(import_history_exports(
+                    [export("b.json", "https://fansly.com/bob", 1_700_000_100)], store, host="test-host"))
+            return original(history_store, cached, ledger_connection)
+
+        with closing(sqlite3.connect(self.root / "ledger.db")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(
+                "CREATE TABLE asset(id INTEGER PRIMARY KEY,creator TEXT,studio TEXT,play_count INTEGER,"
+                "play_seconds REAL,o_count INTEGER,rating INTEGER,feedback TEXT,last_played REAL);"
+                "CREATE TABLE asset_preference(profile_id TEXT,asset_id INTEGER,liked INTEGER);"
+                "CREATE TABLE entity(id INTEGER PRIMARY KEY,kind TEXT,canonical_name TEXT,normalized_name TEXT);"
+                "CREATE TABLE entity_alias(entity_id INTEGER,alias TEXT);"
+                "CREATE TABLE asset_entity(asset_id INTEGER,entity_id INTEGER);"
+                "INSERT INTO entity VALUES(2,'creator','Alice Canonical','alice canonical');"
+                "INSERT INTO entity VALUES(3,'creator','Bob Canonical','bob canonical');"
+                "INSERT INTO entity_alias VALUES(2,'alice');"
+                "INSERT INTO entity_alias VALUES(3,'bob');")
+            with mock.patch.object(taste_history, "_linked_signals", side_effect=commit_then_judge):
+                first = build_taste_dashboard(store, db)
+            second = build_taste_dashboard(store, db)
+        self.assertEqual(len(writes), 1)
+
+        def canonical(dashboard):
+            return {row["name"]: row["web_visits"] for row in dashboard["rankings"]["browser_creators"]
+                    if row["name"].endswith("Canonical")}
+
+        self.assertEqual(canonical(first), {"Alice Canonical": 1})
+        self.assertEqual(canonical(second), {"Alice Canonical": 1, "Bob Canonical": 1})
 
     def test_history_is_parsed_once_per_store_version(self):
         def export(name, url, moment):

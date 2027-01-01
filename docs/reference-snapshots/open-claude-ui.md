@@ -1,6 +1,6 @@
 # Open Claude UI 阅读与取舍
 
-本文件是人工阅读笔记，不登记为可被线上字节覆盖的上游快照。原文、版本与哈希登记在 [reference-sources.json](../reference-sources.json) 的 `open-claude-ui-*` 条目；采用的原则见 [Peach 设计准则](../DESIGN_GUIDELINES.md)。
+本文件是人工阅读笔记，不登记为可被线上字节覆盖的上游快照。版本、哈希与许可登记在 [reference-sources.json](../reference-sources.json) 的 `open-claude-ui-*` 条目；采用的原则见 [Peach 设计准则](../dev/DESIGN_GUIDELINES.md)。
 
 ## 证据范围
 
@@ -8,7 +8,7 @@
 - 阅读七篇设计手册、`code-examples/` 全部 32 个文件（30 个 TS／TSX 模块、CSS 与 Tailwind 配置）、包入口、清单、TypeScript 配置和资产说明；Storybook 核对资源加载与演示入口，未执行组件或安装上游依赖。
 - **实测（源码读取）**：公开仓库的代码、配置与本文指出的实现分支可按固定版本复查。上游 Storybook 的浏览器视觉、交互和 Claude 官方原始 bundle 均为 **未取得**。
 - **推导**：从代码分支得出的能力边界与失败条件。**推断**：迁移至 Peach 的产品收益，须在实际实现时验收。作者关于「官方精确还原」「生产级」「消除色阶断层」的描述不作为 Peach 实测结论。
-- MIT 原文保存在 [许可证](upstream/open-claude-ui-license.txt)。快照保留原文字节与版权声明；生产代码没有消费上游模块。
+- 上游许可为 MIT，见登记 revision 上的 [LICENSE](https://github.com/Caho1/open-claude-ui/blob/501c05a587404048c6877b1358b70d4a17f20169/LICENSE)。生产代码没有消费上游模块。
 
 ## 七篇手册的采用范围
 

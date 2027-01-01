@@ -195,6 +195,21 @@ class InstallerHandoffTests(unittest.TestCase):
         with patch.object(desktop_installer.distribution, "standalone", return_value=False):
             self.assertEqual(desktop_installer.main("--installer-stop"), 2)
 
+    def test_stop_gives_up_at_once_when_no_stop_message_reaches_the_tray(self):
+        with patch("peach.windows_restart.find_tray_windows", return_value=(TrayWindow(10, 20),)), \
+                patch("peach.windows_restart.post_stop", return_value=False), \
+                patch.object(desktop_installer.time, "sleep") as sleep:
+            self.assertFalse(desktop_installer.stop(self.root))
+        sleep.assert_not_called()
+
+    def test_a_tray_that_closed_before_the_message_counts_as_stopped(self):
+        windows = [(TrayWindow(10, 20),), (), ()]
+        with patch("peach.windows_restart.find_tray_windows", side_effect=lambda _: windows.pop(0)), \
+                patch("peach.windows_restart.post_stop", return_value=False), \
+                patch.object(desktop_installer, "_running_from", return_value=[]), \
+                patch.object(desktop_installer.time, "sleep"):
+            self.assertTrue(desktop_installer.stop(self.root))
+
     def test_stop_waits_for_the_tray_to_exit(self):
         windows = [(TrayWindow(10, 20),), (TrayWindow(10, 20),), ()]
         with patch("peach.windows_restart.find_tray_windows", side_effect=lambda _: windows.pop(0)), \
@@ -203,6 +218,17 @@ class InstallerHandoffTests(unittest.TestCase):
                 patch.object(desktop_installer.time, "sleep"):
             self.assertTrue(desktop_installer.stop(self.root))
         post.assert_called_once_with(20)
+
+    def test_a_taskkill_that_never_returns_does_not_hold_the_installer(self):
+        running = [[7], [7], [7]]
+        hung = subprocess.TimeoutExpired(["taskkill"], desktop_installer.TASKKILL_SECONDS)
+        with patch("peach.windows_restart.find_tray_windows", return_value=()), \
+                patch.object(desktop_installer, "_running_from", side_effect=lambda _: running.pop(0)), \
+                patch.object(desktop_installer.subprocess, "run", side_effect=hung) as run, \
+                patch.object(desktop_installer.time, "sleep"), \
+                patch.object(desktop_installer.time, "monotonic", side_effect=[0, 100]):
+            self.assertFalse(desktop_installer.stop(self.root, timeout=1))
+        self.assertEqual(run.call_args.kwargs["timeout"], desktop_installer.TASKKILL_SECONDS)
 
     def test_the_uninstaller_that_called_us_is_not_a_stray(self):
         program = self.root / "Peach"

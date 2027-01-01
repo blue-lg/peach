@@ -1,7 +1,10 @@
 name: Release
 
+# 版本提交 `chore(release): 版本 X` 推上 master 时演练整条发布链（只构建、验收，不发布）；
+# `release_tag.py --ship` 等这次演练通过才打标签，标签上才发布（ADR-0121）。
 on:
   push:
+    branches: [master]
     tags: ["v*.*.*"]
   workflow_dispatch:
 
@@ -16,17 +19,22 @@ concurrency:
 env:
   PEACH_SENTRY_DSN: ${{ vars.PEACH_SENTRY_DSN }}
   PEACH_LIBRARY_SENTRY_DSN: ${{ vars.PEACH_LIBRARY_SENTRY_DSN }}
+  POSTHOG_PROJECT_TOKEN: ${{ vars.POSTHOG_PROJECT_TOKEN }}
+  POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+  PEACH_SOURCE_CACHE_BASE: https://downloads.peach.video/_sources
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
 
 jobs:
   validate:
     name: 核对发布提交与版本
+    # 其余作业都依赖它：普通的 master 推送在这里就结束，只有版本提交、标签与手动运行往下走。
+    if: "${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'chore(release): 版本 ') }}"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: 核对标签提交的主线 CI
@@ -42,31 +50,25 @@ jobs:
     name: Windows FFmpeg 与对应源码
     runs-on: ubuntu-latest
     needs: validate
+    if: github.ref_type != 'tag'
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
-      - name: 复用固定源码的媒体工具与对应源码包
-        id: media-cache
-        uses: actions/cache@v6.1.0
-        with:
-          key: windows-media-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build_ffmpeg_windows.sh', 'scripts/dav1d-mingw64.ini', 'scripts/build_untrunc_windows.sh', 'scripts/fetch_ffmpeg_sources.py', 'scripts/fetch_untrunc_sources.py', 'scripts/ffmpeg-sources.json', 'scripts/untrunc-sources.json') }}
-          path: |
-            build/ffmpeg-windows/ffmpeg
-            build/ffmpeg-windows/ffmpeg-corresponding-source.zip
-            build/untrunc-windows/untrunc
-            build/untrunc-windows/untrunc-corresponding-source.zip
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: 安装交叉编译工具
-        if: steps.media-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix mingw-w64-x86-64-dev nasm pkg-config python3 clang meson ninja-build ca-certificates curl xz-utils
-      - name: 构建固定版本媒体工具
-        if: steps.media-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build_ffmpeg_windows.sh build/ffmpeg-windows
-      - name: 构建固定版本索引修复工具
-        if: steps.media-cache.outputs.cache-hit != 'true'
-        run: bash scripts/build_untrunc_windows.sh build/untrunc-windows
-      - uses: actions/upload-artifact@v7
+          sudo apt-get install -y build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix mingw-w64-x86-64-dev nasm pkg-config python3 clang meson ninja-build cmake ca-certificates curl xz-utils
+      - name: 核对媒体构建身份
+        id: media-identity
+        run: echo "key=$(python3 scripts/media_build_cache.py windows --github-key)" >> "$GITHUB_OUTPUT"
+      - name: 复用固定源码的媒体工具与对应源码包
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.media-identity.outputs.key }}
+          path: build/media-cache/windows-x86_64
+      - name: 校验或构建媒体工具与对应源码包
+        run: python3 scripts/media_build_cache.py windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ffmpeg-windows
           if-no-files-found: error
@@ -74,7 +76,7 @@ jobs:
           path: |
             build/ffmpeg-windows/ffmpeg/
             build/ffmpeg-windows/ffmpeg-corresponding-source.zip
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: untrunc-windows
           if-no-files-found: error
@@ -87,15 +89,19 @@ jobs:
     name: Windows x64 独立测试包
     runs-on: windows-latest
     needs: ffmpeg
+    if: github.ref_type != 'tag'
     timeout-minutes: 40
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # 旧版客户端兼容核对要读每个已发布版本标签里的源码（ADR-0120）；默认的浅检出不带标签。
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '24'
           cache: npm
@@ -109,7 +115,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v${ReleaseVersion}") { throw 'Tag 与版本不一致' }
           "version=${ReleaseVersion}" >> $env:GITHUB_OUTPUT
       - name: 安装构建依赖
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -123,11 +129,11 @@ jobs:
       - name: 获取并校验 cloudflared 旁路文件
         shell: pwsh
         run: '& ./scripts/fetch_cloudflared.ps1 -OutputPath "$env:RUNNER_TEMP/cloudflared.exe"'
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ffmpeg-windows
           path: ${{ runner.temp }}/ffmpeg-build
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: untrunc-windows
           path: ${{ runner.temp }}/untrunc-build
@@ -143,13 +149,28 @@ jobs:
         run: '& ./scripts/test.ps1 -Scope packaging -Focus test_desktop_installer'
       - name: 构建独立目录包与安装包
         shell: pwsh
-        run: '& ./scripts/build_windows.ps1 -Installer -CloudflaredPath "$env:RUNNER_TEMP/cloudflared.exe" -FFmpegPath "$env:RUNNER_TEMP/ffmpeg-build/ffmpeg" -UntruncPath "$env:RUNNER_TEMP/untrunc-build/untrunc"'
+        run: '& ./scripts/build_windows.ps1 -Installer -RequireReporting -CloudflaredPath "$env:RUNNER_TEMP/cloudflared.exe" -FFmpegPath "$env:RUNNER_TEMP/ffmpeg-build/ffmpeg" -UntruncPath "$env:RUNNER_TEMP/untrunc-build/untrunc"'
+      - name: 上传 Windows 构建的浏览器 source maps
+        shell: pwsh
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: |
+          if (-not $env:SENTRY_AUTH_TOKEN -or -not $env:SENTRY_ORG -or -not $env:SENTRY_PROJECT) {
+            Write-Host '未配置 Sentry source map 上传环境，跳过上传。'
+            exit 0
+          }
+          npm --prefix frontend run sentry:upload
+          if ($LASTEXITCODE -ne 0) { throw '浏览器 source map 上传失败' }
       - name: 生成完整包、应用更新包与工具包
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release | Out-Null
           & ./.venv/Scripts/python.exe scripts/package_windows_release.py --source dist/Peach --output release --version '${{ steps.version.outputs.version }}' --lite-installer
           if ($LASTEXITCODE -ne 0) { throw '发行包拆分失败' }
+          & ./.venv/Scripts/python.exe scripts/windows_update_delta.py --output release --version '${{ steps.version.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'Windows 增量包未通过生成或重组校验，本版使用完整更新包' }
           Copy-Item 'dist/Peach-${{ steps.version.outputs.version }}-windows-x64-setup.exe' release/
           Copy-Item dist/ffmpeg-corresponding-source.zip release/
           Copy-Item dist/untrunc-corresponding-source.zip release/
@@ -158,8 +179,14 @@ jobs:
           Copy-Item scripts/smoke_split_update.py release/smoke_split_update.py
           python scripts/changelog.py --notes '${{ steps.version.outputs.version }}' --to release/RELEASE_NOTES.md
           if ($LASTEXITCODE -ne 0) { throw 'CHANGELOG.md 缺这一版的一节，不发没有说明的版本' }
-          Add-Content -LiteralPath release/RELEASE_NOTES.md -Value (Get-Content -Raw -Encoding utf8 release/DOWNLOADS.md) -Encoding utf8
-      - uses: actions/upload-artifact@v7
+      # 已装版本的更新代码改不了：用支持范围内每个版本标签里的代码原样读这一版的真实制品，
+      # 有一个版本装不上就不交出候选制品（ADR-0120）。取不到版本标签时同样失败，不跳过。
+      - name: 核对支持范围内的旧版客户端能升级到这一版
+        shell: pwsh
+        run: |
+          & ./.venv/Scripts/python.exe scripts/update_compat.py --packages release --version '${{ steps.version.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { throw '支持范围内的旧版客户端装不上这一版' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-candidate
           path: release/*
@@ -171,11 +198,22 @@ jobs:
     needs: windows
     runs-on: windows-latest
     timeout-minutes: 25
+    # 验收脚本核对随包 amane 运行时要读发行锁与桥脚本；验收宿主从同一检出加载辅助模块，
+    # 被测应用启动时清除 PYTHONPATH。
+    env:
+      PYTHONPATH: ${{ github.workspace }}\source\scripts
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: source
+          sparse-checkout: |
+            scripts
+            src/peach
+            tools/amane-bridge
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: desktop-candidate
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: 在源码树外验证开箱配置与应用
@@ -187,7 +225,7 @@ jobs:
       - name: 从应用更新包与独立工具包重建并验证运行
         shell: pwsh
         run: |
-          python smoke_split_update.py --version '${{ needs.windows.outputs.version }}' --destination split-candidate --prepare-with-app
+          python smoke_split_update.py --version '${{ needs.windows.outputs.version }}' --destination split-candidate --prepare-with-app --defer-face-models
           if ($LASTEXITCODE -ne 0) { throw '拆分制品与完整包不一致' }
           python smoke_desktop.py split-candidate/Peach/Peach.exe
           if ($LASTEXITCODE -ne 0) { throw '拆分制品运行验收失败' }
@@ -229,7 +267,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '任务保护与恢复验收失败' }
       - name: 保留制品验收失败日志
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: desktop-smoke-failure
           path: smoke-evidence/
@@ -239,6 +277,7 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }} 独立测试包
     needs: validate
+    if: github.ref_type != 'tag'
     strategy:
       fail-fast: false
       matrix:
@@ -248,41 +287,101 @@ jobs:
           - arch: x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # 媒体工具缓存未命中时要在 runner 上从源码编译 FFmpeg 与 untrunc，首轮冷编译耗时长。
+    timeout-minutes: 180
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       ARCHFLAGS: '-arch ${{ matrix.arch }}'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - uses: astral-sh/setup-uv@v10.3.0
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: 创建原生架构构建环境
         run: |
-          uv sync --locked --all-extras --python python
+          sync_args=(--locked --all-extras --python python)
+          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
+            # Intel 没有 cryptography 官方 wheel。静态链接避免 PyInstaller 合并 Python 与
+            # cryptography 各自使用的同名 OpenSSL dylib。
+            OPENSSL_DIR="$(brew --prefix openssl@3)"
+            export OPENSSL_DIR OPENSSL_STATIC=1
+            sync_args+=(--no-cache --no-binary-package cryptography)
+          fi
+          uv sync "${sync_args[@]}"
+          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
+            binding="$(.venv/bin/python -c 'from cryptography.hazmat.bindings import _rust; print(_rust.__file__)')"
+            dependencies="$(otool -L "$binding")"
+            if grep -Eq '/lib(ssl|crypto)(\.[0-9]+)*\.dylib' <<< "$dependencies"; then
+              echo "Intel cryptography 必须静态链接 OpenSSL" >&2
+              exit 1
+            fi
+          fi
           uv pip check --python .venv/bin/python
           npm ci --prefix frontend
+      - name: 安装固定版本的媒体编译工具
+        run: |
+          .venv/bin/python scripts/setup_macos_media_tools.py --root build/macos-media-toolchain
+          echo "$PWD/build/macos-media-toolchain/env/bin" >> "$GITHUB_PATH"
+      - name: 核对媒体构建身份
+        id: media-identity
+        run: echo "key=$(.venv/bin/python scripts/media_build_cache.py macos --arch '${{ matrix.arch }}' --github-key)" >> "$GITHUB_OUTPUT"
+      - name: 复用固定源码的 macOS 媒体工具与对应源码包
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.media-identity.outputs.key }}
+          path: build/media-cache/macos-${{ matrix.arch }}
+      - name: 构建或复用媒体工具并取得 cloudflared 与 Sparkle
+        run: |
+          for tool in ffmpeg untrunc; do
+            .venv/bin/python scripts/media_build_cache.py macos --tool "$tool" --arch '${{ matrix.arch }}'
+          done
+          .venv/bin/python scripts/fetch_cloudflared_macos.py --arch '${{ matrix.arch }}' --destination "build/media-macos/${{ matrix.arch }}/cloudflared"
+          .venv/bin/python scripts/fetch_sparkle_macos.py --destination "build/media-macos/${{ matrix.arch }}/sparkle"
       - name: 构建独立应用与拖放安装镜像
-        run: .venv/bin/python scripts/build_macos_standalone.py --target-arch '${{ matrix.arch }}' --destination release
-      - uses: actions/upload-artifact@v7
+        run: .venv/bin/python scripts/build_macos_standalone.py --target-arch '${{ matrix.arch }}' --destination release --require-reporting
+      # 包内媒体工具在不带 Homebrew 的 PATH 下实际跑一遍探测、抽帧、转码、AV1 与缺索引修复，并核对它们
+      # 只链接系统库、架构和清单摘要相符。脚本要导入应用模块，所以放在带构建环境的这个作业里。
+      - name: 验收镜像内的媒体工具
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=(release/*-macos-${{ matrix.arch }}.dmg)
+          test "${#image[@]}" -eq 1
+          mount="$RUNNER_TEMP/Peach-media"
+          mkdir -p "$mount"
+          hdiutil attach "${image[0]}" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          .venv/bin/python scripts/smoke_macos_media.py "$mount/Peach.app" --arch '${{ matrix.arch }}'
+      - name: 上传 macOS 构建的浏览器 source maps
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+        run: |
+          if [ -z "$SENTRY_AUTH_TOKEN" ] || [ -z "$SENTRY_ORG" ] || [ -z "$SENTRY_PROJECT" ]; then
+            echo '未配置 Sentry source map 上传环境，跳过上传。'
+            exit 0
+          fi
+          npm --prefix frontend run sentry:upload
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-candidate-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 7
           path: |
             release/*.dmg
+            release/*-corresponding-source.zip
             scripts/smoke_macos.py
             scripts/smoke_desktop.py
-            scripts/MACOS_DOWNLOADS.md
 
   macos-smoke:
     name: macOS ${{ matrix.arch }} 仅下载制品验收
@@ -297,11 +396,22 @@ jobs:
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
+    # 与 Windows 仅下载验收相同：核对随包 amane 运行时要读发行锁与桥脚本，验收宿主从同一检出
+    # 加载辅助模块，被测应用启动时清除 PYTHONPATH。
+    env:
+      PYTHONPATH: ${{ github.workspace }}/source/scripts
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: source
+          sparse-checkout: |
+            scripts
+            src/peach
+            tools/amane-bridge
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: macos-candidate-${{ matrix.arch }}
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
       - name: 挂载镜像并在源码树外验证应用
@@ -318,38 +428,312 @@ jobs:
           test "$(readlink "$mount/Applications")" = /Applications
           test -s "$mount/Peach.app/Contents/Resources/LICENSE"
           codesign --verify --deep --strict "$mount/Peach.app"
-          lipo -verify_arch '${{ matrix.arch }}' "$mount/Peach.app/Contents/MacOS/Peach"
-          python scripts/smoke_macos.py "$mount/Peach.app"
+          test -f "$mount/Peach.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
+          test ! -e "$mount/Peach.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"
+          lipo "$mount/Peach.app/Contents/MacOS/Peach" -verify_arch '${{ matrix.arch }}'
+          python scripts/smoke_macos.py "$mount/Peach.app" --source-archives release
 
   release:
     name: GitHub 预发布
     if: github.ref_type == 'tag'
-    needs: [windows, desktop-smoke, macos-smoke]
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # 发布签名私钥放在这个只允许 `v*` 标签部署的 environment 里（ADR-0137）。
+    environment: release
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          name: desktop-candidate
-          path: release
-      - uses: actions/download-artifact@v8
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          pattern: macos-candidate-*
-          merge-multiple: true
-          path: macos-candidates
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: 核对并取得同提交演练产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/github_release_candidate.py desktop --destination release
+          python scripts/github_release_candidate.py macos --destination macos-candidates
+      - name: 生成并签名发布摘要
+        env:
+          PEACH_RELEASE_SIGNING_KEY: ${{ secrets.PEACH_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          uv sync --locked --python python
+          cp macos-candidates/release/*.dmg macos-candidates/release/*-corresponding-source.zip release/
+          (cd release && sha256sum ./*.zip ./*-setup.exe ./*.dmg > SHA256SUMS.txt)
+          # 源码没有发布公钥且没配私钥时跳过；公钥已随源码发出却缺私钥时失败，不发布未签名的版本。
+          printf '%s' "$PEACH_RELEASE_SIGNING_KEY" | .venv/bin/python scripts/sign_release.py --sums release/SHA256SUMS.txt
       - name: 创建预发布
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.windows.outputs.version }}
         run: |
           cd release
-          cp ../macos-candidates/release/*.dmg .
-          tail -n +4 ../macos-candidates/scripts/MACOS_DOWNLOADS.md >> RELEASE_NOTES.md
-          sha256sum ./*.zip ./*-setup.exe ./*.dmg > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" ./*.zip ./*-setup.exe ./*.dmg SHA256SUMS.txt --verify-tag --prerelease --title "Peach $VERSION · Windows / macOS 测试版" --notes-file RELEASE_NOTES.md
+          files=(./*.zip ./*-setup.exe ./*.dmg SHA256SUMS.txt)
+          if [ -f SHA256SUMS.txt.sig ]; then files+=(SHA256SUMS.txt.sig); fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+
+  # Sparkle 更新源（ADR-0130）：完整 DMG 与增量包均从同一 GitHub Release 下载。
+  # 私钥只在这一个仅标签运行的作业里经标准输入交给官方工具；仓库变量未开启时整个作业跳过。
+  sparkle-appcast:
+    name: macOS 更新源（Sparkle appcast）
+    if: github.ref_type == 'tag' && vars.SPARKLE_APPCAST_ENABLED == 'true'
+    needs: release
+    runs-on: macos-15
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+      PEACH_R2_ACCESS_KEY_ID: ${{ secrets.PEACH_R2_ACCESS_KEY_ID }}
+      PEACH_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACH_R2_SECRET_ACCESS_KEY }}
+      PEACH_R2_ENDPOINT: ${{ secrets.PEACH_R2_ENDPOINT }}
+      PEACH_R2_BUCKET: ${{ vars.PEACH_R2_BUCKET }}
+      PEACH_R2_PUBLIC_BASE: https://downloads.peach.video
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: 取得官方 Sparkle 工具与 rclone
+        run: |
+          uv sync --locked --python python
+          .venv/bin/python scripts/fetch_sparkle_macos.py --destination build/sparkle --tools
+          .venv/bin/python scripts/fetch_release_tools.py --rclone-only
+          echo "PEACH_RCLONE=$PWD/build/release-tools/rclone" >> "$GITHUB_ENV"
+      - name: 生成、核对并发布两个架构的 appcast
+        run: |
+          set -euo pipefail
+          test -n "$SPARKLE_ED_PRIVATE_KEY"
+          version="${GITHUB_REF_NAME#v}"
+          prefix="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/"
+          feeds=()
+          deltas=()
+          for arch in arm64 x86_64; do
+            folder="build/feed/$arch"
+            feed="$folder/macos-$arch.xml"
+            mkdir -p "$folder"
+            gh release download "$GITHUB_REF_NAME" --pattern "Peach-$version-macos-$arch.dmg" --dir "$folder"
+            # 带上本次运行号绕过公开入口的缓存：取到最新一份，首发时的 404 也不会缓存在裸地址上。
+            status="$(curl -sS -o "$feed" -w '%{http_code}' "$PEACH_R2_PUBLIC_BASE/sparkle/macos-$arch.xml?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")"
+            case "$status" in
+              200)
+                printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .venv/bin/python scripts/sparkle_appcast.py verify-history --appcast "$feed"
+                ;;
+              404) rm -f "$feed" ;;
+              *) echo "现有 appcast 未取得：HTTP $status"; exit 1 ;;
+            esac
+            printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | build/sparkle/bin/generate_appcast --ed-key-file - \
+              --download-url-prefix "$prefix" --maximum-versions 5 -o "$feed" "$folder"
+            .venv/bin/python scripts/sparkle_appcast.py annotate --appcast "$feed" --version "$version"
+            if delta="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .venv/bin/python scripts/macos_update_delta.py \
+              --appcast "$feed" --dmg "$folder/Peach-$version-macos-$arch.dmg" --tools build/sparkle/bin \
+              --version "$version" --arch "$arch" --delta-url-prefix "$prefix")"; then
+              if [ -n "$delta" ]; then deltas+=(--delta "$delta"); fi
+            else
+              echo "::warning::macOS $arch 增量包未通过校验，本版使用完整磁盘映像"
+            fi
+            signature="$(.venv/bin/python scripts/sparkle_appcast.py verify --appcast "$feed" --version "$version" \
+              --dmg "$folder/Peach-$version-macos-$arch.dmg" --url-prefix "$prefix" | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["signature"])')"
+            printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | build/sparkle/bin/sign_update --ed-key-file - \
+              --verify "$folder/Peach-$version-macos-$arch.dmg" "$signature"
+            feeds+=("$feed")
+          done
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .venv/bin/python scripts/sparkle_appcast.py publish \
+            --github-repo "$GH_REPO" --github-tag "$GITHUB_REF_NAME" \
+            "${feeds[@]}" "${deltas[@]}"
+
+  # 下载镜像：连不上 GitHub 的客户端从 `downloads.peach.video/releases.json` 取更新（`release_updates`）。
+  # 转存的是已公开 Release 的同一份制品与签过名的摘要；镜像只留最新三个版本，更老的目录由脚本删除。
+  r2-mirror:
+    name: 下载镜像与版本索引（R2）
+    if: github.ref_type == 'tag'
+    needs: release
+    runs-on: ubuntu-latest
+    # 上传后要从公开入口把每个文件完整下载回来核对，一个版本约 1.4 GB。
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PEACH_R2_ACCESS_KEY_ID: ${{ secrets.PEACH_R2_ACCESS_KEY_ID }}
+      PEACH_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACH_R2_SECRET_ACCESS_KEY }}
+      PEACH_R2_ENDPOINT: ${{ secrets.PEACH_R2_ENDPOINT }}
+      PEACH_R2_BUCKET: ${{ vars.PEACH_R2_BUCKET }}
+      PEACH_R2_PUBLIC_BASE: https://downloads.peach.video
+      CI_COMMIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: 取得 rclone
+        run: |
+          uv sync --locked --python python
+          .venv/bin/python scripts/fetch_release_tools.py --rclone-only
+          echo "PEACH_RCLONE=$PWD/build/release-tools/rclone" >> "$GITHUB_ENV"
+      - name: 转存 Release 制品并登记版本索引
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --dir build/mirror \
+            --pattern '*.zip' --pattern '*.exe' --pattern '*.dmg' --pattern 'SHA256SUMS.txt*'
+          # 发布时间取提交时间、更新说明取标签提交上的 CHANGELOG：release.json 不可覆盖上传，重跑作业必须写出同样的字节。
+          .venv/bin/python scripts/changelog.py --notes "${GITHUB_REF_NAME#v}" --to build/release-notes.md
+          CI_COMMIT_TIMESTAMP="$(git show -s --format=%cI "$GITHUB_SHA")" \
+            .venv/bin/python scripts/release_r2.py --root build/mirror --version "${GITHUB_REF_NAME#v}" --apply \
+            --notes build/release-notes.md
+
+  # 镜像在演练中按架构各自构建和验收，标签核对相同 image ID 后发布；发布排在 GitHub Release 成功之后：
+  # 桌面包任何一步没发出去，Docker Hub 的版本号、edge 与 latest 都不动（ADR-0121）。
+  docker:
+    name: Linux ${{ matrix.arch }} 镜像构建与验收
+    needs: validate
+    if: github.ref_type != 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 两个架构都在原生 runner 上构建与冒烟，不经 QEMU 模拟。
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: 读取镜像版本
+        id: version
+        run: echo "version=$(PYTHONPATH=src python -c 'from peach import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+      - name: 构建候选镜像
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          load: true
+          tags: longmeidao/peach:candidate-${{ matrix.arch }}
+          build-args: |
+            PEACH_SENTRY_DSN
+            PEACH_LIBRARY_SENTRY_DSN
+            POSTHOG_PROJECT_TOKEN
+            POSTHOG_HOST
+            PEACH_REQUIRE_REPORTING=1
+          # ghcr 包页显示 description；带上这一版的发行说明链接，镜像页能直接点到更新内容。
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Local-first video metadata scraper and media manager for VPS and NAS. Release notes: https://github.com/peach-mitao/peach/releases/tag/v${{ steps.version.outputs.version }}
+            org.opencontainers.image.url=https://github.com/peach-mitao/peach/releases/tag/v${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+      - name: 验收临时容器
+        run: python3 scripts/smoke_docker.py longmeidao/peach:candidate-${{ matrix.arch }}
+      - name: 核对镜像内的上报配置与分发标记
+        run: >-
+          docker run --rm --entrypoint python longmeidao/peach:candidate-${{ matrix.arch }} -c
+          "from peach import library_sharing, remote_reporting, reporting_identity;
+          assert remote_reporting.dsn() and library_sharing.target() and reporting_identity.distribution() == 'docker'"
+      - name: 保存已验收镜像与摘要
+        run: |
+          python scripts/github_release_candidate.py image-record --version '${{ steps.version.outputs.version }}' --arch ${{ matrix.arch }} --destination docker-image-${{ matrix.arch }}.json
+          docker image save longmeidao/peach:candidate-${{ matrix.arch }} | gzip > docker-image-${{ matrix.arch }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docker-candidate-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            docker-image-${{ matrix.arch }}.json
+            docker-image-${{ matrix.arch }}.tar.gz
+
+  docker-publish:
+    name: 发布已验收镜像
+    if: github.ref_type == 'tag' && vars.DOCKERHUB_USERNAME != ''
+    needs: [release, validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - name: 取得并核对已验收镜像
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/github_release_candidate.py docker --destination docker-candidate
+          for arch in amd64 arm64; do
+            docker image load --input "docker-candidate/docker-image-$arch.tar.gz"
+            python scripts/github_release_candidate.py image-verify --version "${GITHUB_REF_NAME#v}" --arch "$arch" --destination "docker-candidate/docker-image-$arch.json"
+          done
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Docker Hub 是应用内更新与 Watchtower 认的来源，先推；ghcr 推同一镜像，挂到仓库侧栏的 Packages（ADR-0147）。
+      # 每个架构先推 `<版本>-<架构>`，再合成一个多架构 index，版本号、edge 与 latest 指向同一个 index；
+      # NAS 容器面板与不写标签的 `docker pull` 只认 latest（ADR-0121）。
+      - name: 推送版本号、edge 与 latest
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for image in longmeidao/peach ghcr.io/peach-mitao/peach; do
+            for arch in amd64 arm64; do
+              docker tag "longmeidao/peach:candidate-$arch" "$image:$version-$arch"
+              docker push "$image:$version-$arch"
+            done
+            docker buildx imagetools create --tag "$image:$version" --tag "$image:edge" --tag "$image:latest" \
+              "$image:$version-amd64" "$image:$version-arm64"
+          done
+      - name: 回读两个镜像仓库的标签与架构
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          expected_digest=
+          for image in longmeidao/peach ghcr.io/peach-mitao/peach; do
+            for tag in "$version" edge latest; do
+              manifest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$image:$tag")"
+              digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")"
+              expected_digest="${expected_digest:-$digest}"
+              echo "$image:$tag $digest"
+              if [[ "$digest" != "$expected_digest" ]] ||
+                 ! jq -e '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]' \
+                   <<< "$manifest" > /dev/null; then
+                echo "::error::$image:$tag 的摘要或架构与本次发布不符"
+                exit 1
+              fi
+            done
+          done
 
   project-board:
     name: 同步已发布版本到看板
@@ -365,3 +749,64 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh workflow run project-board.yml --ref master
+
+  gitgud-backup:
+    name: 备份制品到 GitGud
+    if: github.ref_type == 'tag'
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 请求 GitGud 备份
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run gitgud-mirror.yml --ref master -f "tag=$GITHUB_REF_NAME"
+
+  publication-report:
+    name: 发布同步回执
+    if: always() && github.ref_type == 'tag'
+    needs: [release, docker-publish, r2-mirror, sparkle-appcast, project-board, gitgud-backup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 汇总发布结果与线上演示来源
+        env:
+          PUBLISH_JOBS: ${{ toJSON(needs) }}
+        run: |
+          row() {
+            local result
+            result="$(jq -er --arg job "$1" '.[$job].result' <<< "$PUBLISH_JOBS")"
+            case "$result" in
+              success) result="$3" ;;
+              failure) result="失败" ;;
+              cancelled) result="已取消" ;;
+              skipped) result="已跳过" ;;
+            esac
+            printf '| %s | %s |\n' "$2" "$result"
+          }
+          {
+            printf '## %s 发布同步回执\n\n| 入口 | 状态 |\n| --- | --- |\n' "$GITHUB_REF_NAME"
+            row release 'GitHub Release' '桌面制品已发布'
+            row docker-publish 'Docker Hub / GHCR' '版本号、edge、latest 的架构与摘要已回读'
+            row r2-mirror 'R2 备用下载' '制品与公开索引已回读'
+            row sparkle-appcast 'macOS 更新源' '两个架构的公开 appcast 已回读'
+            row gitgud-backup '[GitGud backup](https://github.com/peach-mitao/peach/actions/workflows/gitgud-mirror.yml)' '已触发，备份结果见独立工作流'
+            row project-board '[项目看板](https://github.com/peach-mitao/peach/actions/workflows/project-board.yml)' '已触发，同步结果见独立工作流'
+            if demo_source="$(curl --fail --silent --show-error --max-time 15 \
+              'https://demo.peach.video/_demo/frontend-source.json')" &&
+              demo_version="$(jq -er '.version | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$demo_source")" &&
+              demo_commit="$(jq -er '.commit | select(test("^[0-9a-f]{40}$"))' <<< "$demo_source")"; then
+              if [[ "v$demo_version" == "$GITHUB_REF_NAME" && "$demo_commit" == "$GITHUB_SHA" ]]; then
+                demo_status="已同步到本次发布"
+              else
+                demo_status="来源与本次发布不同，按演示影响面复核"
+              fi
+              printf '| 在线演示 | v%s (%s)，%s |\n' "$demo_version" "$demo_commit" "$demo_status"
+            else
+              printf '| 在线演示 | 未取得公开来源清单 |\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

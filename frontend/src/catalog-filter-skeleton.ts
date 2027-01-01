@@ -7,10 +7,10 @@
  *
  * 四枚视图由 state 决定，这一趟取数不改它们，所以现在就画成最终样子：`href` 是真地址，壳在宿主上
  * 委托接住点击。头像与标签只画占位，读数是一条宽度定死的微光。 */
-import type { CatalogView } from './react/catalog-filter/catalog-filter';
+import { rememberedTiers, type CatalogFilterProps, type CatalogView } from './react/catalog-filter/catalog-filter';
 import { islandShortcutsEntry } from './island-skeleton';
-import { filterControlsSkeletonHtml } from './filter-controls-skeleton';
-import type { CatalogFilterProps } from './react/catalog-filter/catalog-filter';
+import { facetFilterSkeletonFields, filterControlsSkeletonHtml, filterSearchSkeletonHtml, filterTagsSkeletonHtml } from './filter-controls-skeleton';
+import { t } from './i18n';
 
 /** 每排摆多少格，同岛里空馆藏占位的 `EMPTY_SLOTS`，由容器裁到可用宽度。 */
 const EMPTY_SLOTS = 64;
@@ -20,27 +20,44 @@ const esc = (value: string): string => value.replace(/[&<>"]/g, (ch) =>
 
 const slots = (html: string): string => html.repeat(EMPTY_SLOTS);
 
-export function catalogFilterSkeletonHtml(views: readonly CatalogView[], state: string, head?: Pick<CatalogFilterProps, 'sorts' | 'layout'>): string {
+/** 女优或厂牌那一排的占位格；JAV 新作分区的两排等数据时也用这一份。 */
+export const tierPlaceholdersHtml = (kind: 'performer' | 'studio'): string =>
+  slots(`<span data-catalog-placeholder="${kind}" aria-hidden="true"><span></span><span>&nbsp;</span></span>`);
+
+/** `tiers` 为假是设置里关掉了首页两排头像：骨架也不铺那两排，岛挂上时不跳。 */
+export function catalogFilterSkeletonHtml(views: readonly CatalogView[], state: string, head?: Pick<CatalogFilterProps, 'sorts' | 'layout'>,
+  tiers = true): string {
   const viewHtml = views.map((view) => `<a href="${esc(view.href)}" data-catalog-view="${esc(view.k)}"`
     + ` data-entity-press="" aria-pressed="${state === view.k}">${esc(view.label)}</a>`).join('');
+  /* 两排照本机上次画好时的结构：上次没人的那排取回后也是收起的。 */
+  const shape = tiers ? rememberedTiers() : { performers: false, studios: false };
+  const fields = facetFilterSkeletonFields('home');
   return `<div class="peach-react"><div class="contents" data-catalog-root="" data-loading="">`
-    + `<div data-catalog-tiers="" aria-busy="true">`
-    + `<div data-catalog-tier="performers" data-skeleton="tiers">`
-    + slots('<span data-catalog-placeholder="performer" aria-hidden="true"><span></span><span>&nbsp;</span></span>')
-    + `</div><div data-catalog-tier="studios">`
-    + slots('<span data-catalog-placeholder="studio" aria-hidden="true"><span></span><span>&nbsp;</span></span>')
-    + `</div></div>`
-    + `<div role="group" aria-label="筛选与排序" data-filter-glass="" data-glass-pane="" data-filter-frame=""`
+    + `<div data-catalog-tiers="" aria-busy="true"${shape.performers || shape.studios ? '' : ' hidden'}>`
+    + (shape.performers ? `<div data-catalog-tier="performers" data-skeleton="tiers">${tierPlaceholdersHtml('performer')}</div>` : '')
+    + (shape.studios ? `<div data-catalog-tier="studios">${tierPlaceholdersHtml('studio')}</div>` : '')
+    + `</div>`
+    + `<div role="group" aria-label="${t('catalog:catalogFilter.filterAndSort')}" data-filter-glass="" data-glass-pane="" data-filter-frame=""`
     + ` data-catalog-frame="" class="sticky top-topbar z-10 mb-5.5 flex flex-col mx-4">`
-    + `<div role="group" aria-label="视图与标签" data-filter-row="top"`
+    + `<div role="group" aria-label="${t('catalog:catalogFilter.viewsAndTags')}" data-filter-row="top"`
     + ` class="flex h-12 min-w-0 items-center overscroll-x-contain px-3 py-2 gap-1.5 overflow-visible">`
-    + `<div data-catalog-scroll=""><div role="group" aria-label="视图" data-catalog-views="">${viewHtml}`
-    + `<span data-entity-sep="" aria-hidden="true"></span></div>`
-    + `<div data-catalog-tags=""><span data-catalog-placeholder="tag" aria-hidden="true">`
-    + '<span></span>'.repeat(EMPTY_SLOTS) + `</span></div></div></div>`
+    + `<div data-catalog-scroll=""><div role="group" aria-label="${t('catalog:catalogFilter.views')}" data-catalog-views="">${viewHtml}`
+    + `<span data-entity-sep="" aria-hidden="true"></span></div>${filterTagsSkeletonHtml()}</div></div>`
     + `<div data-filter-row="bottom" aria-busy="true" class="flex min-w-0 items-center gap-3 px-3 py-2 min-h-12">`
     + `<span data-catalog-summary=""><span data-catalog-readout=""><span data-skeleton="count" aria-hidden="true"`
-    + ` class="relative inline-block h-3.5 w-37.5 rounded-md align-middle skeleton-sheen"></span></span>${islandShortcutsEntry()}</span>`
-    + (head ? filterControlsSkeletonHtml(head.sorts, head.layout) : '')
+    + ` class="relative inline-block h-3.5 w-37.5 rounded-md align-middle skeleton-sheen"></span></span>${islandShortcutsEntry()}${filterSearchSkeletonHtml(true)}</span>`
+    + (filterControlsSkeletonHtml(head?.sorts || [], head?.layout || null, { fields }))
     + `</div></div></div></div>`;
+}
+
+/** 回收站的筛选浮层只有下排（`catalog-filter-page.tsx` 的 `TrashHead`）：读数一条微光，右边版式、
+ *  卡片／列表与排序键，没有换一批与文件夹开关。「清空回收站」等读数到了才出，骨架里不占位。 */
+export function trashFilterSkeletonHtml(head: Pick<CatalogFilterProps, 'sorts' | 'layout'>): string {
+  return `<div class="peach-react"><div role="group" aria-label="${t('catalog:catalogFilter.filterAndSort')}" data-filter-glass=""`
+    + ` data-glass-pane="" data-filter-frame="" data-catalog-frame="" class="sticky top-topbar z-10 mb-5.5 flex flex-col mx-auto w-full max-w-board">`
+    + `<div data-filter-row="bottom" aria-busy="true" class="flex min-w-0 items-center gap-3 px-3 py-2 min-h-12">`
+    + `<span data-catalog-summary=""><span data-catalog-readout=""><span data-skeleton="count" aria-hidden="true"`
+    + ` class="relative inline-block h-3.5 w-37.5 rounded-md align-middle skeleton-sheen"></span></span></span>`
+    + filterControlsSkeletonHtml(head.sorts, head.layout, { folders: false, shuffle: false })
+    + `</div></div></div>`;
 }

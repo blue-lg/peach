@@ -7,6 +7,7 @@ import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EntityHeroPage } from '../../src/react/entity-hero/entity-hero-page';
+import { registerNameWritings, setNameLanguage } from '../../src/core/entity-names';
 import {
   factRows, heroLinks, nameChoices, nameLine, shownTags,
   type EntityHeroActions, type EntityHeroData, type EntityHeroHelpers, type EntityHeroProps,
@@ -15,6 +16,7 @@ import { queryClient } from '../../src/react/query';
 import { click, mount, settle } from './render';
 
 afterEach(() => { queryClient.clear() });
+beforeEach(() => { registerNameWritings([]); setNameLanguage('zh-CN') });
 notifyManager.setScheduler((notify) => notify());
 
 const performer = (extra: Partial<EntityHeroData> = {}): EntityHeroData => ({
@@ -28,7 +30,7 @@ const performer = (extra: Partial<EntityHeroData> = {}): EntityHeroData => ({
 
 function actions(patch: Partial<EntityHeroActions> = {}): EntityHeroActions {
   return {
-    openEntity: vi.fn(), chooseName: vi.fn(), addAlias: vi.fn(), follow: vi.fn(async () => {}),
+    openEntity: vi.fn(), follow: vi.fn(async () => {}),
     refreshFeedAfterCheck: vi.fn(), feedAction: vi.fn(async () => {}), avatarPicked: vi.fn(),
     openFollowAuthor: vi.fn(), confirmFollowAuthor: vi.fn(async () => {}), ...patch,
   };
@@ -54,6 +56,61 @@ async function open(initial: EntityHeroProps) {
 }
 
 describe('排版用的纯函数', () => {
+  it('编辑资料提供当前档案的删除入口并交给页面确认', async () => {
+    const acts = actions({ deleteProfile: vi.fn() });
+    const host = await open(props({ actions: acts }));
+    await click(host.querySelector('[data-profile-edit-open]'));
+    const item = document.querySelector('[data-profile-delete]');
+    expect(item?.textContent).toContain('删除…');
+    await click(item);
+    expect(acts.deleteProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('资料页和编辑弹窗都从本地显示 Instagram 站标', async () => {
+    const url = 'https://instagram.com/example';
+    const host = await open(props({ entity: performer({
+      links: [{ link_id: 2, link_kind: 'official', clickable: true, label: 'Instagram', url }],
+      profile_edit: { revision: '1', fields: {}, links: { 'link:2': { label: 'Instagram', url } } },
+    }) }));
+    expect(host.querySelector('[data-link] use[href="#i-brand-instagram"]')).not.toBeNull();
+    await click(host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-links] summary'));
+    const mark = document.querySelector('[data-profile-link-mark]');
+    expect(mark?.querySelector('use[href="#i-brand-instagram"]')).not.toBeNull();
+  });
+
+  it('Alt 点击删除按钮文字保留编辑窗口并交给文案编辑器处理', async () => {
+    const acts = actions({ deleteProfile: vi.fn() });
+    const host = await open(props({ actions: acts }));
+    await click(host.querySelector('[data-profile-edit-open]'));
+    const item = document.querySelector('[data-profile-delete]')!;
+    await act(async () => {
+      item.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, altKey: true, pointerType: 'mouse' }));
+      item.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, altKey: true, pointerType: 'mouse' }));
+      item.dispatchEvent(new MouseEvent('click', { bubbles: true, altKey: true }));
+    });
+    expect(acts.deleteProfile).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-profile-delete]')).not.toBeNull();
+  });
+
+  it('语言切换保留所选艺名，名称菜单使用原始值提交统一名称', async () => {
+    registerNameWritings([{ id: 7792, kind: 'performer', canonical_name: '枫花恋', zh_cn: '枫花恋', ja: '楓カレン' }]);
+    const given = props({ name: '枫花恋', helpers: helpers({ portraitImg: () => '<img src="/avatar" alt="枫花恋">' }),
+      entity: performer({ canonical_name: '枫花恋', aliases: ['楓カレン', '田中柠檬'],
+      name_display: { choices: {
+        'zh-CN': [{ value: '枫花恋', label: '枫花恋' }, { value: '田中柠檬', label: '田中柠檬' }],
+        ja: [{ value: '枫花恋', label: '楓カレン' }, { value: '田中柠檬', label: '田中レモン' }],
+      }, groups: { 'zh-CN': { shown: [], total: 0, groups: [] }, ja: { shown: [], total: 0, groups: [] } } },
+    }) });
+    const host = await open(given);
+    expect(host.querySelector('h2')?.textContent).toBe('枫花恋');
+    await act(async () => setNameLanguage('ja'));
+    expect(host.querySelector('h2')?.textContent).toBe('楓カレン');
+    expect(host.querySelector('[data-entity-portrait] img')?.getAttribute('alt')).toBe('楓カレン');
+    await click(host.querySelector('[data-profile-edit-open]'));
+    expect(document.querySelector('[data-profile-editor] button[aria-haspopup="listbox"]')?.textContent).toContain('楓カレン');
+    expect(given.entity.canonical_name).toBe('枫花恋');
+  });
   it('厂牌与事务所显示独立的公司资料，不显示来源悬浮说明', async () => {
     const host = await open(props({ kind: 'studio', name: 'Brand', entity: {
       id: 1, canonical_name: 'Brand', asset_count: 3,
@@ -98,7 +155,7 @@ describe('排版用的纯函数', () => {
     expect(classification.querySelector('use')?.getAttribute('href')).toBe('#i-user-round');
     expect(classification.hasAttribute('title')).toBe(false);
     expect(host.querySelector('[data-entity-alias]')?.firstElementChild).toBe(classification);
-    await click(host.querySelector('[data-entity-identity] button.underline'));
+    await click(host.querySelector('[data-entity-identity] button[title="关联账号：本人账号"]'));
     expect(given.actions.openEntity).toHaveBeenCalledWith('creator', '本人账号');
   });
   it('名字下面那一行：读音在最前，余下的收进「+N」；什么都没有就不出这一项', () => {
@@ -176,9 +233,21 @@ describe('排版用的纯函数', () => {
     expect(site).toEqual({ type: 'url', url: 'https://www.s1s1s1.com/', title: 'S1', text: '官方网站', mark: { site: '/link-mark?id=9' } });
   });
 
-  it('换统称的候选取完整的 aliases（罗马字也是她用过的写法），统称排第一，去重去空', () => {
+  it('通用链接名存的是 id，显示按界面语言', () => {
+    const [site] = heroLinks({
+      id: 1, canonical_name: 'Example Studio', asset_count: 1,
+      links: [{ link_id: 9, link_kind: 'official', clickable: true, label: 'official-site', url: 'https://studio.example/' }],
+    }, 'studio');
+    expect(site).toEqual({ type: 'url', url: 'https://studio.example/', title: '官方网站', text: '官方网站', mark: { site: '/link-mark?id=9' } });
+    const [blog] = heroLinks(performer({
+      links: [{ link_id: 3, link_kind: 'social', clickable: true, label: 'blog', url: 'https://ameblo.jp/aoi' }],
+    }), 'performer');
+    expect(blog).toMatchObject({ type: 'icon', title: '博客' });
+  });
+
+  it('没有语言投影时保留已有别名与原始值，统称排第一并去重去空', () => {
     expect(nameChoices({ id: 1, canonical_name: '葵つかさ', asset_count: 0, aliases: ['葵司', 'Tsukasa Aoi', '葵司', ''] }))
-      .toEqual(['葵つかさ', '葵司', 'Tsukasa Aoi']);
+      .toEqual(['葵つかさ', '葵司', 'Tsukasa Aoi'].map(value => ({ value, label: value })));
   });
 });
 
@@ -199,6 +268,24 @@ describe('画出什么', () => {
     expect(performerLine).not.toContain('事务所');
   });
 
+  it('公司页的名册计数在有名册时可点，点了交给页面切到名册；没有名册时只是文字', async () => {
+    const openRoster = vi.fn();
+    const labels = [{ k: 'S1 NO.1 STYLE', n: 40 }, { k: 'S1 GIRLS', n: 8 }];
+    const studio = await open(props({ kind: 'studio', name: 'S1', actions: actions({ openRoster }), entity: {
+      id: 3, canonical_name: 'S1', asset_count: 9, labels,
+    } }));
+    const count = studio.querySelector('[data-hero-roster]')!;
+    expect(count.textContent).toBe('2 个厂牌');
+    expect(count.getAttribute('aria-label')).toBe('查看旗下 2 个厂牌');
+    await click(count);
+    expect(openRoster).toHaveBeenCalledTimes(1);
+    const plain = await open(props({ kind: 'agency', name: 'NAX', entity: {
+      id: 4, canonical_name: 'NAX', asset_count: 30, member_count: 0,
+    } }));
+    expect(plain.querySelector('[data-hero-roster]')).toBeNull();
+    expect(plain.querySelector('[data-entity-alias]')?.textContent).toContain('0 位艺人');
+  });
+
   it('公司别名先列三个，余下的收进「+N」，浮层里一个名字一行', async () => {
     const names = Array.from({ length: 30 }, (_, at) => `旧レーベル${at + 1}`);
     const host = await open(props({ kind: 'studio', name: 'S1', entity: {
@@ -207,6 +294,7 @@ describe('画出什么', () => {
     const inline = host.querySelectorAll('[data-company-names] [data-alias-names] > span');
     expect([...inline].map((one) => one.textContent)).toEqual(['旧レーベル1', '旧レーベル2', '旧レーベル3']);
     expect(host.querySelector('[data-hero-more="alias"]')?.textContent).toBe('+27');
+    await click(host.querySelector('[data-hero-more="alias"]'));
     const pop = document.getElementById('entityAliasPop')!;
     expect(pop.querySelectorAll('[data-pop-name]')).toHaveLength(30);
   });
@@ -250,12 +338,14 @@ describe('画出什么', () => {
     expect(marks[1]?.querySelector('[data-entry-ordinal]')?.textContent).toBe('2');
   });
 
-  it('只剩一个名字的人也有名字菜单：一行统称，末尾那项是添别名', async () => {
-    const host = await open(props({ entity: performer({ aliases: [] }) }));
-    await click(host.querySelector('[data-namepick-toggle]'));
-    expect([...document.querySelectorAll('[data-namepick-name]')].map((item) => item.getAttribute('data-namepick-name')))
-      .toEqual(['葵つかさ']);
-    expect(document.querySelector('[data-namepick-alias]')?.getAttribute('role')).toBe('menuitem');
+  it('只有一个名称的档案仍可编辑头像、别名和简介', async () => {
+    const host = await open(props({ entity: performer({ aliases: [], user_aliases: ['旧写法'],
+      metadata: { user_profile_description: '自建档案' } }) }));
+    await click(host.querySelector('[data-profile-edit-open]'));
+    const editor = document.querySelector('[data-profile-editor="performer"]')!;
+    expect(editor.querySelector('[data-profile-avatar]')).not.toBeNull();
+    expect([...editor.querySelectorAll<HTMLTextAreaElement>('textarea[name="profile-aliases"], textarea[name="profile-description"]')]
+      .map(field => field.value)).toEqual(['旧写法', '自建档案']);
   });
 
   it('外链与同台艺人那两行交给壳接拖动与滚轮', async () => {
@@ -273,7 +363,7 @@ describe('画出什么', () => {
       { id: 1, k: '三上悠亜', has_image: true, image_version: '1727800000' }, { id: 2, k: '河北彩花' },
     ] }) }));
     expect(host.querySelector('[data-related-performer="三上悠亜"] img')?.getAttribute('src'))
-      .toBe('/entity-image?kind=performer&id=1&v=1727800000');
+      .toBe('/entity-image?kind=performer&id=1&thumb=1&v=1727800000');
     expect(host.querySelector('[data-related-performer="河北彩花"] img')).toBeNull();
   });
 });
@@ -302,19 +392,6 @@ describe('点下去交给壳', () => {
     expect(studio.querySelector('a[data-studio-link="WILL"]')?.getAttribute('href')).toBe('/studios/WILL');
   });
 
-  it('名字下拉：挑另一个写法交给壳换统称，挑当前那个不动，末尾那项是添别名', async () => {
-    const acts = actions();
-    const host = await open(props({ actions: acts }));
-    await click(host.querySelector('[data-namepick-toggle]'));
-    await click(document.querySelector('[data-namepick-name="葵つかさ"]'));
-    expect(acts.chooseName).not.toHaveBeenCalled();
-    await click(host.querySelector('[data-namepick-toggle]'));
-    await click(document.querySelector('[data-namepick-name="葵司"]'));
-    expect(acts.chooseName).toHaveBeenCalledWith('葵司');
-    await click(host.querySelector('[data-namepick-toggle]'));
-    await click(document.querySelector('[data-namepick-alias]'));
-    expect(acts.addAlias).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('关注里的来源', () => {
@@ -353,7 +430,7 @@ describe('关注里的来源', () => {
 });
 
 describe('订阅新作', () => {
-  const toggle = (host: HTMLElement) => host.querySelector<HTMLInputElement>('input[data-entity-feed]')!;
+  const toggle = (host: HTMLElement) => host.querySelector<HTMLInputElement>('[data-entry-feed] input[role="switch"]')!;
 
   it('写回成功才拨过去，发带撤销的回执并等这一轮拉取；撤销是另一次写回', async () => {
     const acts = actions();
@@ -380,6 +457,31 @@ describe('订阅新作', () => {
     expect(toggle(host).checked).toBe(false);
     expect(help.receipt).not.toHaveBeenCalled();
     expect(acts.refreshFeedAfterCheck).not.toHaveBeenCalled();
+  });
+
+  it('悬停出说明，读屏描述只在说明开着时挂；Escape 收起', async () => {
+    const host = await open(props());
+    const label = host.querySelector<HTMLElement>('[data-entry-feed]')!;
+    expect(document.getElementById('entityFeedTip')).toBeNull();
+    await act(async () => { label.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' })) });
+    expect(document.getElementById('entityFeedTip')?.textContent).toBe('订阅新作');
+    expect(toggle(host).getAttribute('aria-describedby')).toBe('entityFeedTip');
+    await act(async () => { toggle(host).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) });
+    expect(toggle(host).getAttribute('aria-describedby')).toBeNull();
+  });
+
+  it('写回中开关标成忙，再点不发第二次写回', async () => {
+    let finish = () => {};
+    const acts = actions({ follow: vi.fn(() => new Promise<void>((resolve) => { finish = resolve })) });
+    const host = await open(props({ actions: acts }));
+    await click(toggle(host));
+    expect(toggle(host).getAttribute('aria-busy')).toBe('true');
+    expect(toggle(host).getAttribute('aria-disabled')).toBe('true');
+    await click(toggle(host));
+    expect(acts.follow).toHaveBeenCalledTimes(1);
+    await act(async () => { finish() });
+    await settle();
+    expect(toggle(host).getAttribute('aria-busy')).toBeNull();
   });
 });
 
@@ -421,7 +523,7 @@ describe('新作那一行', () => {
     expect(feedHost.hidden).toBe(true);
   });
 
-  it('想要是开关：同一颗键在想要与取消想要之间换，卡片不收也不变淡', async () => {
+  it('单击加入与取消想要，卡片保留原位置和样式', async () => {
     const feedHost = document.createElement('section');
     document.body.append(feedHost);
     const acts = actions();
@@ -432,9 +534,9 @@ describe('新作那一行', () => {
     await click(key());
     await settle();
     expect(acts.feedAction).toHaveBeenLastCalledWith(13, 'want');
-    expect([key().dataset.feedAction, key().getAttribute('aria-pressed'), key().title]).toEqual(['unwant', 'true', '取消想要']);
+    expect([key().dataset.feedAction, key().getAttribute('aria-pressed'), key().title.split('\n')[0]]).toEqual(['unwant', 'true', '取消想要']);
     await click(key());
-    await settle();
+    expect(acts.feedAction).toHaveBeenCalledTimes(2);
     expect(acts.feedAction).toHaveBeenLastCalledWith(13, 'unwant');
     expect([key().dataset.feedAction, key().getAttribute('aria-pressed'), key().title]).toEqual(['want', 'false', '想要']);
     expect(feedHost.querySelector('[data-feed-id="13"]')?.classList.contains('isread')).toBe(false);
@@ -443,22 +545,6 @@ describe('新作那一行', () => {
 });
 
 describe('「+N」浮层', () => {
-  /* happy-dom 没有原生 popover：顶层开合记在一个属性上，`:popover-open` 读它。 */
-  beforeEach(() => {
-    const proto = HTMLElement.prototype as HTMLElement & Record<string, unknown>;
-    const matches = Element.prototype.matches;
-    vi.spyOn(Element.prototype, 'matches').mockImplementation(function (this: Element, selector: string) {
-      return selector === ':popover-open' ? this.hasAttribute('data-test-popover-open') : matches.call(this, selector);
-    });
-    proto.showPopover = function (this: HTMLElement) { this.setAttribute('data-test-popover-open', '') };
-    proto.hidePopover = function (this: HTMLElement) { this.removeAttribute('data-test-popover-open') };
-  });
-  afterEach(() => {
-    const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
-    delete proto.showPopover;
-    delete proto.hidePopover;
-  });
-
   it('点一下钉住，再点收起；Escape 也收起', async () => {
     const host = await open(props({ entity: performer({
       name_groups: { shown: ['葵司'], total: 4, groups: [{ label: '旧名', names: [{ name: 'A' }, { name: 'B' }, { name: 'C' }] }] },
@@ -466,12 +552,14 @@ describe('「+N」浮层', () => {
     const more = host.querySelector<HTMLButtonElement>('[data-hero-more="alias"]')!;
     expect(more.textContent).toBe('+3');
     expect(more.getAttribute('aria-label')).toBe('另外 3 个别名');
-    const pop = document.getElementById('entityAliasPop')!;
-    expect(pop.querySelector('[data-hero-pop-head]')?.textContent).toBe('4 个别名');
+    expect(document.getElementById('entityAliasPop')).toBeNull();
     await click(more);
     expect(more.getAttribute('aria-expanded')).toBe('true');
+    expect(more.getAttribute('aria-controls')).toBe('entityAliasPop');
+    expect(document.getElementById('entityAliasPop')?.querySelector('[data-hero-pop-head]')?.textContent).toBe('4 个别名');
     await click(more);
     expect(more.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById('entityAliasPop')).toBeNull();
     await click(more);
     await act(async () => { more.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) });
     expect(more.getAttribute('aria-expanded')).toBe('false');

@@ -1,12 +1,13 @@
 name: Docker
 
+# 只验收不发布：镜像的版本号、edge 与 latest 由 release.yml 在 GitHub Release 成功后推送，
+# edge 与 latest 始终指向最新发布的版本（ADR-0121）。
 on:
   pull_request:
-    paths: [Dockerfile, .dockerignore, compose.yaml, 'src/**', 'migrations/**', 'web/**', 'resources/**', pyproject.toml, uv.lock, setup.py, MANIFEST.in, scripts/smoke_docker.py, .github/workflows/docker.yml]
+    paths: [Dockerfile, .dockerignore, compose.yaml, 'src/**', 'migrations/**', 'web/**', 'resources/**', pyproject.toml, uv.lock, setup.py, MANIFEST.in, scripts/smoke_docker.py, scripts/build_untrunc_linux.sh, scripts/untrunc-sources.json, scripts/fetch_untrunc_sources.py, scripts/fetch_ffmpeg_sources.py, .github/workflows/docker.yml]
   push:
     branches: [master]
-    tags: ['v*.*.*']
-    paths: [Dockerfile, .dockerignore, compose.yaml, 'src/**', 'migrations/**', 'web/**', 'resources/**', pyproject.toml, uv.lock, setup.py, MANIFEST.in, scripts/smoke_docker.py, scripts/release_tag.py, .github/workflows/docker.yml]
+    paths: [Dockerfile, .dockerignore, compose.yaml, 'src/**', 'migrations/**', 'web/**', 'resources/**', pyproject.toml, uv.lock, setup.py, MANIFEST.in, scripts/smoke_docker.py, scripts/build_untrunc_linux.sh, scripts/untrunc-sources.json, scripts/fetch_untrunc_sources.py, scripts/fetch_ffmpeg_sources.py, .github/workflows/docker.yml]
   workflow_dispatch:
 
 permissions:
@@ -19,19 +20,22 @@ concurrency:
 
 jobs:
   image:
-    name: Linux amd64 镜像验收
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    name: Linux ${{ matrix.arch }} 镜像验收
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - name: 核对标签提交的主线 CI
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_tag.py --repo "$GITHUB_REPOSITORY" --verify-sha "$GITHUB_SHA"
       - uses: docker/setup-buildx-action@v4
       - name: 构建候选镜像
         uses: docker/build-push-action@v7
@@ -39,31 +43,30 @@ jobs:
           context: .
           load: true
           tags: longmeidao/peach:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
       - name: 验收临时容器
         run: python3 scripts/smoke_docker.py longmeidao/peach:test
-      - name: 登录 Docker Hub
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && vars.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v4
+      - name: 导出 NAS 真机验收镜像
+        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          image="peach-nas:candidate-${GITHUB_SHA:0:12}"
+          docker tag longmeidao/peach:test "$image"
+          docker image inspect "$image" > image-inspect.json
+          docker image save "$image" | gzip > peach-nas-amd64.tar.gz
+          sha256sum peach-nas-amd64.tar.gz > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
+      - name: 保存 NAS 真机验收产物
+        if: github.event_name == 'workflow_dispatch' && matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v7
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: 计算镜像标签
-        id: tags
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$REF_TYPE" = tag ]; then
-            echo "value=longmeidao/peach:${REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo 'value=longmeidao/peach:edge' >> "$GITHUB_OUTPUT"
-          fi
-      - name: 发布已验收镜像
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && vars.DOCKERHUB_USERNAME != ''
-        env:
-          PUBLISH_TAG: ${{ steps.tags.outputs.value }}
-        run: |
-          docker tag longmeidao/peach:test "$PUBLISH_TAG"
-          docker push "$PUBLISH_TAG"
+          name: nas-candidate-${{ github.sha }}
+          path: |
+            peach-nas-amd64.tar.gz
+            image-inspect.json
+            SHA256SUMS
+            SOURCE_COMMIT
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

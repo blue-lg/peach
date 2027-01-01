@@ -7,7 +7,7 @@
 - 环境与脚本保存在仓库外的私有证据目录
 
 **本文不登记进 `docs/reference-sources.json`**：这是对上游源码的一次性只读实证，不是需要跟踪漂移的
-可变 Markdown，也没有对应的 `docs/reference-snapshots/upstream/` 原文。上游要跟踪时按固定 revision
+可变 Markdown，也没有对应的单份上游文件。上游要跟踪时按固定 revision
 重新克隆即可。
 
 结论一句话：**有条件可以**。爬虫层可以脱离 `AppRuntime` / `start_app` / FastAPI 单独构造并跑通，

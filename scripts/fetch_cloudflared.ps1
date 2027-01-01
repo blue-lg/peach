@@ -11,7 +11,8 @@ if (-not $ManifestPath) {
     $ManifestPath = Join-Path $PSScriptRoot 'cloudflared-windows.json'
 }
 $Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding utf8 | ConvertFrom-Json
-$Destination = [IO.Path]::GetFullPath($OutputPath)
+# 相对路径按 PowerShell 当前位置解析，且允许文件尚未创建；.NET 的 GetFullPath 按进程工作目录解析，两者可能不同。
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
 $Parent = Split-Path -Parent $Destination
 New-Item -ItemType Directory -Path $Parent -Force | Out-Null
 $Temporary = Join-Path $Parent ('.cloudflared-' + [guid]::NewGuid().ToString('N') + '.tmp')

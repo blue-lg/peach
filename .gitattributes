@@ -4,6 +4,11 @@
 # 开发时，这条必须显式声明，不能依赖各自的 core.autocrlf。
 * text=auto eol=lf
 
+# 变更日志的未发布节只增不改：几个分支各加一条时按并集合并，两边的行都留下，
+# rebase 与合并不再为它停下。两边各写同名分组时会拼出重复标题和重复条目，`integrate`
+# 合入时按 `scripts/changelog.py --tidy` 的规则整理；`tests/test_changelog.py` 拦下没整理就进来的。
+CHANGELOG.md merge=union
+
 # 第三方自托管产物按原样保存，不做任何换行改写。
 web/vendor/videojs/** -text
 
@@ -11,3 +16,9 @@ web/vendor/videojs/** -text
 # 摘要对不上。PNG 和 JPEG 靠 `text=auto` 自己就能躲过，SVG 躲不过——它是文本，一次
 # 签出就被改字节，而校验失败的表现是「仓库里的图明明没动却报摘要不符」。
 resources/marks/** -text
+resources/browser-icons/** -text
+
+# 构建产物与第三方自托管文件标成生成文件：GitHub 的 PR 与提交页默认折叠它们的 diff，
+# 评审先看到源码。只影响 GitHub 展示，本地 `git diff` 照常显示，dist 与源码不一致时仍看得见。
+web/dist/** linguist-generated=true
+web/vendor/** linguist-generated=true

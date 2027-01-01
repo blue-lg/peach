@@ -18,7 +18,7 @@ from smoke_desktop import complete_first_run, smoke_directory, smoke_environment
 
 
 def validate_installer_host():
-    assert os.environ.get('GITHUB_ACTIONS') == 'true', '安装包验收只允许在干净的 Actions runner 上运行'
+    assert os.environ.get('GITHUB_ACTIONS') == 'true', '安装包验收仅允许在 GitHub Actions 里运行'
     import winreg
     key = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{02D9748A-78F6-4866-AC75-918177194DAB}_is1'
     try:

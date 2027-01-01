@@ -12,19 +12,22 @@
  *   复核页的 `body[data-surface="/review"] .reviewitem` 是这一族——卡浮在页面底上，靠一条
  *   发丝线收边，不靠换底色。
  *
- * 另有一批是「填充再加一条描边」：活动页 `.cleanupfieldset` 是 `--ground` 底加 `--line`，
- * 高清版 `.qualityitem` 是 `--ground` 底加更淡的 `--line-soft`。所以描边是填充之上的一档
- * 可选项（`bordered`），不是填充的对立面。
+ * 旧样式表里还有一批「填充再加一条描边」（活动页 `.cleanupfieldset`、高清版 `.qualityitem`）。
+ * 直接摆在页面上的卡已统一成不描边：深色主题下那条线比填充亮得多，同一页里一半卡有框、
+ * 一半没有。描边只留给底色和所在表面分不开的卡（白卡压在灰卡里、嵌在卡里的代码块），
+ * 是填充之上的一档可选项（`bordered`），不是填充的对立面。
  *
  * 迁移时每页各拼一串 `rounded-2xl border border-separator-border`，同一种卡片在十个文件里
  * 长出二十种描边空心壳，页面整体掉了一层底色——卡面收在这里就是为了不再发生这件事。 */
 
 /** 圆角：读数卡、面板、分区都是 16px；图表卡大一档 20px，和旧 `.board-radial-card` 一致；
- *  描边卡是 Board 那档不浮起的表面 `--surface-radius`（14px），`outlined` 默认取它。 */
-export type CardRadius = 'default' | 'chart' | 'surface' | 'plain';
+ *  描边卡是 Board 那档不浮起的表面 `--surface-radius`（14px），`outlined` 默认取它；
+ *  `tile` 是卡里的一格（12px），摆在卡面、弹窗或浮层里，不压接触阴影。 */
+export type CardRadius = 'default' | 'chart' | 'surface' | 'plain' | 'tile';
 
-/** 内边距：`none` 交给卡内自己的头、体、脚各自排；`default` 是旧图表卡与面板体的 20px。 */
-export type CardPadding = 'none' | 'default';
+/** 内边距：`none` 交给卡内自己的头、体、脚各自排；`default` 是旧图表卡与面板体的 20px；
+ *  `tile` 是卡里一格的 12px。 */
+export type CardPadding = 'none' | 'default' | 'tile';
 
 /** 卡面本身。哪一档由那一页的基线 CSS 说了算，不由「看起来更好」说了算。
  *
@@ -41,9 +44,11 @@ export type CardOptions = {
   interactive?: boolean;
   /** 卡片带互斥选中态：选中时换成浮层那一档面、收掉接触阴影，最上层压一圈 2px 的焦点环色描边。 */
   selectable?: boolean;
-  /** 填充之上另加的那条描边：活动页的 Fieldset 用 `--line`，高清版的条目用 `--line-soft`。
-   *  `outlined` 自带描边，不必再给。 */
-  bordered?: 'line' | 'soft';
+  /** 填充之上另加的那条描边，只给底色和所在表面分不开的卡：灰卡里的白卡用 `--line`，
+   *  嵌在卡里的代码块与错误摘录用 `--line-soft`。`outlined` 自带描边，不必再给。
+   *  `error` 是失败的那一轮：整张卡的框线换成 danger 色，不给卡里的字上色。它画成内收的
+   *  outline，不占盒子：同一列里失败卡与正常卡的内容起点要对齐，真 border 会把内容挤进 1px。 */
+  bordered?: 'line' | 'soft' | 'error';
   className?: string;
 };
 
@@ -63,16 +68,20 @@ const RADIUS: Record<CardRadius, string> = {
   surface: 'rounded-surface',
   /* 数据管理那一排净面读数卡（旧 `.board-plain-stat`）：同样 16px，但不压接触阴影。 */
   plain: 'rounded-2xl',
+  /* 卡里的一格（口味页的线索格、来源格，展开的说明块）：比卡面亮一级的 `raised` 配 12px。 */
+  tile: 'rounded-xl',
 };
 
 const BORDER = {
   line: 'border border-border-button-default',
   soft: 'border border-separator-border',
+  error: 'outline-1 -outline-offset-1 outline-border-error-default',
 };
 
 const PADDING: Record<CardPadding, string> = {
   none: '',
   default: 'p-5',
+  tile: 'p-3',
 };
 
 /* 悬停只抬填充，选中时不抬：旧规则里选中态那条排在悬停后面，压着它。工具类的先后由

@@ -4,24 +4,18 @@
 .index-skeleton .icell .ring{background:var(--hover)}
 .index-skeleton .icell .nm{width:60%;height:1.3em}
 .index-skeleton .icell .n{width:30%;height:1.3em}
-.index-skeleton .alphatag{pointer-events:none}
-.index-skeleton .alphatag::before{background:var(--hover)}
-.index-skeleton .alphatag .skeleton:first-of-type{width:65%;height:1.3em}
-.index-skeleton .alphatag .n{width:24px;height:1.3em}
-/* 字头占位照页面那行 26px 的标题加 8px 下边距，一组卡的高度才和落地后的一样。 */
-.index-skeleton .indexletterskeleton{display:block;width:48px;height:26px;margin:0 0 8px}
-.index-skeleton .tagwall .tg{height:auto;border-color:transparent;background:var(--hover)}
 /* 标签页骨架里的视图切换靠在读数行右缘，同页面落地后那一枚的位置。 */
 .index .board-filter-frame .count>.iconswitch{margin:0 0 0 auto}
 .skeleton{display:block;height:18px;border-radius:var(--control-radius);background:var(--hover)}
+/* 占位沿用内容的滚动布局，但不显示原生滚动条或此前内容留下的覆盖轨道。 */
+:is([data-skeleton],[data-skeleton-tier]),:is([data-skeleton],[data-skeleton-tier]) *{scrollbar-width:none}
+:is([data-skeleton],[data-skeleton-tier])::-webkit-scrollbar,:is([data-skeleton],[data-skeleton-tier]) *::-webkit-scrollbar{display:none}
+:is([data-skeleton],[data-skeleton-tier]) .ovtrack{display:none}
 [data-jav-skeleton-cover]{height:auto}
 .board-page-skeleton[data-skeleton="board/jav"]{max-width:none}
 /* 读数占位是行内的一截：它坐在最终那枚 `b`、`strong`、说明行里，行高仍由那枚元素自己给，
    数字一到这一行不长不缩。它和 `.skeleton` 挂在同一个元素上、同一档特指度，靠排在后面压住。 */
 .skeleton-text{display:inline-block;vertical-align:middle;height:1em;width:12em;max-width:70%}
-/* 整理卡的来源下拉按「本地」那一档的宽度画。它挂在 `.gselectfield` 上、同一档特指度，
-   靠排在 01-base.css 后面压住那条 `width:100%`。 */
-.organize-source-skeleton{width:100px}
 .skeletoncard{display:grid;gap:10px;min-width:0}
 .skeletoncard i,.skeletoncard b,.skeletoncard em{display:block;
   border-radius:var(--control-radius);background:var(--hover)}
@@ -37,7 +31,7 @@
    封面与下面那组之间是 8px：行距 3px 由 .mtext 的行距定，剩下 5px 记在头像格和
    标题格的上边距里，两格一起加才不会把头像顶偏。
    首页和关注页是同一种卡，所以共用这一块；关注页只差归属行高一点，见下面那条。 */
-.postercard-skeleton>div{grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--tile)),1fr));gap:24px 16px}
+.postercard-skeleton>div{grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--tile)),1fr));gap:24px}
 .postercard-skeleton .skeletoncard{grid-template-columns:38px minmax(0,1fr);column-gap:10px;row-gap:3px;
   align-content:start}
 /* 封面格的圆角与真卡的 `.pic` 同一枚 token，到货那一下角不变形。 */
@@ -57,16 +51,6 @@
    卡内间距。 */
 .follow-content-skeleton .skeletoncard em{height:21px}
 .follow-content-skeleton .skeletoncard{padding-bottom:8px}
-/* 数据管理是一列 fieldset，不是海报网格：骨架照 fieldset 的轮廓排，
-   否则整页刷新先看到三列 16:9 占位，加载完又整个换成一列长条。
-   底部那条是操作条的位置，不参与微光——它是框体，不是待填的内容。 */
-.cleanup-skeleton>div{grid-template-columns:minmax(0,1fr);gap:16px}
-.cleanup-skeleton .skeletoncard{gap:0;overflow:hidden;border:1px solid var(--line-soft);
-  border-radius:var(--floating-radius);background:var(--ground)}
-.cleanup-skeleton .skeletoncard i{aspect-ratio:auto;width:38%;height:20px;margin:20px 20px 0}
-.cleanup-skeleton .skeletoncard b{width:26%;height:16px;margin:12px 20px 20px}
-.cleanup-skeleton .skeletoncard em{width:100%;height:var(--fieldset-bar-h);margin:0;
-  border-radius:0;border-top:1px solid var(--border-10);background:var(--overlay-5)}
 /* 人工复核是左边一列分类、右边工具条加一格一格等高的卡片。骨架直接用最终容器
    那几个类名（`.review-workspace`、`.reviewcontrols`、`.reviewbulktoolbar`、`.reviewlist`），
    分栏、列宽和间距就都由页面自己那套规则给，这里只补占位件的尺寸——版面从占位到到货
@@ -90,7 +74,8 @@
    infinite reverse，位移半个自身宽度。全局的 prefers-reduced-motion 规则会关掉它。 */
 @keyframes skeleton-sweep{to{transform:translateX(-50%)}}
 /* 本地读取在 180ms 内完成时不展示骨架；JS 到门槛后直接移除这一类，不依赖动效偏好。 */
-.skeleton-awaiting{visibility:hidden}
+.skeleton-awaiting,.skeleton-awaiting *,.skeleton-awaiting::before,.skeleton-awaiting::after,
+.skeleton-awaiting *::before,.skeleton-awaiting *::after{visibility:hidden!important}
 .skeleton,.skeletoncard i,.skeletoncard b,.skeletoncard em,
 .skeletoncard s,.skeletoncard u,
 .countskeleton,.avskeleton .ring,.avskeleton .nm,.brandskeleton,.tagskeleton{position:relative;overflow:hidden}
@@ -98,12 +83,11 @@
 .skeletoncard s::after,.skeletoncard u::after,
 .countskeleton::after,.avskeleton .ring::after,.avskeleton .nm::after,
 .brandskeleton::after,.tagskeleton::after{content:'';position:absolute;inset:0;right:-200%;
-  visibility:visible;border-radius:inherit;
+  visibility:inherit;border-radius:inherit;
   background:linear-gradient(to right,var(--hover),var(--skeleton-sheen) 50%,var(--hover));
   background-size:50% 100%;
   animation:skeleton-sweep 1.5s ease-in-out infinite reverse}
 /* 框体不是待填的内容，本来就不参与呼吸，也不参与微光。 */
-.cleanup-skeleton .skeletoncard em::after,
 .review-skeleton .skeletoncard em::after{content:none}
 /* 封面与头像还在路上：框上铺同一条微光，到手后淡出并糊掉，和换头像那一格
    （`reveal-skeleton`）同一形态。类名由 app.js 的 `watchPendingImages` 标、`settleImage`
@@ -119,9 +103,16 @@
 .imgwait::after{opacity:1;filter:none;visibility:visible;transition-delay:180ms;
   animation:skeleton-sweep 1.5s ease-in-out infinite reverse}
 @starting-style{.imgwait::after{opacity:0;filter:blur(2px)}}
+/* 微光只在看得见时扫（`frontend/src/ui-kit/sweep-gate.ts` 标 `data-sweep`）：框在视口外是
+   `idle`，动画停在原处；露面后等了十秒图还没来是 `stalled`，换成不动的占位面。 */
+.imgwait[data-sweep="idle"]::after{animation-play-state:paused}
+.imgwait[data-sweep="stalled"]::after{animation:none;
+  background:linear-gradient(var(--hover),var(--hover)),var(--ground)}
 /* 封面和带脸框的头像取景完才露面：大图边下边画，取景要等 `load`，之前画出来的是几何居中，
    取景那一下画面会跳。缓存图在插入时就取景（`frameCachedImages`）；回落图摘掉脸框后不再等。 */
-img.cover:not([data-frame]),img[data-facebox]:not([data-face-framed]){visibility:hidden}
+img.cover:not([data-frame]){visibility:hidden}
+/* 头像保留可见性参与原生懒加载；取景完成前只隐藏像素，不能等待 load 才解除 visibility。 */
+img[data-facebox]:not([data-face-framed]){opacity:0}
 
 /* 计数骨架的宽高定死：跟着真实文本走的话，数字回来那一刻整行会横向弹一下。
    14px 远低于筛选条按钮的 32px，而 `.count` 有 min-height 兜底，所以换成真数字
@@ -156,3 +147,17 @@ img.cover:not([data-frame]),img[data-facebox]:not([data-face-framed]){visibility
 .config-skeleton-card .geist-fieldset-content>.skeleton:first-child{height:24px;width:35%}
 .config-skeleton-card .geist-fieldset-content>.skeleton:last-child{height:var(--control-h);width:100%}
 .config-skeleton-card .geist-fieldset-footer>.skeleton{width:100px;height:var(--control-h);margin:0}
+/* 换页进度条（`frontend/src/navigation-progress.ts`）：顶边一条 2px 的不定进度，顶替单页换页时
+   不再出现的浏览器加载条。一截 40% 宽的蓝条从左扫到右，结束时铺满再淡出；底下垫一条淡蓝轨道，
+   扫动的那一截转回左边、一时不在屏上时，顶边也还亮着。减少动效时不扫，整条静止地亮着，
+   淡入淡出也由全局规则关掉。 */
+.navprogress{position:fixed;z-index:2000;top:env(safe-area-inset-top,0px);left:0;right:0;height:2px;
+  overflow:hidden;pointer-events:none;opacity:0;transition:opacity .24s ease;
+  background:color-mix(in srgb,var(--tungsten) 25%,transparent)}
+.navprogress[data-state]{opacity:1;transition-duration:.12s}
+.navprogress[data-state=done]{opacity:0;transition-duration:.24s}
+.navprogress>i{position:absolute;inset:0 auto 0 0;width:40%;background:var(--tungsten);transform:translateX(-100%)}
+.navprogress[data-state=running]>i{animation:navprogress-sweep 1.1s cubic-bezier(.4,0,.2,1) infinite}
+.navprogress[data-state=done]>i{width:100%;transform:none}
+@keyframes navprogress-sweep{to{transform:translateX(250%)}}
+@media (prefers-reduced-motion:reduce){.navprogress[data-state]>i{width:100%;transform:none}}

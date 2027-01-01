@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import webbrowser
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -24,7 +25,8 @@ import httpx
 import pystray
 from PIL import Image
 
-from . import error_reporting, ledger_backups, log_retention, onboarding, runtime_prepare, settings_file
+from . import (desktop_alerts, desktop_startup, error_reporting, interface_text, ledger_backups, log_retention, onboarding,
+               retention_settings, runtime_prepare, settings_file, sparkle_update, startup_diagnostics)
 from .appid import MACOS_LAUNCH_AGENT_LABEL
 from .certs import ensure_certificate
 from .distribution import standalone
@@ -33,9 +35,11 @@ from .config import (
     SECRETS_DIR, SHARED_DATABASE_PATH, SHARED_SMB_HOST, SHARED_SMB_SHARE,
     SHARED_SMB_USER, STATE_DIR,
 )
+from .listening import is_loopback, loopback_origin_host
 from .mdns import lan_ipv4
 from .netwatch import NetworkChangeWatcher
 from .mount import mount_share as mount_smb_share
+from . import process_job
 from .process_job import assign_to_job, create_kill_on_close_job
 from .tray_diagnostics import show_report as show_diagnostic_report
 from .tray_lifecycle import Lifecycle
@@ -49,6 +53,16 @@ from .windows_update import (
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+def tray_text(code: str, /, **params) -> str:
+    """托盘菜单、通知与弹窗上的一句（`tray.*`），按本机语言渲染：`PEACH_LANGUAGE` 优先，其次系统显示语言。"""
+    return interface_text.text(f"server:{code}", params, interface_text.local_language())
+
+
+def _clauses(items) -> str:
+    """几句短说明连成一句（中文用「；」）。"""
+    return tray_text("tray.clauseSeparator").join(items)
 
 
 #: macOS 菜单栏项拉起的端口。80/443 在 macOS 上要 root，开发机不该为一个菜单栏图标
@@ -76,11 +90,11 @@ def ledger_menu_items(make_item, sync_ledger, take_ownership) -> list:
     然后回一句「盘不可达」——那不是状态，是这台机器根本不做复制（ADR-0023 第 3 阶段）。
     标签在两个平台上共用这一处定义，`make_item` 负责套上各自的菜单项类型。
     """
-    if not REPLICATION_ENABLED or standalone():
+    if not REPLICATION_ENABLED:
         return []
     return [
-        make_item("同步数据库", sync_ledger),
-        make_item("由本机接管数据库写入", take_ownership),
+        make_item(tray_text("tray.menu.syncLedger"), sync_ledger),
+        make_item(tray_text("tray.menu.takeOwnership"), take_ownership),
     ]
 
 #: 改到这些路径就得重启托盘进程本身。托盘启动那一刻就把它们装进了内存，重启子服务
@@ -102,14 +116,30 @@ TRAY_SOURCES = (
 
 
 #: `/healthz?ready=1` 各项检查给人看的名字（`peach.health.readiness`）。
-READINESS_LABELS = {
-    "configured": "未初始化", "web": "页面文件缺失", "database": "数据库打不开",
-    "schema": "数据库结构与迁移不一致",
+READINESS_CODES = {
+    "configured": "tray.readiness.configured", "web": "tray.readiness.web", "database": "tray.readiness.database",
+    "schema": "tray.readiness.schema",
 }
 
 #: 托盘拉起的整托盘重启脚本最多等多久。脚本停旧托盘、同步依赖、起新托盘各有期限，
 #: 本托盘还活着地等过这么久，说明脚本卡在停托盘之前，菜单动作锁要放开。
 TRAY_RESTART_WAIT = 300.0
+#: 「同步 Ledger」那次 `peach ledger-sync` 的期限。它跑时服务停着、托盘操作锁被占着，
+#: 自愈每一轮都在跳过；超时收掉整棵进程树，照常把服务拉回来。复制走原子替换，被打断不留半份账本。
+LEDGER_SYNC_SECONDS = 1800.0
+#: 子进程还没通过过健康检查就退出时，第二次起按 5 s、10 s、20 s……翻倍推迟补拉，封顶 300 s。
+#: 端口被占、权限不足这类起不来的故障，健康监测每 2–10 s 补拉一次会让每个新进程都上报一遍诊断。
+RESTART_BACKOFF_BASE = 5.0
+RESTART_BACKOFF_MAX = 300.0
+#: `launchctl print` 与 `kickstart` 的期限。
+LAUNCHCTL_SECONDS = 30.0
+
+
+def _service_state(ok: bool, detail: str, *, detailed: bool) -> str:
+    """一个服务的状态词；`detailed` 时正常的也带上说明（挂载提醒）。"""
+    if ok:
+        return tray_text("tray.health.okDetail", detail=detail) if detailed and detail else tray_text("tray.health.ok")
+    return tray_text("tray.health.failedDetail", detail=detail) if detail else tray_text("tray.health.failed")
 
 
 def menu_text(value: str, limit: int = 48) -> str:
@@ -147,6 +177,42 @@ def enable_hidpi() -> str:
     except (AttributeError, OSError):
         pass
     return "unavailable"
+
+
+def enable_windows_menu_theme() -> None:
+    """Let Windows draw native popup menus in the user's app color mode."""
+    if sys.platform != "win32" or sys.getwindowsversion().build < 18362:
+        return
+    try:
+        # Windows 10 1903 changed uxtheme ordinal 135 to SetPreferredAppMode.
+        set_preferred_app_mode = ctypes.WinDLL("uxtheme.dll")[135]
+    except (AttributeError, OSError):
+        return
+    set_preferred_app_mode.argtypes = [ctypes.c_int]
+    set_preferred_app_mode.restype = ctypes.c_int
+    set_preferred_app_mode(1)  # AllowDark
+
+
+WINDOWS_MENU_REFRESH = 0x8001  # WM_APP + 1
+
+
+def attach_windows_menu_updates(icon) -> None:
+    """后台把菜单重建交给窗口线程，和消息循环退出时释放菜单串行。"""
+    from pystray._util.win32 import PostMessage
+
+    refresh = icon.update_menu
+    window_thread = threading.get_ident()
+
+    def request_refresh() -> None:
+        if threading.get_ident() == window_thread:
+            refresh()
+            return
+        window = icon._hwnd
+        if window:
+            PostMessage(window, WINDOWS_MENU_REFRESH, 0, 0)
+
+    icon._message_handlers[WINDOWS_MENU_REFRESH] = lambda *_: refresh()
+    icon.update_menu = request_refresh
 
 
 @dataclass(frozen=True)
@@ -262,7 +328,7 @@ class ServiceManager:
         *,
         popen: Callable[..., subprocess.Popen] = subprocess.Popen,
         health_get: Callable[..., httpx.Response] = httpx.get,
-        run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        run: Callable[..., subprocess.CompletedProcess] = process_job.run,
         ledger_plan: Callable[[], SyncPlan] | None = None,
         mount_share: Callable[[], bool] | None = None,
         log_dir: Path | None = None,
@@ -280,13 +346,24 @@ class ServiceManager:
         self._ledger_plan = ledger_plan or self._current_ledger_plan
         self._mount_share = mount_share or self._mount_shared_root
         self._owned: dict[str, subprocess.Popen] = {}
+        self._starting: set[str] = set()
         # 子服务都挂进这个 Job：托盘被强杀时句柄由内核关闭，整棵 `peach serve` 一起收掉，
         # 不会留下孤儿继续占着 80/443，让下一份托盘见端口健康就不拉自己的。
         self._job = None
         self._last_health: dict[str, tuple[bool, str]] = {
-            spec.name: (False, "未检测") for spec in specs
+            spec.name: (False, tray_text("tray.health.notChecked")) for spec in specs
         }
         self._mount_warnings: dict[str, tuple[str, ...]] = {}
+        self._desktop_health_faults: dict[str, set[str]] = {}
+        # 拉起取证：诊断包要答得出「为什么拉起、拉起后多久才应答」。`_launched_at` 记本托盘
+        # 拉起子进程的时刻，`_awaiting_ready` 是拉起后还没通过过健康检查的服务，
+        # `_failures` 是自上次健康或拉起以来的连续失败（次数、首次失败时刻、最后一次的错误）。
+        self._launched_at: dict[str, float] = {}
+        self._awaiting_ready: set[str] = set()
+        self._failures: dict[str, tuple[int, float, str]] = {}
+        # 连续「没通过健康检查就退出」：(连续次数, 最早可再拉起的时刻, 计入这次的子进程)。
+        # 通过健康检查、手动停止或换配置时清掉。
+        self._crash_backoff: dict[str, tuple[int, float, object]] = {}
         self._lock = threading.RLock()
 
     def healthy(self, spec: ServiceSpec) -> bool:
@@ -295,28 +372,78 @@ class ServiceManager:
         # 探测 http://127.0.0.1 的请求被送进代理、由代理回 503——服务明明活着，
         # 状态却显示「未运行」。实测 Stash 开着时就是这样，HTTPS 探测不受影响。
         warnings: tuple[str, ...] = ()
+        error = ""
         try:
             response = self._health_get(
                 spec.health_url, timeout=0.5, verify=spec.verify, trust_env=False,
             )
+            # 已经能应答的服务进入正常健康判定；503 或坏响应不能一直算「启动中」。
+            with self._lock:
+                self._starting.discard(spec.name)
             payload = response.json()
             ok = response.status_code == 200 and payload.get("ok") is True
-            detail = "" if ok else f"状态码 {response.status_code}"
+            detail = "" if ok else tray_text("tray.health.statusCode", code=response.status_code)
+            error = "" if ok else f"HTTP {response.status_code}"
             if ok and isinstance(payload.get("media_mounts"), dict):
                 values = payload["media_mounts"].get("warnings", [])
                 if isinstance(values, list):
                     warnings = tuple(value for value in values if isinstance(value, str) and value.strip())
-                    detail = "；".join(value[:120] for value in warnings[:3])
-        except (httpx.HTTPError, OSError, ValueError, AttributeError):
-            ok, detail = False, "无响应"
+                    detail = _clauses(value[:120] for value in warnings[:3])
+        except (httpx.HTTPError, OSError, ValueError, AttributeError) as exc:
+            # 日志只记异常类名：超时（ConnectTimeout/ReadTimeout）和没在听（ConnectError）
+            # 由类名分得开，异常文本里的地址不进日志。
+            ok, detail, error = False, tray_text("tray.health.noResponse"), f"no response ({type(exc).__name__})"
+        ready_after = None
         with self._lock:
             self._last_health[spec.name] = (ok, detail)
             self._mount_warnings[spec.name] = warnings
+            if ok:
+                self._desktop_health_faults[spec.name] = desktop_alerts.health_faults(payload)
+                self._failures.pop(spec.name, None)
+                self._crash_backoff.pop(spec.name, None)
+                if spec.name in self._awaiting_ready:
+                    self._awaiting_ready.discard(spec.name)
+                    ready_after = time.monotonic() - self._launched_at[spec.name]
+            else:
+                count, since, _ = self._failures.get(spec.name, (0, time.monotonic(), ""))
+                self._failures[spec.name] = (count + 1, since, error)
+        if ready_after is not None:
+            LOGGER.info("%s service passed its first health check %.1f s after launch", spec.name, ready_after)
         return ok
+
+    def desktop_faults(self) -> set[str]:
+        with self._lock:
+            active = set()
+            for spec in self.specs:
+                active.update(self._desktop_health_faults.get(spec.name, ()))
+                if not self._last_health.get(spec.name, (False, ""))[0]:
+                    active.add("service")
+        return active
+
+    def _failure_summary(self, name: str) -> str:
+        """自上次健康（或上次拉起、停止）以来的连续健康检查失败，写进拉起与超时日志。"""
+        with self._lock:
+            failure = self._failures.get(name)
+        if failure is None:
+            return "no failed health checks before this"
+        count, since, error = failure
+        return (f"{count} consecutive failed health checks over {time.monotonic() - since:.1f} s, "
+                f"last: {error}")
 
     @property
     def log_dir(self) -> Path:
         return self._log_dir
+
+    def starting_services(self) -> tuple[str, ...]:
+        """尚未应答、且本托盘刚拉起的进程仍活着的服务。"""
+        with self._lock:
+            return tuple(name for name in self._starting
+                         if name in self._owned and self._owned[name].poll() is None)
+
+    def waiting_for_startup(self) -> bool:
+        with self._lock:
+            down = {spec.name for spec in self.specs if not self._last_health[spec.name][0]}
+            return bool(down) and down <= set(self.starting_services())
 
     def status(self) -> str:
         """菜单里那一行状态：每个服务逐个点名，正常的和异常的都写出来。
@@ -328,7 +455,9 @@ class ServiceManager:
             parts = []
             for spec in self.specs:
                 ok, detail = self._last_health[spec.name]
-                state = (f"正常（{detail}）" if detail else "正常") if ok else f"异常（{detail}）" if detail else "异常"
+                state = _service_state(ok, detail, detailed=True)
+                if not ok and spec.name in self.starting_services():
+                    state = tray_text("tray.health.starting")
                 parts.append(f"{spec.name.upper()} {state}")
         return " · ".join(parts)
 
@@ -338,8 +467,11 @@ class ServiceManager:
             healthy = sum(self._last_health[spec.name][0] for spec in self.specs)
             warnings = set(value for spec in self.specs
                            for value in self._mount_warnings.get(spec.name, ()))
-            state = ("运行中" if healthy == len(self.specs) else "部分服务异常") if healthy else "服务未运行"
-        return f"{state} · {len(warnings)} 项提醒" if warnings else state
+            state = tray_text(("tray.status.running" if healthy == len(self.specs) else "tray.status.partial")
+                              if healthy else "tray.status.down")
+            if self.waiting_for_startup():
+                state = tray_text("tray.health.starting")
+        return tray_text("tray.status.withWarnings", state=state, count=len(warnings)) if warnings else state
 
     def status_details(self) -> tuple[str, ...]:
         """服务与挂载分行呈现，避免一行堆入所有来源。"""
@@ -347,7 +479,9 @@ class ServiceManager:
             services = []
             for spec in self.specs:
                 ok, detail = self._last_health[spec.name]
-                state = "正常" if ok else f"异常（{detail}）" if detail else "异常"
+                state = _service_state(ok, detail, detailed=False)
+                if not ok and spec.name in self.starting_services():
+                    state = tray_text("tray.health.starting")
                 services.append(menu_text(f"{spec.name.upper()} {state}"))
             warnings = dict.fromkeys(value for spec in self.specs
                                      for value in self._mount_warnings.get(spec.name, ()))
@@ -368,8 +502,10 @@ class ServiceManager:
                 self._log_dir = Path(log_dir)
             if extra_env is not None:
                 self._extra_env = dict(extra_env)
-            self._last_health = {spec.name: (False, "未检测") for spec in self.specs}
+            self._last_health = {spec.name: (False, tray_text("tray.health.notChecked")) for spec in self.specs}
             self._mount_warnings.clear()
+            self._failures.clear()
+            self._crash_backoff.clear()
 
     def child_environment(self) -> dict[str, str]:
         environment = os.environ.copy()
@@ -377,22 +513,42 @@ class ServiceManager:
             # A frozen tray must not pass its one-file bootloader state to Peach.exe.
             environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         environment.update(self._extra_env)
+        environment.update(startup_diagnostics.environment())
         environment["PEACH_TRAY_MANAGED"] = "1"
         return environment
 
-    def start_missing(self) -> None:
+    def start_missing(self, *, reason: str = "unspecified") -> None:
+        """拉起不健康、又不在本托盘手里跑着的服务；`reason` 是调用方写进日志的拉起原因。
+
+        本托盘拉起、还活着的子进程不论健康与否都跳过：这里不会因为健康检查失败去重拉
+        一个活着的进程。子进程没通过过健康检查就退出时，第一次立即补拉，之后按
+        `RESTART_BACKOFF_BASE` 翻倍推迟、封顶 `RESTART_BACKOFF_MAX`。拉起日志另附这里
+        自己看到的事实：上一个子进程的退出码与运行时长，或本托盘手里没有子进程，
+        以及此前的连续健康检查失败。
+        """
         self._log_dir.mkdir(parents=True, exist_ok=True)
         environment = self.child_environment()
         with self._lock:
             for spec in self.specs:
                 owned = self._owned.get(spec.name)
-                if owned is not None and owned.poll() is None:
+                exit_code = owned.poll() if owned is not None else None
+                if owned is not None and exit_code is None:
                     continue
                 if self.healthy(spec):
                     if owned is None:
                         logging.getLogger(__name__).warning(
-                            "%s 端口上已有健康服务，但不是本托盘拉起的，未接管", spec.name)
+                            "A healthy service is already on the %s port but was not launched by this tray; not taking it over", spec.name)
                     continue
+                if owned is None:
+                    observed = "this tray has no child process for the service"
+                else:
+                    launched = self._launched_at.get(spec.name)
+                    ran = f", ran {time.monotonic() - launched:.1f} s" if launched is not None else ""
+                    readiness = "never passed a health check" if spec.name in self._awaiting_ready else "had passed health checks"
+                    observed = f"previous child process exited with code {exit_code}{ran}, {readiness}"
+                    if spec.name in self._awaiting_ready and self._defer_crashed(spec.name, owned, exit_code):
+                        continue
+                failures = self._failure_summary(spec.name)
                 if self._job is None:
                     self._job = create_kill_on_close_job()
                 # 日志句柄交给子进程后父进程这一份就关掉：服务反复被补拉时不会越攒越多。
@@ -407,12 +563,32 @@ class ServiceManager:
                         stderr=stderr,
                         shell=False,
                         creationflags=creationflags,
-                        env=environment,
+                        env=({**environment, startup_diagnostics.REASON_ENV: "restart_recovery"}
+                             if exit_code is not None else environment),
                     )
                 assign_to_job(self._job, process)
                 self._owned[spec.name] = process
+                self._starting.add(spec.name)
+                self._launched_at[spec.name] = time.monotonic()
+                self._awaiting_ready.add(spec.name)
+                self._failures.pop(spec.name, None)
                 logging.getLogger(__name__).info(
-                    "拉起 %s 服务，PID %s", spec.name, getattr(process, "pid", "?"))
+                    "Launched %s service, PID %s; reason: %s; %s; %s",
+                    spec.name, getattr(process, "pid", "?"), reason, observed, failures)
+
+    def _defer_crashed(self, name: str, process: object, exit_code: int) -> bool:
+        """记一次没通过健康检查就退出，返回这一轮是否还要推迟补拉。调用方持有 `_lock`。"""
+        now = time.monotonic()
+        streak, not_before, counted = self._crash_backoff.get(name, (0, now, None))
+        if counted is not process:
+            streak += 1
+            delay = 0.0 if streak == 1 else min(RESTART_BACKOFF_BASE * 2 ** (streak - 2), RESTART_BACKOFF_MAX)
+            not_before = now + delay
+            self._crash_backoff[name] = (streak, not_before, process)
+            if delay:
+                LOGGER.info("%s service exited with code %s before passing a health check, %d times in a row; "
+                            "next launch in %.0f s", name, exit_code, streak, delay)
+        return now < not_before
 
     def wait_until_ready(self, timeout: float = 20.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -420,6 +596,13 @@ class ServiceManager:
             if all(self.healthy(spec) for spec in self.specs):
                 return True
             time.sleep(0.25)
+        # 等待窗口到期不停服务，健康监测会继续跟进；首次通过时 `healthy` 另记总耗时。
+        with self._lock:
+            pending = [(name, time.monotonic() - self._launched_at[name])
+                       for name in sorted(self._awaiting_ready)]
+        for name, elapsed in pending:
+            LOGGER.info("%s service still failing health checks %.1f s after launch; the %.0f s wait has expired; %s",
+                        name, elapsed, timeout, self._failure_summary(name))
         return False
 
     def stop_owned(self, name: str | None = None) -> None:
@@ -434,8 +617,16 @@ class ServiceManager:
                 processes = [process] if process is not None else []
                 stopped = [name]
             for key in stopped:
+                self._starting.discard(key)
                 if key in self._last_health:
-                    self._last_health[key] = (False, "已停止")
+                    self._last_health[key] = (False, tray_text("tray.health.stopped"))
+                launched = self._launched_at.pop(key, None)
+                if key in self._awaiting_ready and launched is not None:
+                    LOGGER.info("Stopping %s service %.1f s after launch; it never passed a health check",
+                                key, time.monotonic() - launched)
+                self._awaiting_ready.discard(key)
+                self._failures.pop(key, None)
+                self._crash_backoff.pop(key, None)
         for process in processes:
             if process.poll() is None:
                 process.terminate()
@@ -448,12 +639,12 @@ class ServiceManager:
                 process.kill()
                 process.wait(timeout=3)
 
-    def restart(self, prepare: Callable[[], object] | None = None) -> bool:
+    def restart(self, prepare: Callable[[], object] | None = None, *, reason: str = "unspecified") -> bool:
         """停掉自己的子服务，`prepare` 在它们都停着时执行（迁移），再拉起来等就绪。"""
         self.stop_owned()
         if prepare is not None:
             prepare()
-        self.start_missing()
+        self.start_missing(reason=reason)
         return self.wait_until_ready()
 
     def readiness_problems(self) -> list[str]:
@@ -472,15 +663,17 @@ class ServiceManager:
                 )
                 payload = response.json()
             except (httpx.HTTPError, OSError, ValueError, AttributeError) as exc:
-                problems.append(f"{spec.name.upper()} 就绪检查无响应（{exc}）")
+                problems.append(tray_text("tray.readiness.noResponse", service=spec.name.upper(), error=exc))
                 continue
             if not isinstance(payload, dict) or "ready" not in payload:
                 continue
             if payload.get("ready") is not True:
                 checks = payload.get("checks") or {}
-                failed = [READINESS_LABELS.get(key, key) for key, ok in checks.items() if not ok]
-                detail = "、".join(failed) or f"状态码 {response.status_code}"
-                problems.append(f"{spec.name.upper()} 未就绪：{detail}")
+                failed = [tray_text(READINESS_CODES[key]) if key in READINESS_CODES else key
+                          for key, ok in checks.items() if not ok]
+                detail = (tray_text("tray.listSeparator").join(failed)
+                          or tray_text("tray.health.statusCode", code=response.status_code))
+                problems.append(tray_text("tray.readiness.notReady", service=spec.name.upper(), detail=detail))
         return problems
 
     @staticmethod
@@ -522,16 +715,16 @@ class ServiceManager:
         try:
             decision = self._ledger_plan_after_mount()
         except OSError as exc:                     # 判定本身失败也不该拖着服务停机
-            return False, f"未同步：无法判定数据库状态（{exc}）"
+            return False, tray_text("tray.ledger.undecidable", error=exc)
         if take_ownership:
             if decision.action == "offline":
-                return False, f"未接管：{decision.reason}；先挂上共享副本所在的盘。"
+                return False, tray_text("tray.ledger.notTakenOver", reason=decision.reason)
             return None
         if decision.action in COPY_ACTIONS:
             return None
         if decision.action in ("offline", "conflict", "missing"):
-            return False, f"未同步：{decision.reason}"
-        return True, f"数据库同步：{decision.action} · {decision.reason}"
+            return False, tray_text("tray.ledger.notSynced", reason=decision.reason)
+        return True, tray_text("tray.ledger.result", action=decision.action, reason=decision.reason)
 
     def sync_ledger(
         self, executable: Path | None = None, *, take_ownership: bool = False,
@@ -542,7 +735,7 @@ class ServiceManager:
         而这条路径会去探测一个这台机器根本没有的共享传输点。
         """
         if not REPLICATION_ENABLED:
-            return False, "未同步：replication.enabled = false，这台机器不做数据库复制"
+            return False, tray_text("tray.ledger.replicationOff")
         shortcut = self._ledger_shortcut(take_ownership=take_ownership)
         if shortcut is not None:
             return shortcut
@@ -553,7 +746,7 @@ class ServiceManager:
                 if self.healthy(spec) and (owned is None or owned.poll() is not None):
                     external.append(spec.name.upper())
         if external:
-            return False, f"未同步：{'/'.join(external)} 服务不归本托盘管理"
+            return False, tray_text("tray.ledger.external", services="/".join(external))
 
         peach = executable or _peach_executable()
         self.stop_owned()
@@ -572,20 +765,22 @@ class ServiceManager:
             sync_environment["PYTHONIOENCODING"] = "utf-8"
             result = self._run(
                 command,
-                cwd=str(PROJECT_ROOT), capture_output=True, text=True,
+                cwd=str(PROJECT_ROOT), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", shell=False,
-                env=sync_environment,
+                env=sync_environment, timeout=LEDGER_SYNC_SECONDS,
                 creationflags=creationflags,
             )
-            output = (result.stdout or result.stderr or "数据库同步没有输出").strip()
+            output = (result.stdout or result.stderr or tray_text("tray.ledger.noOutput")).strip()
             ok = result.returncode == 0
+        except subprocess.TimeoutExpired as exc:
+            ok, output = False, tray_text("tray.ledger.timedOut", seconds=f"{exc.timeout:g}")
         except (OSError, subprocess.SubprocessError) as exc:
-            ok, output = False, f"数据库同步启动失败：{exc}"
+            ok, output = False, tray_text("tray.ledger.startFailed", error=exc)
         finally:
-            self.start_missing()
+            self.start_missing(reason="restore after taking over writes" if take_ownership else "restore after database sync")
             ready = self.wait_until_ready()
         if not ready:
-            return False, f"{output}；服务未能在 20 秒内恢复"
+            return False, tray_text("tray.ledger.notRecovered", output=output)
         return ok, output
 
 
@@ -630,7 +825,7 @@ def spawn_tray_restart(
     script = root / "scripts" / "restart_windows_tray.py"
     for required in (python, script):
         if not required.is_file():
-            raise FileNotFoundError(f"整托盘重启缺少 {required}")
+            raise FileNotFoundError(f"the full tray restart needs {required}")
     environment = os.environ.copy()
     environment["PYTHONIOENCODING"] = "utf-8"
     flags = 0
@@ -682,14 +877,12 @@ def tray_preparation(config, manager: "ServiceManager") -> TrayPreparation:
     database = config.directory("database") / "ledger.db"
     state = config.directory("state")
     restart_log = config.directory("logs") / "tray-restart.out.log"
-    shared = config.shared_root / "database" / "ledger.db"
     return TrayPreparation(
         dependencies=runtime_prepare.Dependencies(PROJECT_ROOT),
         migrations=runtime_prepare.Migrations(
             database, peach=_peach_executable,
-            writer=lambda: runtime_prepare.ledger_writer(
-                replication_enabled=bool(config.replication.enabled) and not standalone(),
-                db=database, shared_db=shared, state_dir=state),
+            writer=lambda: runtime_prepare.configured_ledger_writer(
+                config, language=interface_text.local_language()),
             environ=manager.child_environment,
         ),
         state_dir=state,
@@ -711,6 +904,9 @@ def build_macos_service_specs(
 
     证书缺失时**只是不起 HTTPS**，不像 Windows 那样直接报错——macOS 这份是开发环境，
     没有本机 CA 也应该能用。
+
+    两条服务都 `--ipv4-only`：pf 的 80/443 转发规则只写了 `inet`，IPv6 客户端连
+    `peach.local:443` 不会被转到 8443，发布 AAAA 记录只会让它连到一个没人监听的端口。
 
     `mdns_hostname` 是明文口跳转的目标主机名，缺省取 `MDNS_HOSTNAME`；首次设置之后
     必须由调用方传入新鲜读到的名字，理由见 `build_service_specs`。
@@ -734,7 +930,7 @@ def build_macos_service_specs(
     if all(path.is_file() for path in (ca, cert, key)):
         specs[0] = ServiceSpec(
             "http", f"http://127.0.0.1:{MACOS_PORT}/healthz",
-            (peach, "serve", "--host", "0.0.0.0", "--port", str(MACOS_PORT),
+            (peach, "serve", "--host", "0.0.0.0", "--ipv4-only", "--port", str(MACOS_PORT),
              "--redirect-origin", redirect_origin), True,
         )
         specs.append(ServiceSpec(
@@ -745,7 +941,7 @@ def build_macos_service_specs(
             # （见 scripts/setup_local_tls.sh），主机名校验照样成立。
             f"https://127.0.0.1:{MACOS_TLS_PORT}/healthz",
             (
-                peach, "serve", "--host", "0.0.0.0", "--port", str(MACOS_TLS_PORT),
+                peach, "serve", "--host", "0.0.0.0", "--ipv4-only", "--port", str(MACOS_TLS_PORT),
                 "--no-ledger-sync",
                 "--ssl-certfile", str(cert), "--ssl-keyfile", str(key),
             ),
@@ -765,6 +961,9 @@ def build_service_specs(
     `mdns_hostname` 缺省取 `MDNS_HOSTNAME`，那是 import 期就按当时的设置文件定型的。
     首次设置刚让人填过 `[server].mdns_name`，托盘进程里的常量却还是旧值，跳转会把人
     送到一个不存在的 `.local` 名下——所以 `SetupGate.poll` 必须传入新鲜读到的名字。
+
+    HTTPS 监听所有网卡（IPv4 与 IPv6 双栈），`--mdns-address` 只钉住发布的 IPv4；
+    同网卡的 IPv6 由 mDNS 以 AAAA 记录一并发布。健康检查仍走局域网 IPv4，证书覆盖它。
     """
     if sys.platform == "darwin":
         return build_macos_service_specs(tls_dir=tls_dir, mdns_hostname=mdns_hostname)
@@ -792,7 +991,7 @@ def build_service_specs(
             "https",
             f"https://{address}/healthz",
             (
-                peach, "serve", "--host", address, "--port", "443", "--mdns-address", address,
+                peach, "serve", "--host", "0.0.0.0", "--port", "443", "--mdns-address", address,
                 "--no-ledger-sync",
                 "--ssl-certfile", str(cert), "--ssl-keyfile", str(key),
             ),
@@ -845,7 +1044,7 @@ def build_setup_service_specs(config) -> tuple[ServiceSpec, ...]:
 
 
 def setup_url(config) -> str:
-    return f"http://127.0.0.1:{config.server.port}/"
+    return f"http://{loopback_origin_host(config.server.host)}:{config.server.port}/"
 
 
 def normal_hostname(config) -> str:
@@ -867,6 +1066,11 @@ def normal_url(config) -> str:
     return f"https://{normal_hostname(config)}/"
 
 
+def open_application(config, *, waiting: bool, open_browser: Callable[[str], object] | None = None) -> None:
+    url = setup_url(config) if waiting else normal_url(config)
+    (open_browser or webbrowser.open)(url)
+
+
 def configured_service_specs(config) -> tuple[ServiceSpec, ...]:
     """独立测试包按设置文件启动服务；源码入口沿用其生命周期。
 
@@ -881,7 +1085,7 @@ def configured_service_specs(config) -> tuple[ServiceSpec, ...]:
     return (ServiceSpec("http", setup_url(config) + "healthz",
                         (str(_peach_executable()), "serve", "--host", config.server.host,
                          "--port", str(config.server.port),
-                         *(("--no-mdns",) if config.server.host == "127.0.0.1" else ()),
+                         *(("--no-mdns",) if is_loopback(config.server.host) else ()),
                          "--no-ledger-sync"),
                         True),)
 
@@ -922,18 +1126,18 @@ class SetupGate:
         return self._waiting
 
     def open_label(self) -> str:
-        return "重新打开设置页" if self._waiting else "打开 Peach"
+        return tray_text("tray.menu.reopenSetup" if self._waiting else "tray.menu.open")
 
     def open_url(self) -> str:
         return setup_url(self.config) if self._waiting else normal_url(self.config)
 
     def status_line(self) -> str:
         if self._waiting:
-            return "等待完成首次设置"
+            return tray_text("tray.status.waitingSetup")
         return self.manager.status_summary()
 
     def open(self) -> None:
-        self._open_browser(self.open_url())
+        open_application(self.config, waiting=self.waiting, open_browser=self._open_browser)
 
     def poll(self) -> bool:
         """设置完成了就切到正常服务。返回这一轮有没有切。
@@ -960,9 +1164,9 @@ class SetupGate:
             specs, log_dir=config.directory("logs"),
             extra_env={"PEACH_DATA_ROOT": str(config.data_root)},
         )
-        self.manager.start_missing()
+        self.manager.start_missing(reason="first-run setup finished, switching to the regular service")
         reload_path.unlink(missing_ok=True)
-        self.notify(f"配置已载入，正在启动服务：{normal_url(config)}", "Peach")
+        self.notify(tray_text("tray.setup.loaded", url=normal_url(config)), "Peach")
         self.start_first_scan(config)
         return True
 
@@ -994,9 +1198,9 @@ class SetupGate:
                     env=environment,
                 )
         except (OSError, subprocess.SubprocessError) as exc:
-            self.notify(f"首次扫描没能启动：{exc}", "Peach")
+            self.notify(tray_text("tray.setup.scanFailed", error=exc), "Peach")
             return None
-        self.notify(f"首次扫描已在后台开始，进度写在 {log_dir / 'tray-scan.out.log'}", "Peach")
+        self.notify(tray_text("tray.setup.scanStarted", path=log_dir / "tray-scan.out.log"), "Peach")
         return process
 
 
@@ -1045,6 +1249,15 @@ def show_message(title: str, message: str, *, error: bool = False) -> None:
         print(f"{title}: {message}")
 
 
+def _announce_desktop_faults(manager: ServiceManager, gate: SetupGate, alerts: desktop_alerts.FaultMonitor,
+                             notify: Callable[[str, str], None], *, action_in_progress: bool) -> None:
+    if action_in_progress:
+        return
+    allowed = not gate.waiting and desktop_alerts.enabled(gate.config.directory("state"))
+    for issue in alerts.observe(manager.desktop_faults(), allowed=allowed):
+        notify(tray_text(f"tray.desktopAlerts.{issue}"), "Peach")
+
+
 class PeachTray:
     def __init__(
         self,
@@ -1074,40 +1287,45 @@ class PeachTray:
         self._diagnostics_lock = threading.Lock()
         self._build_checked_at = time.monotonic()
         self._build_attempted_head: str | None = None
+        self._pending_startup: tuple[list, bool, str | None] | None = None
+        self._desktop_alerts = desktop_alerts.FaultMonitor()
+        enable_windows_menu_theme()
         version_menu = pystray.Menu(
             pystray.MenuItem(lambda _item: f"Peach {self.version.package_version}", None, enabled=False),
             pystray.MenuItem(lambda _item: self.version.build_label, None, enabled=False),
             pystray.MenuItem(lambda _item: self.version.channel_label, None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("检查更新", self.check_updates),
+            pystray.MenuItem(tray_text("tray.menu.checkUpdates"), self.check_updates),
         )
         self.icon = pystray.Icon(
             "Peach",
             # macOS 菜单栏要单色 template image，Windows 托盘要彩色品牌图。
             create_icon(template=sys.platform == "darwin"),
-            "Peach · 蜜桃",
+            tray_text("tray.menu.tooltip"),
             pystray.Menu(
                 pystray.MenuItem(lambda _item: self.gate.open_label(), self.open, default=True),
-                pystray.MenuItem("配置 Peach", lambda *_: webbrowser.open(self.gate.open_url() + "configuration")),
-                pystray.MenuItem(lambda _item: f"状态：{self.gate.status_line()}", pystray.Menu(
-                    lambda: (
-                        *(pystray.MenuItem(line, None, enabled=False)
-                          for line in self.manager.status_details()),
-                        pystray.MenuItem(menu_text(f"地址：{self.gate.open_url()}"), self.open),
-                        pystray.MenuItem("查看完整配置", lambda *_: webbrowser.open(
-                            self.gate.open_url() + "configuration")),
-                    ))),
+                pystray.MenuItem(tray_text("tray.menu.configure"),
+                                 lambda *_: webbrowser.open(self.gate.open_url() + "configuration")),
+                pystray.MenuItem(lambda _item: tray_text("tray.menu.status", status=self.gate.status_line()),
+                                 pystray.Menu(lambda: (
+                                     *(pystray.MenuItem(line, None, enabled=False)
+                                       for line in self.manager.status_details()),
+                                     pystray.MenuItem(menu_text(tray_text("tray.menu.address", url=self.gate.open_url())),
+                                                      self.open),
+                                     pystray.MenuItem(tray_text("tray.menu.fullConfiguration"), lambda *_: webbrowser.open(
+                                         self.gate.open_url() + "configuration")),
+                                 ))),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("同步开发进度", self.sync_source,
+                pystray.MenuItem(tray_text("tray.menu.syncSource"), self.sync_source,
                                  visible=lambda _: not standalone()),
                 *ledger_menu_items(
                     pystray.MenuItem, self.sync_ledger, self.take_ownership),
-                pystray.MenuItem("重启服务", self.restart),
-                pystray.MenuItem("查看日志", self.open_logs),
-                pystray.MenuItem("导出诊断报告", self.export_diagnostics),
-                pystray.MenuItem("版本与更新", version_menu),
+                pystray.MenuItem(tray_text("tray.menu.restart"), self.restart),
+                pystray.MenuItem(tray_text("tray.menu.logs"), self.open_logs),
+                pystray.MenuItem(tray_text("tray.menu.diagnostics"), self.export_diagnostics),
+                pystray.MenuItem(tray_text("tray.menu.versions"), version_menu),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("退出 Peach", self.exit),
+                pystray.MenuItem(tray_text("tray.menu.quit"), self.exit),
             ),
         )
 
@@ -1122,7 +1340,7 @@ class PeachTray:
             return None
         step = self.preparation.dependencies.check()
         if step.problem:
-            LOGGER.warning("依赖：%s", step.message)
+            LOGGER.warning("Dependencies: %s", step.message)
         return step
 
     def _migrate(self) -> "runtime_prepare.Step | None":
@@ -1130,7 +1348,8 @@ class PeachTray:
         if self.preparation is None or self.gate.waiting:
             return None
         step = self.preparation.migrations.apply()
-        (LOGGER.error if step.failed else LOGGER.info)("迁移：%s", step.message)
+        self._migration_failed = step.failed
+        (LOGGER.error if step.failed else LOGGER.info)("Migration: %s", step.message)
         return step
 
     def _readiness(self) -> "runtime_prepare.Step | None":
@@ -1138,9 +1357,9 @@ class PeachTray:
             return None
         problems = self.manager.readiness_problems()
         if problems:
-            LOGGER.error("就绪检查：%s", "；".join(problems))
-            return runtime_prepare.Step("readiness", "failed", "；".join(problems))
-        return runtime_prepare.Step("readiness", "current", "服务已就绪")
+            LOGGER.error("Readiness check: %s", "; ".join(problems))
+            return runtime_prepare.Step("readiness", "failed", _clauses(problems))
+        return runtime_prepare.Step("readiness", "current", tray_text("tray.prepare.ready"))
 
     def _record(self, steps: list) -> list[str]:
         """落一份准备记录，返回要告诉人的那几条。"""
@@ -1149,10 +1368,31 @@ class PeachTray:
             try:
                 runtime_prepare.record(self.preparation.state_dir, steps)
             except OSError:
-                LOGGER.warning("运行环境准备记录写不进去", exc_info=True)
-        return [step.message + ("；点托盘「重启服务」会整体重启托盘并同步依赖"
-                                if step.state == "stale" else "")
+                LOGGER.warning("Failed to write the runtime preparation record", exc_info=True)
+        return [tray_text("tray.prepare.staleHint", message=step.message) if step.state == "stale" else step.message
                 for step in steps if step.problem]
+
+    def _complete_startup(self, ready: bool, steps: list, *, open_browser: bool = False,
+                          source_commit: str | None = None) -> list[str]:
+        """记录当前结果；观察窗口结束后仍在启动的服务由健康监测补齐。"""
+        if ready:
+            readiness = self._readiness() or runtime_prepare.Step("readiness", "current",
+                                                                  tray_text("tray.prepare.ready"))
+        elif self.manager.waiting_for_startup():
+            readiness = runtime_prepare.Step("readiness", "pending", tray_text("tray.prepare.stillStarting"))
+        else:
+            readiness = runtime_prepare.Step("readiness", "failed", tray_text("tray.prepare.notStarted"))
+        self._pending_startup = ((steps, open_browser, source_commit)
+                                 if readiness.state == "pending" else None)
+        problems = self._record([*steps, readiness])
+        if readiness.state == "current":
+            if source_commit is not None:
+                pending = self.windows_updates.pending()
+                if pending is not None and pending.commit == source_commit:
+                    self.windows_updates.clear_pending()
+            if open_browser:
+                self.gate.open()
+        return problems
 
     def _restart_whole_tray(self, tray_icon, reason) -> bool:
         """依赖要换就整托盘重启：本进程加载着 venv 里的 `.pyd`，活着的托盘里同步不了。
@@ -1160,26 +1400,28 @@ class PeachTray:
         返回 True 表示交给了重启脚本（它会停掉本托盘，或者迟迟没有结果）；False 表示
         脚本没起来或拒绝了这次重启，调用方照常只重启子服务。
         """
-        tray_icon.notify(f"{reason.message}，正在整体重启托盘以同步依赖…", "Peach")
+        tray_icon.notify(tray_text("tray.restart.syncing", reason=reason.message), "Peach")
         try:
             process = self.preparation.spawn_restart()
         except OSError as exc:
-            LOGGER.error("整托盘重启没能启动：%s", exc)
-            tray_icon.notify(f"整体重启托盘没能启动（{exc}），只重启子服务。", "Peach")
+            LOGGER.error("Full tray restart could not start: %s", exc)
+            tray_icon.notify(tray_text("tray.restart.spawnFailed", error=exc), "Peach")
             return False
         try:
             process.wait(timeout=TRAY_RESTART_WAIT)
         except subprocess.TimeoutExpired:
-            tray_icon.notify("整体重启托盘还没有结果，详情见 tray-restart.out.log。", "Peach")
+            tray_icon.notify(tray_text("tray.restart.pending"), "Peach")
             return True
         # 走到这里说明脚本已经退出、本托盘却还活着：重启被拒，或在停托盘之前就失败了。
         message = (last_reported_message(self.preparation.restart_log)
-                   or f"退出码 {process.returncode}")
-        LOGGER.error("整托盘重启没有完成：%s", message)
-        tray_icon.notify(f"整体重启托盘没有完成：{message}。只重启子服务。", "Peach")
+                   or tray_text("tray.restart.exitCode", code=process.returncode))
+        LOGGER.error("Full tray restart did not finish: %s", message)
+        tray_icon.notify(tray_text("tray.restart.incomplete", message=message), "Peach")
         return False
 
-    def _restart_services(self, tray_icon) -> tuple[bool | None, list[str]]:
+    def _restart_services(
+        self, tray_icon, *, source_commit: str | None = None, reason: str = "unspecified",
+    ) -> tuple[bool | None, list[str]]:
         """停子服务、迁移、再拉起并检查就绪。返回 (是否恢复, 要告诉人的问题)。
 
         依赖与锁文件不一致时先交给整托盘重启，交出去了就返回 (None, [])。
@@ -1189,10 +1431,24 @@ class PeachTray:
                 and self._restart_whole_tray(tray_icon, dependencies)):
             return None, []
         migrated: list = []
-        prepare = (lambda: migrated.append(self._migrate())) if self.preparation else None
-        ready = self.manager.restart(prepare=prepare)
-        readiness = [self._readiness()] if ready else []
-        return ready, self._record([dependencies, *migrated, *readiness])
+        def prepare():
+            with startup_diagnostics.stage("ledger_migration"):
+                step = self._migrate()
+                migrated.append(step)
+                if step is not None and step.failed:
+                    raise RuntimeError(step.message)
+        self._pending_startup = None
+        try:
+            with startup_diagnostics.recording(STATE_DIR, "desktop",
+                                               reason="update_verification" if source_commit else ""):
+                if dependencies is not None:
+                    startup_diagnostics.stage_result("desktop_dependencies", "failed" if dependencies.failed else "completed")
+                ready = self.manager.restart(prepare=prepare if self.preparation else None, reason=reason)
+                if startup_diagnostics.active() and not ready and not self.manager.waiting_for_startup():
+                    startup_diagnostics.finish("failed")
+        except RuntimeError:
+            return False, self._record([dependencies, *migrated])
+        return ready, self._complete_startup(ready, [dependencies, *migrated], source_commit=source_commit)
 
     def restart(self, icon=None, _item=None) -> None:
         if not self._action_lock.acquire(blocking=False):
@@ -1201,18 +1457,20 @@ class PeachTray:
 
         def work() -> None:
             try:
-                ready, problems = self._restart_services(tray_icon)
+                ready, problems = self._restart_services(tray_icon, reason="manual service restart")
                 if ready is None:
                     return
                 if self._stop_event.is_set():
                     self.manager.stop_owned()
                     return
                 tray_icon.update_menu()
-                if not ready:
-                    tray_icon.notify("；".join(["服务未能在 20 秒内恢复，请查看日志", *problems])
-                                     + "。", "Peach")
+                if self._pending_startup is not None:
+                    tray_icon.notify(tray_text("tray.restart.stillStarting"), "Peach")
+                elif not ready:
+                    tray_icon.notify(tray_text("tray.restart.notRecoveredProblems", problems=_clauses(problems))
+                                     if problems else tray_text("tray.restart.notRecovered"), "Peach")
                 elif problems:
-                    tray_icon.notify("服务已重启，但" + "；".join(problems), "Peach")
+                    tray_icon.notify(tray_text("tray.restart.withProblems", problems=_clauses(problems)), "Peach")
             finally:
                 self._action_lock.release()
 
@@ -1228,14 +1486,14 @@ class PeachTray:
         if not self._action_lock.acquire(blocking=False):
             return
         tray_icon = icon or self.icon
-        action = "接管写入" if take_ownership else "同步"
-        tray_icon.notify(f"正在安全停止服务并{action}…", "Peach 数据库")
+        tray_icon.notify(tray_text("tray.ledger.stoppingForTakeover" if take_ownership
+                                   else "tray.ledger.stoppingForSync"), tray_text("tray.title.ledger"))
 
         def work() -> None:
             try:
                 ok, message = self.manager.sync_ledger(take_ownership=take_ownership)
                 tray_icon.update_menu()
-                tray_icon.notify(message, "Peach 数据库" if ok else "Peach 数据库同步失败")
+                tray_icon.notify(message, tray_text("tray.title.ledger" if ok else "tray.title.ledgerFailed"))
             finally:
                 self._action_lock.release()
 
@@ -1260,9 +1518,11 @@ class PeachTray:
                 try:
                     show_diagnostic_report(path)
                 except OSError as error:
-                    show_message("Peach 诊断报告", f"诊断报告已保存：\n{path}\n\n窗口或打开操作未完成：{error}", error=True)
+                    show_message(tray_text("tray.title.diagnostics"),
+                                 tray_text("tray.diagnostics.savedOpenFailed", path=path, error=error), error=True)
             except Exception as error:
-                show_message("Peach 诊断报告", error_reporting.failure_details("report-export", error), error=True)
+                show_message(tray_text("tray.title.diagnostics"),
+                             error_reporting.failure_details("report-export", error), error=True)
             finally:
                 self._diagnostics_lock.release()
 
@@ -1273,14 +1533,14 @@ class PeachTray:
         if not self._action_lock.acquire(blocking=False):
             return
         tray_icon = icon or self.icon
-        tray_icon.notify("正在检查更新…", "Peach")
+        tray_icon.notify(tray_text("tray.update.checking"), "Peach")
 
         def work() -> None:
             try:
                 result = self.versions.check()
                 self.version = result.snapshot
                 tray_icon.update_menu()
-                tray_icon.notify(result.message, "Peach 版本与更新")
+                tray_icon.notify(result.message, tray_text("tray.title.versions"))
             finally:
                 self._action_lock.release()
 
@@ -1293,14 +1553,14 @@ class PeachTray:
         构建进去的那一份。拦住它只会让托盘一直停在旧代码上，而没人在看。
         """
         if not getattr(sys, "frozen", False):
-            return None, "当前不是打包托盘，源码已是最新。"
+            return None, tray_text("tray.sourceSync.notFrozen")
         if standalone():
-            return None, "独立测试包不自建托盘；请下载新版并完整解压替换程序目录。"
+            return None, tray_text("tray.sourceSync.standalone")
         if not snapshot.build_stale:
-            return None, f"托盘构建与检出一致（{snapshot.build_label}）。"
+            return None, tray_text("tray.sourceSync.buildCurrent", build=snapshot.build_label)
         paths = self.versions.stale_build_paths(snapshot.build_commit)
         if not windows_tray_rebuild_required(paths):
-            return None, "检出比托盘构建新，但改动不进打包产物，托盘无需重建。"
+            return None, tray_text("tray.sourceSync.notPackaged")
         self.windows_updates.mark_pending(snapshot.commit, paths)
         return self.windows_updates.pending(), ""
 
@@ -1308,9 +1568,10 @@ class PeachTray:
         if not self._action_lock.acquire(blocking=False):
             return
         tray_icon = icon or self.icon
-        tray_icon.notify("正在检查更新通道…", "Peach 开发进度")
+        tray_icon.notify(tray_text("tray.sourceSync.checking"), tray_text("tray.title.sourceSync"))
 
         def work() -> None:
+            title = tray_text("tray.title.sourceSync")
             try:
                 result = self.versions.update()
                 self.version = result.snapshot
@@ -1325,25 +1586,23 @@ class PeachTray:
                     if pending is None or pending.commit != result.snapshot.commit:
                         pending, why = self._local_rebuild(result.snapshot)
                         if pending is None:
-                            tray_icon.notify(f"{result.message}\n{why}", "Peach 开发进度")
+                            tray_icon.notify(f"{result.message}\n{why}", title)
                             return
                 else:
-                    tray_icon.notify(result.message, "Peach 开发进度")
+                    tray_icon.notify(result.message, title)
                     return
                 if pending is None or pending.commit != result.snapshot.commit:
-                    tray_icon.notify(
-                        "待应用记录与当前代码不一致，需要人工检查。", "Peach 开发进度",
-                    )
+                    tray_icon.notify(tray_text("tray.sourceSync.pendingMismatch"), title)
                     return
 
                 prepared = self.windows_updates.prepare(
                     pending.commit, pending.changed_paths,
                 )
                 if prepared.state == "failed":
-                    tray_icon.notify(prepared.message, "Peach 开发进度失败")
+                    tray_icon.notify(prepared.message, tray_text("tray.title.sourceSyncFailed"))
                     return
                 if prepared.state == "replace":
-                    tray_icon.notify(prepared.message, "Peach 开发进度")
+                    tray_icon.notify(prepared.message, title)
                     if self.lifecycle is not None:
                         self.lifecycle.stop("source-update", os.getpid())
                     self.manager.stop_owned()
@@ -1351,16 +1610,18 @@ class PeachTray:
                     tray_icon.stop()
                     return
 
-                ready, problems = self._restart_services(tray_icon)
+                ready, problems = self._restart_services(tray_icon, source_commit=pending.commit,
+                                                         reason="restart after syncing development changes")
                 if ready is None:
                     return
-                if ready:
-                    self.windows_updates.clear_pending()
-                suffix = "服务已重启。" if ready else "服务未能恢复，请查看日志。"
+                if self._pending_startup is not None:
+                    suffix = tray_text("tray.restart.stillStarting")
+                else:
+                    suffix = tray_text("tray.sourceSync.restarted" if ready else "tray.sourceSync.notRecovered")
                 if problems:
-                    suffix += "但" + "；".join(problems) + "。"
+                    suffix = tray_text("tray.sourceSync.withProblems", result=suffix, problems=_clauses(problems))
                 tray_icon.update_menu()
-                tray_icon.notify(f"{prepared.message}{suffix}", "Peach 开发进度")
+                tray_icon.notify(tray_text("tray.sourceSync.done", message=prepared.message, result=suffix), title)
             finally:
                 self._action_lock.release()
 
@@ -1405,16 +1666,38 @@ class PeachTray:
             poll(self)
             from .desktop_uninstall import poll as poll_uninstall
             poll_uninstall(self)
+            from .dev_copy_runtime import poll as poll_copy
+            poll_copy(self, PROJECT_ROOT)
+            from .data_storage import poll as poll_relocation
+            poll_relocation(self)
             if self._stop_event.is_set():
                 return
             # 先看首次设置有没有完成：切换会换掉 `manager.specs`，采样必须落在换完之后。
             if self.gate.poll() and self.preparation is not None:
                 self.preparation = tray_preparation(self.gate.config, self.manager)
             down = [spec for spec in self.manager.specs if not self.manager.healthy(spec)]
+            if self._pending_startup is not None and self._action_lock.acquire(blocking=False):
+                try:
+                    if self._pending_startup is not None:
+                        steps, open_browser, source_commit = self._pending_startup
+                        problems = self._complete_startup(
+                            not down, steps, open_browser=open_browser, source_commit=source_commit,
+                        )
+                        if problems and self._pending_startup is None:
+                            self._notify_startup_problem()
+                finally:
+                    self._action_lock.release()
             if down:
                 self.revive_services()
+            _announce_desktop_faults(self.manager, self.gate, self._desktop_alerts, self.icon.notify,
+                                     action_in_progress=self._action_lock.locked())
             self.icon.update_menu()
             self.poll_build_age()
+
+    def _notify_startup_problem(self) -> None:
+        if desktop_alerts.enabled(self.gate.config.directory("state")):
+            self._desktop_alerts.remember(self.manager.desktop_faults())
+            self.icon.notify(tray_text("tray.desktopAlerts.startup"), "Peach")
 
     def revive_services(self) -> bool:
         """有服务不健康、又不在本托盘手里跑着，就补拉一份。返回这一轮有没有动手。
@@ -1427,9 +1710,9 @@ class PeachTray:
         if not self._action_lock.acquire(blocking=False):
             return False
         try:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or getattr(self, '_migration_failed', False):
                 return False
-            self.manager.start_missing()
+            self.manager.start_missing(reason="health monitor found the service unresponsive")
             return True
         finally:
             self._action_lock.release()
@@ -1440,13 +1723,25 @@ class PeachTray:
         apply_macos_template(icon)
         self.gate.notify = lambda message, title: icon.notify(message, title)
         if self._startup_warning:
-            icon.notify(self._startup_warning, "Peach")
+            self._notify_startup_problem()
 
     def run(self) -> None:
         # 迁移排在第一次拉起子服务之前：服务查到还没建的表就是 500。依赖只读核对，
         # 托盘自己已经加载着这个 venv，换不了包。
-        startup = [self._check_dependencies(), self._migrate()]
-        self.manager.start_missing()
+        with startup_diagnostics.stage("desktop_dependencies") as outcome:
+            dependencies = self._check_dependencies()
+            if dependencies is not None and dependencies.failed:
+                outcome("failed")
+        with startup_diagnostics.stage("ledger_migration") as outcome:
+            migration = self._migrate()
+            if migration is not None and migration.failed:
+                outcome("failed")
+        startup = [dependencies, migration]
+        if not any(step is not None and step.failed for step in startup):
+            with startup_diagnostics.stage("launch_services"):
+                self.manager.start_missing(reason="tray startup")
+        else:
+            startup_diagnostics.finish("failed")
         # 上一次更新留下的备份与暂存构建在这里清退：替换助手结束时托盘已经不在，
         # 只有下一次启动能确认「新托盘已经活下来、旧备份可以少留一份」。
         self.windows_updates.sweep_artifacts()
@@ -1454,28 +1749,20 @@ class PeachTray:
         # 账本备份同理：每个 --apply 都留一份整库，复核过后就没人再读。规则与拒绝条件在
         # `peach.ledger_backups`；这里失败只记日志，不能因为清退不了而不起托盘。
         try:
-            ledger_backups.prune(DATABASE_PATH, apply=True)
+            ledger_backups.prune(DATABASE_PATH, apply=True,
+                                 keep_recent=retention_settings.backup_keep(STATE_DIR))
         except Exception:
-            logging.getLogger(__name__).warning("数据库备份清退失败", exc_info=True)
+            logging.getLogger(__name__).warning("Database backup retention cleanup failed", exc_info=True)
         self._startup_warning = None
-        if self.gate.waiting:
-            if self.manager.wait_until_ready():
-                if not self.silent:
-                    self.gate.open()
-            else:
-                self._startup_warning = "首次设置服务没能启动，请查看日志。"
-        elif not self.manager.wait_until_ready():
-            self._startup_warning = "Peach 只启动了部分服务，请查看托盘状态和日志。"
-        else:
-            startup.append(self._readiness())
-            if self.show_browser:
-                self.gate.open()
-        problems = self._record(startup)
+        problems = self._complete_startup(
+            self.manager.wait_until_ready(), startup,
+            open_browser=(not self.silent if self.gate.waiting else self.show_browser),
+        )
         if problems:
             self._startup_warning = "；".join(
                 part for part in (self._startup_warning, *problems) if part)
         threading.Thread(target=self._monitor, name="PeachHealth", daemon=True).start()
-        logging.getLogger(__name__).info("托盘启动完成：%s", self.manager.status())
+        logging.getLogger(__name__).info("Tray startup finished: %s", self.manager.status())
         try:
             self.icon.run(setup=self._setup)
         finally:
@@ -1497,10 +1784,14 @@ def launchd_owns_this_process(
         if getuid is None:
             return False
         uid = getuid()
-    result = run(
-        ["launchctl", "print", f"gui/{uid}/{LAUNCH_AGENT_LABEL}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
+    try:
+        result = run(
+            ["launchctl", "print", f"gui/{uid}/{LAUNCH_AGENT_LABEL}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            timeout=LAUNCHCTL_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     if result.returncode != 0:
         return False
     match = re.search(r"^\s*pid\s*=\s*(\d+)", result.stdout or "", re.MULTILINE)
@@ -1522,10 +1813,67 @@ def restart_tray_process(
         if getuid is None:
             raise OSError("launchd is unavailable on this platform")
         uid = getuid()
-    return run(
-        ["launchctl", "kickstart", "-k", f"gui/{uid}/{LAUNCH_AGENT_LABEL}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
+    command = ["launchctl", "kickstart", "-k", f"gui/{uid}/{LAUNCH_AGENT_LABEL}"]
+    try:
+        return run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                   check=False, timeout=LAUNCHCTL_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        # 按失败返回：调用方把刚停掉的服务拉回来，不留一个没有服务的菜单栏图标。
+        return subprocess.CompletedProcess(command, 124, "", str(exc))
+
+
+_MACOS_DIAGNOSTICS_LOCK = threading.Lock()
+
+
+def export_macos_diagnostics(notify: Callable[[str, str], None]) -> None:
+    """与 Windows 托盘同一份报告；保存后在访达里选中它，不另做结果窗口。"""
+    if not _MACOS_DIAGNOSTICS_LOCK.acquire(blocking=False):
+        return
+
+    def work() -> None:
+        from .support_bundle import save_bundle
+        try:
+            path = save_bundle()
+            subprocess.run(["open", "-R", str(path)], check=False)
+            notify(tray_text("tray.diagnostics.saved", name=path.name), tray_text("tray.title.diagnostics"))
+        except Exception as error:
+            notify(error_reporting.failure_details("report-export", error), tray_text("tray.title.diagnostics"))
+        finally:
+            _MACOS_DIAGNOSTICS_LOCK.release()
+
+    threading.Thread(target=work, name="PeachDiagnostics", daemon=True).start()
+
+
+class MacUpdateEntry:
+    """macOS 菜单栏的「检查更新」：启用 Sparkle 时由它检查、下载并在退出时替换，否则做版本检查。
+
+    版本检查和「同步开发进度」「同步 Ledger」共用菜单栏那把动作锁；Sparkle 自己串行，不占锁。
+    """
+
+    def __init__(self, sparkle, versions: VersionManager, state: dict, lock: threading.Lock,
+                 notify: Callable[[str, str], None]):
+        self.sparkle, self.versions, self.state, self.lock, self.notify = sparkle, versions, state, lock, notify
+
+    def check(self) -> None:
+        # 菜单项在主线程上回调，Sparkle 可以直接调用。
+        if self.sparkle is not None:
+            self.sparkle.check()
+        elif self.lock.acquire(blocking=False):
+            threading.Thread(target=self._check_versions, name="PeachUpdate", daemon=True).start()
+
+    def _check_versions(self) -> None:
+        try:
+            self.notify(tray_text("tray.update.checking"), "Peach")
+            result = self.versions.check()
+            self.state["snapshot"] = result.snapshot
+            self.notify(result.message, tray_text("tray.title.versions"))
+        finally:
+            self.lock.release()
+
+    def follow(self, state_dir: Path) -> None:
+        """设置页的自动更新偏好同步给 Sparkle；没有 Sparkle 时服务进程自己定时检查。"""
+        if self.sparkle is not None:
+            self.sparkle.follow(state_dir)
 
 
 def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = None, *, silent: bool = False, show_browser: bool = False) -> None:
@@ -1537,6 +1885,7 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
     from .menubar import MenuBarApp, Submenu
 
     gate = gate or SetupGate(manager, settings_file.active(), waiting=False)
+    open_peach = gate.open
     versions = VersionManager()
     # 「同步开发进度」会把版本行写旧，所以标题读这个可变快照而不是闭包里那一份。
     # 不在标题里直接调 `inspect()`：它要开四次 git，而标题每 5 秒刷新一次。
@@ -1547,7 +1896,7 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
 
     def restart() -> None:
         manager.stop_owned()
-        manager.start_missing()
+        manager.start_missing(reason="manual service restart")
 
     def quit_now() -> None:
         manager.stop_owned()
@@ -1572,33 +1921,31 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
             return
 
         def work() -> None:
+            title = tray_text("tray.title.sourceSync")
             try:
-                notify("正在检查更新通道…", "Peach 开发进度")
+                notify(tray_text("tray.sourceSync.checking"), title)
                 result = versions.update()
                 state["snapshot"] = result.snapshot
                 if result.state != "updated":
-                    notify(result.message, "Peach 开发进度")
+                    notify(result.message, title)
                     return
                 if tray_restart_required(result.changed_paths):
                     if launchd_owns_this_process():
-                        notify(f"{result.message}正在重启菜单栏项…", "Peach 开发进度")
+                        notify(tray_text("tray.sourceSync.restartingMenuBar", message=result.message), title)
                         manager.stop_owned()
                         restarted = restart_tray_process()
                         if restarted.returncode != 0:
                             # kickstart 失败时旧进程仍在；把刚停掉的服务恢复，不能留下
                             # 一个有菜单图标却没有 HTTP/HTTPS 的半死状态。
-                            manager.start_missing()
-                            notify("代码已同步，但菜单栏项重启失败；服务已恢复。",
-                                   "Peach 开发进度")
+                            manager.start_missing(reason="menu bar item restart failed, restoring services")
+                            notify(tray_text("tray.sourceSync.menuBarRestartFailed"), title)
                         return
-                    notify(
-                        f"{result.message}服务已重启；菜单栏项本身要手动退出重开才会生效。",
-                        "Peach 开发进度",
-                    )
-                    manager.restart()
+                    notify(tray_text("tray.sourceSync.menuBarManual", message=result.message), title)
+                    manager.restart(reason="restart after syncing development changes")
                     return
-                manager.restart()
-                notify(f"{result.message}服务已重启。", "Peach 开发进度")
+                manager.restart(reason="restart after syncing development changes")
+                notify(tray_text("tray.sourceSync.done", message=result.message,
+                                 result=tray_text("tray.sourceSync.restarted")), title)
             finally:
                 action_lock.release()
 
@@ -1610,10 +1957,10 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
 
         def work() -> None:
             try:
-                action = "接管写入" if take_ownership else "同步"
-                notify(f"正在判定数据库状态并{action}…", "Peach 数据库")
+                notify(tray_text("tray.ledger.decidingForTakeover" if take_ownership
+                                 else "tray.ledger.decidingForSync"), tray_text("tray.title.ledger"))
                 ok, message = manager.sync_ledger(take_ownership=take_ownership)
-                notify(message, "Peach 数据库" if ok else "Peach 数据库同步失败")
+                notify(message, tray_text("tray.title.ledger" if ok else "tray.title.ledgerFailed"))
             finally:
                 action_lock.release()
 
@@ -1628,44 +1975,57 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
     def open_configuration() -> None:
         webbrowser.open(gate.open_url() + "configuration")
 
+    # Sparkle 要在 NSApplication 建好之后创建，先放空，菜单建好再补上。
+    updates = MacUpdateEntry(None, versions, state, action_lock, notify)
+
     menu = MenuBarApp(
         create_icon(template=True),
-        "Peach · 蜜桃",
+        tray_text("tray.menu.tooltip"),
         [
-            (gate.open_label, gate.open),
-            (lambda: f"状态：{gate.status_line()}", Submenu(lambda: [
+            (gate.open_label, open_peach),
+            (lambda: tray_text("tray.menu.status", status=gate.status_line()), Submenu(lambda: [
                 *((line, None) for line in manager.status_details()),
-                (menu_text(f"地址：{gate.open_url()}"), gate.open),
-                ("查看完整配置", open_configuration),
+                (menu_text(tray_text("tray.menu.address", url=gate.open_url())), open_peach),
+                (tray_text("tray.menu.fullConfiguration"), open_configuration),
             ])),
             (None, None),
-            *((("同步开发进度", sync_source),) if not standalone() else ()),
+            *(((tray_text("tray.menu.syncSource"), sync_source),) if not standalone() else ()),
             *ledger_menu_items(
                 lambda label, action: (label, action), sync_ledger, take_ownership),
-            ("重启服务", restart),
-            ("查看日志", lambda: subprocess.run(["open", str(LOG_DIR)], check=False)),
-            ("版本信息", Submenu(lambda: [
+            (tray_text("tray.menu.restart"), restart),
+            (tray_text("tray.menu.logs"), lambda: subprocess.run(["open", str(LOG_DIR)], check=False)),
+            (tray_text("tray.menu.diagnostics"), lambda: export_macos_diagnostics(notify)),
+            (tray_text("tray.menu.versions"), Submenu(lambda: [
                 (f"Peach {state['snapshot'].package_version}", None),
                 (menu_text(state['snapshot'].build_label), None),
                 (menu_text(state['snapshot'].channel_label), None),
+                (None, None),
+                (tray_text("tray.menu.checkUpdates"), updates.check),
             ])),
             (None, None),
-            ("退出 Peach", quit_now),
+            (tray_text("tray.menu.quit"), quit_now),
         ],
+        # Finder 重新打开应用时也使用菜单栏的浏览器入口。
+        reopen=open_peach,
     )
     app["app"] = menu
+    updates.sparkle = sparkle_update.start(config=lambda: gate.config, stop_services=manager.stop_owned,
+                                           notify=notify)
     gate.notify = lambda message, title: notify(message, title)
     if (gate.waiting and not silent) or show_browser:
-        gate.open()
+        open_peach()
 
     # `manager.status()` 读的是 `healthy()` 写下的缓存。pystray 那条路径有 `_monitor`
     # 线程定时重采样，这条路径漏了，于是缓存永远停在启动那一刻——服务还没起来时测的
     # 那一次 False，菜单里就一直显示「未运行」。
     def poll_health() -> None:
+        alerts = desktop_alerts.FaultMonitor()
         while not stopped.wait(5.0):
             gate.poll()
             for spec in manager.specs:
                 manager.healthy(spec)
+            _announce_desktop_faults(manager, gate, alerts, notify, action_in_progress=action_lock.locked())
+            updates.follow(gate.config.directory("state"))
 
     def refresh_certificate() -> bool:
         """本机地址变了就补签证书并重启 HTTPS。成功返回 True。
@@ -1680,13 +2040,13 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
                 gate.config.directory("secrets") / "tls",
                 f"{gate.config.server.mdns_name}.local", {lan_ipv4()})
         except Exception:
-            LOGGER.exception("证书自检失败")
+            LOGGER.exception("Certificate self-check failed")
             return False
         if reason is None:
             return True
-        LOGGER.info("证书已重签（%s），重启 HTTPS 服务", reason)
+        LOGGER.info("Certificate reissued (%s), restarting the HTTPS service", reason)
         manager.stop_owned("https")
-        manager.start_missing()
+        manager.start_missing(reason="restart HTTPS after reissuing the certificate")
         return True
 
     #: 事件到达时网络往往还没就绪，必须配重试；纯事件驱动会在这里断掉。
@@ -1708,7 +2068,7 @@ def run_macos_menu_bar(manager: "ServiceManager", gate: "SetupGate | None" = Non
                     return
                 if refresh_certificate():
                     return
-            LOGGER.error("证书自检重试仍失败，等下一次网络变化再试")
+            LOGGER.error("Certificate self-check retry still failed; will try again on the next network change")
         finally:
             cert_lock.release()
 
@@ -1736,11 +2096,11 @@ def build_parser() -> argparse.ArgumentParser:
     """托盘启动与浏览器显示选项。"""
     parser = argparse.ArgumentParser(
         prog="peach-tray",
-        description="启动 Peach 托盘（macOS 上是菜单栏项）并接管本机服务；通常不带参数直接运行。",
+        description=interface_text.cli("trayCommand.description"),
     )
     visibility = parser.add_mutually_exclusive_group()
-    visibility.add_argument("--silent", action="store_true", help="启动后仅显示托盘")
-    visibility.add_argument("--show", action="store_true", help="启动后打开浏览器")
+    visibility.add_argument("--silent", action="store_true", help=interface_text.cli("trayCommand.silent"))
+    visibility.add_argument("--show", action="store_true", help=interface_text.cli("trayCommand.show"))
     return parser
 
 
@@ -1763,12 +2123,42 @@ def log_to_file(path: Path) -> logging.Handler | None:
     return handler
 
 
+def failure_exit_code() -> int:
+    """托盘自己判定失败时的退出码；launchd 名下的 macOS 菜单栏项按 0 退出。
+
+    LaunchAgent 写的是 `KeepAlive = {SuccessfulExit: false}`（见
+    `desktop_startup.MACOS_KEEP_ALIVE`），非 0 退出会被重新拉起。走到这里的是配置、迁移、
+    建菜单这类失败，原因已经记下，重来结果相同，拉起只会每隔 ThrottleInterval 再失败一次。
+    PyObjC 的事件循环自己接住菜单回调里的异常，所以要 launchd 恢复的是崩溃和信号终止，
+    不经过这里。终端里手跑和 Windows 仍得到 1。
+    """
+    if sys.platform != "darwin":
+        return 1
+    try:
+        return 0 if launchd_owns_this_process() else 1
+    except OSError:
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
     except Exception as exc:
-        show_message("Peach 启动失败", error_reporting.failure_details("tray-startup", exc), error=True)
-        return 1
+        show_message(tray_text("tray.title.startFailed"), error_reporting.failure_details("tray-startup", exc),
+                     error=True)
+        return failure_exit_code()
+
+
+def _load_startup_config() -> tuple[settings_file.PeachConfig, int]:
+    started = time.monotonic_ns()
+    try:
+        config = settings_file.load_config()
+    except settings_file.SettingsFileError:
+        fallback = settings_file.load_config(strict=False)
+        with startup_diagnostics.recording(fallback.directory("state"), "desktop"):
+            startup_diagnostics.stage_result("configuration", "failed", (time.monotonic_ns() - started) // 1_000_000)
+            raise
+    return config, (time.monotonic_ns() - started) // 1_000_000
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -1776,20 +2166,21 @@ def _main(argv: list[str] | None = None) -> int:
     # 单实例锁和目录创建之前退出，否则一条试探命令就会在磁盘上凭空造出一个 Peach 数据目录，
     # 让之后的安装探测把这台机器误判成已配置。
     args = build_parser().parse_args(argv)
-    config = settings_file.load_config()
+    config, config_elapsed = _load_startup_config()
     error_reporting.install(config.directory("logs"))
     waiting = needs_setup(config)
     instance = SingleInstance(config.directory("state") / "peach-tray.lock")
     if instance.is_running():
         if not args.silent:
-            webbrowser.open(setup_url(config) if waiting else normal_url(config))
+            open_application(config, waiting=waiting)
         return 0
     try:
         if handoff_tray(sys.argv[1:] if argv is None else argv, PROJECT_ROOT):
             return 0
     except OSError as exc:
         details = error_reporting.failure_details("tray-handoff", exc)
-        show_message("Peach 启动失败", f"无法独立启动托盘：{details}", error=True)
+        show_message(tray_text("tray.title.startFailed"), tray_text("tray.startup.handoffFailed", details=details),
+                     error=True)
         return 1
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger().setLevel(logging.INFO)
@@ -1801,51 +2192,75 @@ def _main(argv: list[str] | None = None) -> int:
         instance.acquire()
     except AlreadyRunning:
         if not args.silent:
-            webbrowser.open(setup_url(config) if waiting else normal_url(config))
+            open_application(config, waiting=waiting)
         return 0
+    capture = ExitStack()
     try:
-        # 日志按半年保留、按月切段，必须排在任何子进程打开日志之前：Windows 上被占着的
+        reason = "restart_recovery" if os.environ.get("PEACH_TRAY_RECOVERIES") else ""
+        capture.enter_context(startup_diagnostics.recording(config.directory("state"), "desktop", reason=reason))
+        startup_diagnostics.stage_result("configuration", "completed", config_elapsed)
+        # 日志按设置的天数保留、按月切段，必须排在任何子进程打开日志之前：Windows 上被占着的
         # 文件改不了名也删不掉。整理不了只记日志，不能因此不起托盘。
         try:
-            for action in log_retention.sweep(config.directory("logs")):
-                logging.getLogger(__name__).info("日志整理：%s", action)
+            for action in log_retention.sweep(
+                    config.directory("logs"),
+                    retention=retention_settings.log_retention(config.directory("state"))):
+                logging.getLogger(__name__).info("Log maintenance: %s", action)
         except Exception:
-            logging.getLogger(__name__).warning("日志整理失败", exc_info=True)
+            logging.getLogger(__name__).warning("Log maintenance failed", exc_info=True)
         log_to_file(config.directory("logs") / "tray.log")
         try:
             from .standalone_update import remember_installation_data_root
             remember_installation_data_root(config)
         except (OSError, RuntimeError):
-            logging.getLogger(__name__).warning("更新后的数据目录位置未能保存", exc_info=True)
+            logging.getLogger(__name__).warning("Failed to save the data directory location after the update", exc_info=True)
+        try:
+            if desktop_startup.refresh_launch_agent(config):
+                LOGGER.info("Login item now restarts after abnormal exits; takes effect at next login")
+        except (OSError, ValueError):
+            LOGGER.warning("Failed to update abnormal-exit recovery for the login item", exc_info=True)
         if sys.platform == "win32":
             lifecycle = Lifecycle(config.directory("state"), config.directory("logs"),
                                   config.data_root, PROJECT_ROOT)
             try:
                 lifecycle.start()
             except Exception:
-                LOGGER.exception("托盘异常退出自动恢复未能启用")
+                LOGGER.exception("Failed to enable automatic recovery after abnormal tray exits")
                 lifecycle.stop("watchdog-start-failed", os.getpid())
                 lifecycle = None
-        specs = build_setup_service_specs(config) if waiting else configured_service_specs(config)
+        with startup_diagnostics.stage("desktop_services"):
+            specs = build_setup_service_specs(config) if waiting else configured_service_specs(config)
         manager = ServiceManager(specs, log_dir=config.directory("logs"))
         gate = SetupGate(manager, config, waiting=waiting, instance=instance)
         if sys.platform == "darwin":
-            manager.start_missing()
+            if not waiting:
+                with startup_diagnostics.stage("ledger_migration"):
+                    migration = tray_preparation(config, manager).migrations.apply()
+                    if migration.failed:
+                        raise RuntimeError(migration.message)
+            with startup_diagnostics.stage("launch_services"):
+                manager.start_missing(reason="tray startup")
             run_macos_menu_bar(manager, gate, silent=args.silent, show_browser=args.show)
         else:
             tray = PeachTray(manager, gate=gate, silent=args.silent, show_browser=args.show,
                              preparation=tray_preparation(config, manager))
             tray.lifecycle = lifecycle
+            if sys.platform == "win32":
+                attach_windows_menu_updates(tray.icon)
             if lifecycle is not None:
                 lifecycle.attach(tray.icon)
             tray.run()
         exit_code = 0
     except Exception as exc:
-        LOGGER.exception("托盘运行失败")
+        startup_diagnostics.finish("failed")
+        LOGGER.exception("Tray run failed")
         if not os.environ.get("PEACH_TRAY_RECOVERIES"):
-            show_message("Peach 启动失败", error_reporting.failure_details("tray-runtime", exc), error=True)
-        return 1
+            show_message(tray_text("tray.title.startFailed"), error_reporting.failure_details("tray-runtime", exc),
+                         error=True)
+        return failure_exit_code()
     finally:
+        startup_diagnostics.finish("interrupted")
+        capture.close()
         if lifecycle is not None:
             lifecycle.exited(exit_code)
         if manager is not None:

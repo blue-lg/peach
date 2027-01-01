@@ -7,10 +7,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanJunkKind, junkCountSkeletonHtml, junkPath, junkRoute } from '../../src/junk-queue';
 import { JunkQueuePage } from '../../src/react/junk-queue/junk-queue-page';
 import {
-  junkQueryString, type JunkItem, type JunkPage, type JunkQueueActions, type JunkQueueProps,
+  groupJunkCopies, junkQueryString, type JunkItem, type JunkPage, type JunkQueueActions, type JunkQueueProps,
 } from '../../src/react/junk-queue/junk-queue';
 import { queryClient } from '../../src/react/query';
-import { click, fetchMock, mount, pending, settle } from './render';
+import { setCatalogView } from '../../src/react/catalog-grid/catalog-view';
+import { click, fetchMock, mount, pending, settle, type } from './render';
 
 afterEach(() => { queryClient.clear() });
 notifyManager.setScheduler((notify) => notify());
@@ -23,8 +24,8 @@ const answer = (items: JunkItem[], extra: Partial<JunkPage> = {}): JunkPage =>
 
 function actions(patch: Partial<JunkQueueActions> = {}): JunkQueueActions {
   return {
-    navigate: vi.fn(), toggleSelection: vi.fn(), open: vi.fn(),
-    reveal: vi.fn(async () => ''), operate: vi.fn(async () => {}), ...patch,
+    navigate: vi.fn(), toggleSelection: vi.fn(), selectAll: vi.fn(), open: vi.fn(),
+    reveal: vi.fn(async () => ''), operate: vi.fn(async () => {}), disposeAll: vi.fn(), ...patch,
   };
 }
 
@@ -59,7 +60,9 @@ function countShape(root: Element | null | undefined): string {
   const copy = root?.cloneNode(true) as Element | undefined;
   if (!copy) return '';
   copy.querySelectorAll('.ovtrack,.ui-ov-edges').forEach((track) => track.remove());
-  copy.querySelectorAll('[data-overlay-scrollbar]').forEach((el) => el.removeAttribute('data-overlay-scrollbar'));
+  copy.querySelectorAll('[data-overlay-scrollbar]').forEach((el) => {
+    el.removeAttribute('data-overlay-scrollbar');el.removeAttribute('data-overlay-axes');
+  });
   copy.querySelectorAll('[class]').forEach((el) => el.setAttribute('class', el.className.toString().trim().split(/\s+/).join(' ')));
   return copy.outerHTML;
 }
@@ -96,16 +99,18 @@ describe('计数行', () => {
     const p = props(route);
     p.countRow!.innerHTML = junkCountSkeletonHtml(route);
     await open(p);
-    const live = p.countRow!.querySelector('[data-junk-count]');
+    // 分类条那一排逐项相同；浮层的料、滑动玻璃与右边的控件由岛接手时换上。
+    const live = p.countRow!.querySelector('[data-junk-filters-frame] [data-junk-filters]');
+    expect(live).not.toBeNull();
     expect(p.countRow!.querySelector('[data-junk-count-skeleton]')).toBeNull();
-    expect(countShape(live)).toBe(countShape(staticRow.querySelector('[data-junk-count]')));
+    expect(countShape(live)).toBe(countShape(staticRow.querySelector('[data-junk-filters-frame] [data-junk-filters]')));
     expect(p.countRow!.getAttribute('aria-busy')).toBe('true');
     // 等数据时网格是骨架，不先闪空态。
     expect(document.querySelector('.skeletoncard')).not.toBeNull();
     expect(document.querySelector('[data-empty-state]')).toBeNull();
   });
 
-  it('数据到了：摘要写这一视图的条数，计数为 0 的类不画徽标，末尾一项带已排除的数', async () => {
+  it('数据到了：读数写这一视图的条数，计数为 0 的类不画徽标，末尾一项带已排除的数', async () => {
     vi.stubGlobal('fetch', fetchMock(200, answer([junk(1), junk(2)], {
       total: 2, all_total: 5, dismissed_total: 3, counts: { video: 2, image: 3 },
     })));
@@ -113,10 +118,15 @@ describe('计数行', () => {
     await open(p);
     const row = p.countRow!;
     expect(row.hasAttribute('aria-busy')).toBe(false);
-    expect(row.querySelector('[data-collection-summary] strong')?.textContent).toBe('2 个');
+    expect(row.querySelector('[data-catalog-readout]')?.textContent).toBe('待判断 · 2 个');
+    // 「全选」是读数后面那颗玻璃键，按下去把这一屏已取回的整批交给壳。
+    const all = row.querySelector<HTMLButtonElement>('[data-select-all]')!;
+    expect([all.textContent, all.getAttribute('aria-pressed')]).toEqual(['全选（2 个）', 'false']);
+    await click(all);
+    expect(p.actions.selectAll).toHaveBeenCalledWith([1, 2], true);
     const badge = (key: string) => row.querySelector(`[data-count-badge="junk:${key}"]`)?.textContent ?? null;
     expect([badge(''), badge('video'), badge('image'), badge('archive'), badge('dismissed')]).toEqual(['5', '2', '3', null, '3']);
-    // 徽标交给遗留层 `popBadges` 记数：变了的那几枚弹，没动的原地不动。
+    // 徽标由共用动效按上一次的计数判断是否淡入。
     expect(row.querySelector('[data-count-badge="junk:video"]')?.classList.contains('countbadge')).toBe(true);
   });
 
@@ -153,57 +163,78 @@ describe('计数行', () => {
     expect(modified.defaultPrevented).toBe(false);
   });
 
-  it('读不到时摘要不再转圈，网格那一格给重试', async () => {
+  it('「全部移入回收站」只在待判断里给，按这一类的总条数交给壳，不按取回的那一批', async () => {
+    vi.stubGlobal('fetch', fetchMock(200, answer([junk(1), junk(2)], { total: 260, counts: { video: 260 } })));
+    const disposeAll = vi.fn();
+    const p = props({ kind: 'video', actions: actions({ disposeAll }) });
+    const { update } = await open(p);
+    const button = () => p.countRow!.querySelector<HTMLButtonElement>('[data-junk-dispose-all]');
+    expect(button()?.textContent).toBe('全部移入回收站');
+    await click(button());
+    expect(disposeAll).toHaveBeenCalledWith('video', 260);
+    await update({ view: 'dismissed' });
+    await settle();
+    expect(button()).toBeNull();
+  });
+
+  it('读不到时读数不再转圈，网格那一格给重试', async () => {
     vi.stubGlobal('fetch', fetchMock(500, { error: '服务端出错' }));
     const p = props();
     const { host } = await open(p);
     expect(p.countRow!.querySelector('[data-skeleton]')).toBeNull();
-    expect(p.countRow!.querySelector('[data-collection-summary] strong')?.textContent).toBe('—');
-    expect(host.querySelector('[data-media-error] [data-note-action]')?.textContent).toBe('重试');
+    expect(p.countRow!.querySelector('[data-catalog-readout]')?.textContent).toBe('待判断 · —');
+    expect(p.countRow!.querySelector('[data-select-all], [data-junk-dispose-all]')).toBeNull();
+    expect(host.querySelector('[data-media-error] [data-note-action]')?.textContent).toBe('立即重试');
     expect(cards(host)).toHaveLength(0);
   });
 });
 
 describe('一张卡', () => {
-  it('视频与图片的标题能点开，其余只是文字；没有大小写「大小未知」', async () => {
+  it('视频与图片点卡片打开，看不了的那几类点卡片同「查看位置」；没有大小写「大小未知」', async () => {
     vi.stubGlobal('fetch', fetchMock(200, answer([
       junk(1), junk(2, { junk_kind: 'archive', name: '推广.zip', size: 0, why: '' }),
       junk(3, { junk_kind: 'image', name: '横幅.jpg' }), junk(4, { junk_kind: 'audio', name: '广告.mp3' }),
     ])));
     const open_ = vi.fn();
-    const { host } = await open(props({ actions: actions({ open: open_ }) }));
+    const reveal = vi.fn(async () => '');
+    const { host } = await open(props({ actions: actions({ open: open_, reveal }) }));
     const [video, archive, image, audio] = cards(host);
     expect(video!.dataset.junkKind).toBe('video');
     expect(video!.querySelector('[data-media-art] img')?.getAttribute('src')).toBe('/thumb?id=1&c=4');
     expect(image!.querySelector('[data-media-art] img')?.getAttribute('src')).toBe('/photo-thumb?id=3');
-    expect(image!.querySelector('[data-junk-title]')?.tagName).toBe('BUTTON');
     // 文件类型标的是文件：压缩包与音频各有自己的字形，音频不借音量键。
     expect(archive!.querySelector('[data-media-glyph] use')?.getAttribute('href')).toBe('#i-file-archive');
     expect(audio!.querySelector('[data-media-glyph] use')?.getAttribute('href')).toBe('#i-file-audio');
-    // 文件名从中间截断，首尾都留着；选中勾与作品卡同一套，垃圾卡上没有稍后看。
+    // 文件名从中间截断，首尾都留着；选中勾与作品卡同一套，卡上不画勾选框，也没有稍后看。
     expect(cards(host).every((card) => card.querySelector('[data-junk-title]')!.hasAttribute('data-middle-truncate'))).toBe(true);
     expect(video!.querySelector('[data-media-check]')).not.toBeNull();
+    expect(host.querySelector('[data-junk-card] [role="checkbox"], [data-junk-card] input[type="checkbox"]')).toBeNull();
     expect(host.querySelector('[data-later]')).toBeNull();
-    expect(video!.querySelector('[data-junk-facts]')?.textContent).toBe('视频文件名像推广2 MB');
-    expect(archive!.querySelector('[data-junk-title]')?.tagName).toBe('SPAN');
+    // 署名一行：类型（带字形）与体积；判定理由落在标签行。
+    expect(video!.querySelector('[data-media-byline]')?.textContent).toBe('视频2 MB');
+    expect(video!.querySelector('[data-media-who] use')?.getAttribute('href')).toBe('#i-play');
+    expect(video!.querySelector('[data-media-tags]')?.textContent).toBe('文件名像推广');
     expect(archive!.querySelector('[data-media-art]')).toBeNull();
     expect(archive!.querySelector('[data-media-glyph]')?.textContent).toBe('压缩包');
-    expect(archive!.querySelector('[data-junk-size]')?.textContent).toBe('大小未知');
-    await click(video!.querySelector('button[data-junk-title]'));
+    expect(archive!.querySelector('[data-media-size]')?.textContent).toBe('大小未知');
+    await click(video!.querySelector('[data-junk-title]'));
     expect(open_).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }), video);
+    await click(archive!.querySelector('[data-media-pic]'));
+    expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ id: 2 }));
+    expect(open_).toHaveBeenCalledTimes(1);
   });
 
   it('中间那颗键随视图换：待判断是「不是垃圾」，已排除是「重新判断」', async () => {
     vi.stubGlobal('fetch', fetchMock(200, answer([junk(1)])));
     const { host, update } = await open(props());
-    const labels = () => [...cards(host)[0]!.querySelectorAll('[data-junk-action] [data-junk-label]')].map((el) => el.textContent);
-    expect(labels()).toEqual(['打开位置', '不是垃圾', '移入回收站']);
+    const labels = () => [...cards(host)[0]!.querySelectorAll('[data-junk-action]')].map((el) => el.textContent);
+    expect(labels()).toEqual(['查看位置', '不是垃圾', '移入回收站']);
     await update({ view: 'dismissed' });
     await settle();
-    expect(labels()).toEqual(['打开位置', '重新判断', '移入回收站']);
+    expect(labels()).toEqual(['查看位置', '重新判断', '移入回收站']);
   });
 
-  it('处置交给壳：请求期间那颗键忙，失败后恢复成可点', async () => {
+  it('单击移入回收站交给壳，请求期间按钮忙，失败后可重试', async () => {
     vi.stubGlobal('fetch', fetchMock(200, answer([junk(1)])));
     const reply = pending<void>();
     let fail!: (error: Error) => void;
@@ -247,8 +278,8 @@ describe('一张卡', () => {
     await update({ selectMode: true, selected: new Set([2]) });
     expect(cards(host).map((card) => card.hasAttribute('data-selected'))).toEqual([false, true]);
     expect(host.querySelector('[data-junk-grid]')?.hasAttribute('data-select-mode')).toBe(true);
-    await click(cards(host)[0]!.querySelector('button[data-junk-title]'));
-    await click(cards(host)[0]!.querySelector('[data-junk-meta]'));
+    await click(cards(host)[0]!.querySelector('[data-junk-title]'));
+    await click(cards(host)[0]!.querySelector('[data-media-meta]'));
     expect(toggleSelection.mock.calls).toEqual([[1, false], [1, false]]);
     expect(open_).not.toHaveBeenCalled();
   });
@@ -297,4 +328,49 @@ describe('一屏卡片', () => {
     expect(cards(host).map((card) => card.dataset.id)).toEqual(['2', '3']);
     expect(settled).toHaveBeenLastCalledWith(2);
   });
+});
+
+
+it.each(['cards', 'list'])('%s 搜索零结果后可以清除搜索并回到原分类', async view => {
+  setCatalogView(view);
+  const page = props({ kind: 'video' });
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok:true, status:200,
+    json:async () => answer(url.includes('column_filters=') ? [] : [junk(1)]),
+  })));
+  const { host } = await open(page);
+  const searchHost = view === 'cards' ? page.countRow! : host;
+  const searchField = () => searchHost.querySelector<HTMLInputElement>('input[type="search"]')!;
+  const input = searchField();
+  await type(input, '没有匹配');
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', bubbles:true })) });
+  await settle();
+  expect(host.querySelector('[data-empty-state] h3')?.textContent).toBe('没有符合条件的文件');
+  await click(host.querySelector('[data-empty-state] button'));
+  await settle();
+  expect(searchField().value).toBe('');
+  expect(host.querySelector('[data-id="1"]')).toBeTruthy();
+  expect(page.actions.navigate).not.toHaveBeenCalled();
+  await act(async () => setCatalogView('cards'));
+});
+
+it('同名同大小的候选折叠成一组，未分组的文件各自保留', () => {
+  const items = [junk(1, { copy_group: 'same' }), junk(2, { copy_group: 'same' }), junk(3)];
+  expect(groupJunkCopies(items).map(group => group.map(item => item.id))).toEqual([[1, 2], [3]]);
+});
+
+it.each(['cards', 'list'])('%s 展开副本后逐份操作，处置只交给所点的那一份', async (view) => {
+  setCatalogView(view);
+  const items = [junk(1, { copy_group: 'same' }), junk(2, { copy_group: 'same' })];
+  vi.stubGlobal('fetch', fetchMock(200, answer(items)));
+  const operations = actions();
+  const { host } = await open(props({ actions: operations }));
+  const rows = view === 'list' ? '[data-catalog-row]' : '[data-junk-card]';
+  expect(host.querySelectorAll(rows)).toHaveLength(1);
+  expect(host.textContent).toContain('同名同大小 2 份');
+  await click([...host.querySelectorAll('button')].find(button => button.textContent === '展开副本'));
+  expect(host.querySelectorAll(rows)).toHaveLength(2);
+  const second = host.querySelector(`${rows}[data-id="2"]`)!;
+  await click(second.querySelector('[data-junk-action="dismiss-junk"]'));
+  expect(operations.operate).toHaveBeenCalledWith(items[1], 'dismiss-junk');
+  await act(async () => setCatalogView('cards'));
 });

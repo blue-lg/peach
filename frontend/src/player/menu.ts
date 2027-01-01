@@ -1,13 +1,16 @@
 /* 播放器右键菜单。
  *
- * 项目照 YouTube 播放器 f572e43c 的 .ytp-contextmenu 取舍：循环播放、迷你播放器（小窗里是展开）、
- * 画中画、复制视频网址、复制当前时间的视频网址、播放统计；嵌入代码、调试信息和排查播放问题
+ * 项目照 YouTube 播放器 f572e43c 的 .ytp-contextmenu 取舍：循环播放、画中画、小窗内展开、
+ * 复制视频网址、复制当前时间的视频网址、播放统计；嵌入代码、调试信息和排查播放问题
  * Peach 没有对应能力，不列。 */
 import { esc, icon } from '@peach/legacy/core';
 import { dismissMenu, presentMenu, scrollMovesAnchor } from '@peach/legacy/ui';
 
 import { playerHost } from './host';
 import type { VjsPlayer } from './types';
+import { t } from '../i18n';
+import { copyTextToClipboard } from '../ui-kit/clipboard';
+import { closePopover, openPopover } from '../ui-kit/popover';
 
 /** 菜单里和小窗有关的那两项要问小窗的持有方。 */
 export interface PlayerMenuHooks {
@@ -17,14 +20,14 @@ export interface PlayerMenuHooks {
   kind(player: VjsPlayer): 'item' | 'follow';
   /** 小窗里的「展开」。 */
   expand(): void;
-  /** 详情里的「迷你播放器」：越过播放态判定，把正在放的这一条送进小窗。 */
-  toMiniplayer(): void;
+  /** 与控制条和快捷键一致，按播放设置进入画中画。 */
+  togglePictureInPicture(player: VjsPlayer): void;
 }
 
 let hooks: PlayerMenuHooks | null = null;
 export function configurePlayerMenu(next: PlayerMenuHooks): void { hooks = next }
 
-/* 菜单节点归这个模块：第一次用到时建在 body 上，舞台开着时临时挪进舞台，关掉再放回来。
+/* 菜单节点归这个模块：第一次用到时建在 body 上，打开时临时挪进播放所在的弹层，关掉再放回来。
    它不进任何 React 树——被挪来挪去的节点，React 卸载时会找不到它的父级。 */
 function menuElement(): HTMLElement {
   let menu = document.getElementById('playerMenu');
@@ -34,7 +37,7 @@ function menuElement(): HTMLElement {
     menu.setAttribute('data-player-context-menu', '');
     menu.id = 'playerMenu';
     menu.setAttribute('role', 'menu');
-    menu.setAttribute('aria-label', '播放器菜单');
+    menu.setAttribute('aria-label', t('catalog:playerMenu.label'));
     menu.hidden = true;
     document.body.append(menu);
   }
@@ -47,21 +50,11 @@ let cleanup: (() => void) | null = null;
 const mark = (svg: string, attribute: string) => attribute ? svg.replace('<svg', `<svg ${attribute}=""`) : svg;
 
 export function closePlayerMenu(): void {
+  if (cleanup) { cleanup(); cleanup = null }
   const menu = document.getElementById('playerMenu');
-  if (menu?.matches(':popover-open')) menu.hidePopover();
+  closePopover(menu);
   if (menu && menu.parentElement !== document.body) document.body.append(menu);
   if (menu) dismissMenu(menu, () => { menu.innerHTML = '' });
-  if (cleanup) { cleanup(); cleanup = null }
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try { await navigator.clipboard.writeText(text); return true } catch {
-    const area = document.createElement('textarea');
-    area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
-    document.body.append(area); area.select();
-    let ok = false; try { ok = document.execCommand('copy') } catch { /* 浏览器不给 */ }
-    area.remove(); return ok;
-  }
 }
 
 interface MenuItem { icon: string; label: string; fill?: boolean; checked?: boolean; run(): void }
@@ -84,65 +77,83 @@ function playerMenuItems(player: VjsPlayer): MenuItem[] {
   };
   const copy = (withTime: boolean, receipt: string) => {
     void copyTextToClipboard(url(withTime)).then((ok) =>
-      playerHost().toast(ok ? receipt : '复制失败，请手动复制地址栏', { timeout: 4000, warn: !ok }));
+      playerHost().toast(ok ? receipt : t('catalog:playerMenu.copyFailed'), { timeout: 4000, warn: !ok }));
   };
   const items: MenuItem[] = [
-    { icon: 'repeat', label: '循环播放', checked: !!player.loop(), run: () => player.loop(!player.loop()) },
-    mini ? { icon: 'maximize-2', label: '展开', run: () => hooks?.expand() }
-      : { icon: 'picture-in-picture-2', label: '迷你播放器', run: () => hooks?.toMiniplayer() },
+    { icon: 'repeat', label: t('catalog:playerMenu.loop'), checked: !!player.loop(), run: () => player.loop(!player.loop()) },
   ];
-  if (document.pictureInPictureEnabled) {
-    items.push({ icon: 'player-pip', fill: true, label: '画中画',
-      run: () => player.el().querySelector<HTMLElement>('.vjs-picture-in-picture-control')?.click() });
+  if (mini) items.push({ icon: 'maximize-2', label: t('catalog:playerMenu.expand'), run: () => hooks?.expand() });
+  if (hooks && (mini || playerHost().stage()?.contains(player.el()) || player.el().querySelector('[data-peach-pip-supported]'))) {
+    items.push({ icon: 'player-pip', fill: true, label: t('catalog:playerControls.pictureInPicture'),
+      run: () => hooks?.togglePictureInPicture(player) });
   }
-  items.push({ icon: 'link', label: '复制视频网址', run: () => copy(false, '已复制视频网址') });
-  items.push({ icon: 'link', label: '复制当前时间的视频网址', run: () => copy(true, '已复制当前时间的视频网址') });
+  items.push({ icon: 'link', label: t('catalog:playerMenu.copyUrl'), run: () => copy(false, t('catalog:playerMenu.urlCopied')) });
+  items.push({ icon: 'link', label: t('catalog:playerMenu.copyUrlAtTime'), run: () => copy(true, t('catalog:playerMenu.urlAtTimeCopied')) });
   const stats = document.getElementById('playerStatsBtn');
-  if (!mini && stats && !stats.hidden) items.push({ icon: 'chart', label: '播放统计', run: () => stats.click() });
+  if (!mini && stats && !stats.hidden) items.push({ icon: 'chart', label: t('catalog:playerMenu.stats'), run: () => stats.click() });
   return items;
 }
 
 export function openPlayerMenu(player: VjsPlayer, x: number, y: number): void {
   const menu = menuElement();
   closePlayerMenu();
-  /* 舞台是模态 dialog，在顶层：菜单要进它里面才盖得住，否则落在遮罩底下。 */
+  const priorFocus = document.activeElement;
+  const restoreFocus = () => {
+    const target = priorFocus instanceof HTMLElement && priorFocus !== document.body && priorFocus.isConnected
+      ? priorFocus : player.el();
+    target.focus({ preventScroll: true });
+  };
+  // 菜单和播放器共享模态焦点范围，首项和后续键盘导航都能留在菜单里。
   const stage = playerHost().stage();
-  if (stage instanceof HTMLDialogElement && stage.open) stage.append(menu);
+  const modal = player.el().closest('dialog[open], [role="dialog"][aria-modal="true"]');
+  if (modal) modal.append(menu);
+  else if (stage instanceof HTMLDialogElement && stage.open) stage.append(menu);
   menu.setAttribute('popover', 'manual');
   const items = playerMenuItems(player);
   menu.innerHTML = items.map((item, index) => {
     const checkable = item.checked !== undefined;
-    return `<button type="button" role="${checkable ? 'menuitemcheckbox' : 'menuitem'}"${checkable ? ` aria-checked="${item.checked}"` : ''} data-player-menu="${index}">${
+    return `<button type="button" tabindex="-1" role="${checkable ? 'menuitemcheckbox' : 'menuitem'}"${checkable ? ` aria-checked="${item.checked}"` : ''} data-player-menu="${index}">${
       mark(icon(item.icon), item.fill ? 'data-player-menu-fill' : '')}<span>${esc(item.label)}</span>${checkable ? mark(icon('check'), 'data-player-menu-check') : ''}</button>`;
   }).join('');
-  presentMenu(menu); menu.showPopover();
+  presentMenu(menu); openPopover(menu);
   // 量 offsetWidth／offsetHeight：进场动画起手是 scale(.95)，getBoundingClientRect 量到的是缩过的框。
   menu.style.left = `${Math.max(8, Math.min(x, innerWidth - menu.offsetWidth - 8))}px`;
   menu.style.top = `${Math.max(8, Math.min(y, innerHeight - menu.offsetHeight - 8))}px`;
   const buttons = [...menu.querySelectorAll<HTMLElement>('[data-player-menu]')];
   buttons.forEach((button) => {
     button.onclick = (event) => {
-      event.stopPropagation(); const item = items[Number(button.dataset.playerMenu)]; closePlayerMenu(); item?.run();
+      event.stopPropagation();
+      const item = items[Number(button.dataset.playerMenu)];
+      closePlayerMenu();
+      restoreFocus();
+      item?.run();
     };
   });
   const onDown = (event: Event) => { if (!menu.contains(event.target as Node)) closePlayerMenu() };
   const onKey = (event: KeyboardEvent) => {
     /* 这一下 Escape 只关菜单：`preventDefault` 同时拦住舞台 dialog 的 `cancel`，舞台留着。 */
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePlayerMenu(); return }
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    event.preventDefault();
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePlayerMenu(); restoreFocus(); return }
     const current = buttons.indexOf(document.activeElement as HTMLElement);
-    buttons[(current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    const next = event.key === 'ArrowDown' ? (current + 1) % buttons.length
+      : event.key === 'ArrowUp' ? (current < 0 ? buttons.length - 1 : (current - 1 + buttons.length) % buttons.length)
+      : event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    buttons[next]?.focus();
+  };
+  const onFocusOut = (event: FocusEvent) => {
+    if (!(event.relatedTarget instanceof Node) || !menu.contains(event.relatedTarget)) closePlayerMenu();
   };
   const onScroll = (event: Event) => { if (scrollMovesAnchor(event, player.el())) closePlayerMenu() };
-  setTimeout(() => {
-    document.addEventListener('pointerdown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
-  }, 0);
+  document.addEventListener('pointerdown', onDown, true);
+  menu.addEventListener('keydown', onKey);
+  menu.addEventListener('focusout', onFocusOut);
+  window.addEventListener('scroll', onScroll, { capture: true, passive: true });
   cleanup = () => {
     document.removeEventListener('pointerdown', onDown, true);
-    document.removeEventListener('keydown', onKey, true);
+    menu.removeEventListener('keydown', onKey);
+    menu.removeEventListener('focusout', onFocusOut);
     window.removeEventListener('scroll', onScroll, true);
   };
   buttons[0]?.focus();

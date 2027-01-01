@@ -1,18 +1,38 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
-import { describe, expect, it, vi } from 'vitest';
 
 import { CONFIGURATION_URL, PICK_FOLDER_URL } from '../../src/configuration-endpoints';
 import type { ConfigurationData } from '../../src/react/bundle';
 import { CloudDriveGuide } from '../../src/react/settings/clouddrive-guide';
 import { MEDIA_SOURCE_ICONS } from '../../src/ui-kit/media-source-icons';
 import { MediaSettings } from '../../src/react/settings/media-settings';
-import { buttonNamed, choose, click, fetchMock, mount, section, sentBody, settle, submit } from './render';
+import { MEDIA_PROCESSING_KEY } from '../../src/react/settings-panel/settings-data';
+import { queryClient } from '../../src/react/query';
+import { buttonNamed, choose, click, fetchMock, mount, section, sentBody, settle, submit, type } from './render';
 
-vi.mock('../../src/react/settings/service-preferences', () => ({ VideoThumbnailRow: () => null }));
+vi.mock('../../src/react/settings/service-preferences', () => ({ TaskSpeedSettings: () => null }));
+vi.mock('../../src/react/settings/code-pattern-settings', () => ({ CodePatternSettings: () => null }));
+vi.mock('../../src/react/settings/media-processing-settings', () => ({
+  MediaProcessingSettings: () => null, PlaybackTranscodeSettings: () => null,
+}));
+vi.mock('../../src/react/settings/cloud-proxy-settings', () => ({ CloudProxySettings: () => null }));
 vi.mock('@peach/legacy/ui', async (original) => ({
   ...await original<Record<string, unknown>>(),
   MEDIA_SOURCE_ICONS: (await import('../../src/ui-kit/media-source-icons')).MEDIA_SOURCE_ICONS,
+  confirmModal: (await import('../../src/react/components/confirm-modal')).confirmModal,
 }));
+/* 保存前先读一次扫描与采集的状态。单独接住它，各用例的 `fetch` 桩只数配置请求。 */
+const processing = vi.hoisted(() => ({ read: vi.fn(async (): Promise<{ status: string; trigger?: string }> => ({ status: 'idle' })) }));
+vi.mock('../../src/react/library-processing/library-processing', async (original) => ({
+  ...await original<Record<string, unknown>>(),
+  fetchLibraryProcessing: () => processing.read(),
+}));
+// 每例明确预览开关，避免空缓存发起额外请求或沿用上一例的禁用状态。
+beforeEach(() => queryClient.setQueryData(MEDIA_PROCESSING_KEY, { metadata_only: false }));
+afterEach(() => {
+  processing.read.mockReset(); processing.read.mockResolvedValue({ status: 'idle' });
+  queryClient.removeQueries({ queryKey: MEDIA_PROCESSING_KEY, exact: true });
+});
 
 const data = (over: Partial<ConfigurationData> = {}): ConfigurationData => ({
   editable: true, notice: '', revision: 'rev-1', media_dirs: ['D:\\Media'], library_count: 1, port: 9123, facts: [], ...over,
@@ -31,6 +51,9 @@ it('媒体表单保留重启提示，访问端口由网络分区管理', async (
 });
 
 it('网盘来源缺依赖时给新窗口下载链接，已装的不提示', async () => {
+  vi.useFakeTimers();
+  const detected = fetchMock(200, [{ name: 'CloudDrive', available: false }]);
+  vi.stubGlobal('fetch', detected);
   const host = await open({
     media_sources: [{ location: '115', root: 'B:\\', path: 'B:\\' }],
     mount_dependencies: [
@@ -42,6 +65,27 @@ it('网盘来源缺依赖时给新窗口下载链接，已装的不提示', asyn
   expect(link?.getAttribute('target')).toBe('_blank');
   expect(link?.querySelector('svg')).not.toBeNull();
   expect(host.textContent).not.toContain('下载 WinFsp');
+  await type(paths(host)[0], 'B:\\Movies');
+  detected.mockImplementation(async () => ({ ok: true, status: 200, json: async () => [{ name: 'CloudDrive', available: true }] }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_001); });
+  expect(host.querySelector('a[href="https://www.clouddrive2.com/download.html"]')).toBeNull();
+  expect(paths(host)[0]?.value).toBe('B:\\Movies');
+});
+
+it('局域网 HTTP 页面没有 randomUUID 时，旧目录补上媒体库身份并照常打开', async () => {
+  const real = globalThis.crypto;
+  vi.stubGlobal('crypto', { getRandomValues: real.getRandomValues.bind(real) });
+  const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    const host = await open({ media_sources: [{ location: 'local', root: '/media', path: '/media', cost: 'free' }] });
+    expect(host.querySelector('form')).not.toBeNull();
+    await submit(host.querySelector('form'));
+    const save = fetcher.mock.calls.findIndex(([, init]) => (init as RequestInit | undefined)?.method === 'POST');
+    expect(sentBody(fetcher, save).media_sources[0].library_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it('不能编辑时只说原因，不画表单', async () => {
@@ -51,6 +95,128 @@ it('不能编辑时只说原因，不画表单', async () => {
 });
 
 describe('媒体目录', () => {
+  it('来源选择 SMB 共享时显示连接字段，切回本地磁盘时隐藏', async () => {
+    const host = await open({ media_sources: [{ location: 'local', root: 'D:\\Media', path: 'D:\\Media' }] });
+    const source = () => host.querySelector('[aria-label="媒体来源 1"]');
+    expect(host.querySelector('[aria-label="SMB 账号 1"]')).toBeNull();
+    await choose(source(), 'SMB 共享');
+    expect(source()?.textContent).toContain('SMB 共享');
+    expect(paths(host)[0]?.value).toBe('smb://');
+    expect(host.querySelector('input[aria-label="SMB 密码 1"]')?.getAttribute('type')).toBe('password');
+    expect(host.textContent).not.toContain('清除该共享的登录信息');
+    await type(paths(host)[0], '');
+    expect(source()?.textContent).toContain('SMB 共享');
+    expect(host.querySelector('[aria-label="SMB 账号 1"]')).not.toBeNull();
+    await choose(source(), '本地磁盘');
+    expect(host.querySelector('[aria-label="SMB 账号 1"]')).toBeNull();
+  });
+
+  it('清除共享登录只提交已保存的位置，保留其他未保存的目录', async () => {
+    const fetcher = fetchMock(200, { removed: true });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open({ media_sources: [{ location: 'local', root: 'P:/NAS', path: 'smb://nas/Movies',
+      root_id: 'nas-root', transport: 'smb', smb_username: 'reader', smb_password_saved: true }] });
+    await click(buttonNamed('添加媒体库', host));
+    await type(paths(host)[1], 'D:/Draft');
+    await click(buttonNamed('清除该共享的登录信息', host));
+    expect(fetcher).not.toHaveBeenCalled();
+    await click(document.querySelector('[data-modal-confirm]'));
+    expect(sentBody(fetcher)).toEqual({ root_id: 'nas-root', path: 'smb://nas/Movies', revision: 'rev-1' });
+    expect(paths(host)[1]!.value).toBe('D:/Draft');
+    expect(buttonNamed('清除该共享的登录信息', host)).toBeFalsy();
+  });
+
+  it('关掉视频预览生成时，自定义步骤里的九宫格变灰并说明，其他步骤照常', async () => {
+    const before = queryClient.getQueryData(MEDIA_PROCESSING_KEY);
+    queryClient.setQueryData(MEDIA_PROCESSING_KEY, { metadata_only: true });
+    try {
+      const host = await open({ media_sources: [{ location: 'local', root: 'D:\\Media', path: 'D:\\Media', library_policy: 'custom', library_stages: 'probe,preview' }] });
+      const step = (text: string) => [...host.querySelectorAll<HTMLLabelElement>('label')]
+        .find((label) => label.textContent === text)!.querySelector<HTMLInputElement>('input')!;
+      expect([step('生成九宫格预览').disabled, step('生成九宫格预览').checked, step('读取视频信息').disabled]).toEqual([true, true, false]);
+      expect(host.textContent).toContain('九宫格这一步不会执行');
+    } finally {
+      queryClient.setQueryData(MEDIA_PROCESSING_KEY, before);
+    }
+  });
+
+  it('保存并扫描提交当前目录并排队扫描', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open();
+    await click(buttonNamed('保存并扫描', host));
+    await settle();
+    expect(sentBody(fetcher).scan_now).toBe(true);
+  });
+
+  it('保存 SMB 来源保留目录身份，密码输入保持为空', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open({ media_sources: [{ location: 'local', root: 'P:\\NAS', path: 'smb://nas/Movies',
+      root_id: 'nas-root', library_id: 'nas-library', transport: 'smb', smb_username: 'reader', smb_password_saved: true }] });
+    expect(host.querySelector('[aria-label="媒体来源 1"]')?.textContent).toContain('SMB 共享');
+    expect(host.querySelector<HTMLInputElement>('[aria-label="SMB 密码 1"]')?.value).toBe('');
+    await submit(host.querySelector('form'));
+    expect(sentBody(fetcher).media_sources[0]).toMatchObject({ root_id: 'nas-root', library_id: 'nas-library',
+      transport: 'smb', path: 'smb://nas/Movies', smb_username: 'reader', smb_password: '' });
+  });
+
+  it('同一媒体库的文件夹归在一张卡里，名称只填一次，保存时写进全部目录并保留根目录身份', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open({ windows: true, media_sources: [
+      { location: 'local', root: 'D:\\JAV', path: 'D:\\JAV', root_id: 'root-one', library_id: 'library-one', library: 'JAV', cost: 'free' },
+      { location: 'local', root: 'E:\\JAV', path: 'E:\\JAV', root_id: 'root-two', library_id: 'library-one', library: 'JAV', cost: 'free' },
+    ] });
+    const blocks = [...host.querySelectorAll('[data-library-block]')];
+    expect(blocks).toHaveLength(1);
+    expect(rows(blocks[0]!)).toHaveLength(2);
+    await type(host.querySelector<HTMLInputElement>('[aria-label="JAV 名称"]'), '私人馆藏');
+    expect(host.querySelectorAll('input[aria-label$=" 名称"]')).toHaveLength(1);
+    await submit(host.querySelector('form'));
+    expect(sentBody(fetcher).media_sources).toMatchObject([
+      { root_id: 'root-one', library_id: 'library-one', library: '私人馆藏' },
+      { root_id: 'root-two', library_id: 'library-one', library: '私人馆藏' },
+    ]);
+  });
+
+  it('来源色与处理方式属于媒体库，保存时随这一库的每个目录提交', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open({ windows: true, media_sources: [
+      { location: 'local', root: 'D:\\JAV', path: 'D:\\JAV', root_id: 'root-one', library_id: 'library-one', library: 'JAV',
+        cost: 'free', library_color: 'sky', library_policy: 'auto' },
+      { location: 'local', root: 'E:\\JAV', path: 'E:\\JAV', root_id: 'root-two', library_id: 'library-one', library: 'JAV',
+        cost: 'free', library_color: 'sky', library_policy: 'auto' },
+    ] });
+    expect(host.querySelector('[data-library-color-trigger]')?.getAttribute('aria-label')).toBe('JAV 来源色：天蓝');
+    await click(host.querySelector('[data-library-color-trigger]'));
+    await click(document.querySelector('[data-library-colors] [aria-label="琥珀"]'));
+    const policy = host.querySelector('[aria-label="JAV 处理方式"]');
+    await click(policy?.matches('[aria-haspopup]') ? policy : policy?.querySelector('[aria-haspopup="listbox"]'));
+    await click([...document.querySelectorAll('[role="option"]')].find(node => node.textContent?.startsWith('自定义')));
+    const steps = host.querySelector('[aria-label="JAV 处理步骤"]');
+    expect(steps?.querySelectorAll('input:checked')).toHaveLength(5);
+    await click([...steps!.querySelectorAll('label')].find(node => node.textContent?.includes('生成九宫格预览')));
+    await submit(host.querySelector('form'));
+    const expected = { library_id: 'library-one', library_color: 'amber', library_policy: 'custom',
+      library_stages: 'probe,metadata,cover,people' };
+    expect(sentBody(fetcher).media_sources).toMatchObject([expected, expected]);
+  });
+
+  it('目录重定位保留账本前缀，添加另一目录交由服务端生成身份', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open({ windows: true, media_sources: [
+      { location: 'local', root: 'D:\\JAV', path: 'D:\\JAV', root_id: 'root-one', library_id: 'library-one', library: 'JAV', cost: 'free' },
+    ] });
+    await type(paths(host)[0], 'F:\\JAV');
+    await choose(host.querySelector('[aria-label="目录变更方式 1"]'), '重定位此目录，保留文件记录');
+    await submit(host.querySelector('form'));
+    expect(sentBody(fetcher).media_sources[0]).toMatchObject({
+      root_id: 'root-one', root: 'D:\\JAV', path: 'F:\\JAV', change_mode: 'relocate',
+    });
+  });
   it.each([['guangya', '光鸭云盘'], ['onedrive', 'OneDrive'], ['mounted', '其他已挂载网盘']])(
     '%s 来源回填名称、挂载帮助和现有图标，保存带上来源', async (location, label) => {
     const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
@@ -65,7 +231,7 @@ describe('媒体目录', () => {
     else expect(host.querySelector('img')?.getAttribute('src')).toBe(MEDIA_SOURCE_ICONS[location]);
     expect(host.textContent).toContain('CloudDrive2 v1.1.0');
     await submit(host.querySelector('form'));
-    expect(sentBody(fetcher).media_sources).toEqual([
+    expect(sentBody(fetcher).media_sources).toMatchObject([
       { location, root: 'G:\\Movies', path: 'G:\\Movies', library: '', library_icon: '',
         cost: location === 'guangya' ? 'free' : 'metered' },
     ]);
@@ -107,23 +273,23 @@ describe('媒体目录', () => {
     expect(paths(host).map((input) => input.value)).toEqual(['/Volumes/115', '/Volumes/PikPak']);
     await submit(host.querySelector('form'));
     await settle();
-    expect(sentBody(fetcher).media_sources).toEqual([
+    expect(sentBody(fetcher).media_sources).toMatchObject([
       { location: '115', root: 'B:\\', path: '/Volumes/115', library: '收藏', library_icon: 'heart', cost: 'free' },
       { location: 'pikpak', root: 'A:\\', path: '/Volumes/PikPak', library: '', library_icon: '', cost: 'metered' },
     ]);
   });
 
-  it('已保存的目录回填代理保护，用户可改为正常读取', async () => {
+  it('已保存的目录回填流量保护，用户可改为正常读取', async () => {
     const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
     vi.stubGlobal('fetch', fetcher);
     const host = await open({ windows: true, media_sources: [
       { location: 'onedrive', root: 'O:\\Movies', path: 'O:\\Movies', cost: 'metered' },
     ] });
     const policy = rows(host)[0]?.querySelector('[data-media-read-policy] [aria-haspopup="listbox"]');
-    expect(policy?.textContent).toContain('代理流量保护');
+    expect(policy?.textContent).toContain('流量保护');
     await choose(policy, '正常读取');
     await submit(host.querySelector('form'));
-    expect(sentBody(fetcher).media_sources).toEqual([
+    expect(sentBody(fetcher).media_sources).toMatchObject([
       { location: 'onedrive', root: 'O:\\Movies', path: 'O:\\Movies', library: '', library_icon: '', cost: 'free' },
     ]);
   });
@@ -174,7 +340,7 @@ describe('选择文件夹', () => {
     const [url, init] = fetcher.mock.calls[0] ?? [];
     expect(url).toBe(PICK_FOLDER_URL);
     expect(init?.method).toBe('POST');
-    expect(sentBody(fetcher)).toEqual({ initial: 'D:\\Media' });
+    expect(sentBody(fetcher)).toEqual({ initial: 'D:\\Media', purpose: 'media', start: true });
     expect(paths(host)[0]?.value).toBe('E:\\Movies');
     expect(pick.getAttribute('aria-busy'), '对话框关了忙态要撤掉').toBeNull();
   });
@@ -195,6 +361,28 @@ describe('选择文件夹', () => {
 });
 
 describe('保存', () => {
+  it('扫描与采集在跑时先确认重启的影响，取消就不保存；读不到任务状态时照常保存', async () => {
+    const fetcher = fetchMock(200, { saved: true, url: '/', revision: 'rev-2' });
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      processing.read.mockResolvedValue({ status: 'running', trigger: 'cli' });
+      const host = await open();
+      await submit(host.querySelector('form'));
+      await settle();
+      const dialog = document.querySelector<HTMLElement>('[data-confirm-modal]');
+      expect(dialog?.textContent).toContain('这个任务由命令行或托盘发起，不受重启影响');
+      await click(dialog!.querySelector('[data-modal-cancel]'));
+      await settle();
+      expect(fetcher).not.toHaveBeenCalled();
+      processing.read.mockRejectedValue(new Error('连接中断'));
+      await submit(host.querySelector('form'));
+      await settle();
+      expect(fetcher.mock.calls[0]?.[0]).toBe(CONFIGURATION_URL);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('提交带上指纹、全部文件夹、端口与是否扫描，成功后回执并留下新地址', async () => {
     const fetcher = fetchMock(200, { saved: true, url: 'http://127.0.0.1:9124/', revision: 'rev-2' });
     vi.stubGlobal('fetch', fetcher);
@@ -242,36 +430,35 @@ describe('保存', () => {
 
 it('CloudDrive 建议按硬盘分三档，页内只留怎么填，原理链到仓库文档', async () => {
   const host = await mount(<CloudDriveGuide />);
+  const toggle = buttonNamed('CloudDrive 设置帮助', host)!;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await click(toggle);
   const tiers = host.querySelectorAll('[aria-label="按缓存所在硬盘分档"] > li');
   expect(tiers).toHaveLength(3);
   expect([...tiers[0]!.querySelectorAll('dt')].map((dt) => dt.textContent))
     .toEqual(['缓存上限', '读取长度（默认 / 最小）', '同时处理视频']);
   expect(host.textContent).toContain('256 / 128 KB');
   expect(host.textContent).toContain('上限不要填 0');
-  expect(host.querySelector('details')?.open).toBe(false);
   expect([...host.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([
     'https://www.clouddrive2.com/help.html',
-    'https://github.com/peach-mitao/peach/blob/master/docs/CLOUDDRIVE.md',
+    'https://github.com/peach-mitao/peach/blob/master/docs/zh-CN/guide/CLOUDDRIVE.md',
   ]);
 });
 
-it('折叠开合走共用 Collapse：点开长到内容高度，收起时高度收回 0 并锁住正文', async () => {
-  vi.useFakeTimers();
+it('设置帮助展开时显示完整正文，收起后移出可访问内容', async () => {
   const host = await mount(<CloudDriveGuide />);
-  const details = host.querySelector('details')!;
-  const summary = details.querySelector('summary')!;
-  const body = document.getElementById(summary.getAttribute('aria-controls')!)!;
-  expect(body.parentElement).toBe(details);
-  expect(body.inert).toBe(true);
-  await click(summary);
-  expect(details.open).toBe(true);
-  expect(summary.getAttribute('aria-expanded')).toBe('true');
-  expect(body.classList.contains('ui-fcollapse')).toBe(true);
-  expect(body.inert).toBe(false);
-  await act(async () => { vi.advanceTimersByTime(260); });
-  expect(body.style.height).toBe('auto');
-  await click(summary);
-  expect(summary.getAttribute('aria-expanded')).toBe('false');
-  expect(body.style.height).toBe('0px');
-  expect(body.inert).toBe(true);
+  const toggle = buttonNamed('CloudDrive 设置帮助', host)!;
+  const body = document.getElementById(toggle.getAttribute('aria-controls')!)!;
+  expect(body.getAttribute('hidden')).toBe('until-found');
+  expect(body.getAttribute('aria-hidden')).toBe('true');
+  await click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(body.hasAttribute('hidden')).toBe(false);
+  expect(body.getAttribute('aria-hidden')).toBe('false');
+  expect(body.style.getPropertyValue('--disclosure-panel-height')).toBe('auto');
+  await click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(body.style.getPropertyValue('--disclosure-panel-height')).toBe('0px');
+  expect(body.getAttribute('hidden')).toBe('until-found');
+  expect(body.getAttribute('aria-hidden')).toBe('true');
 });

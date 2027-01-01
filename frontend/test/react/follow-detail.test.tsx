@@ -16,7 +16,7 @@ import { FOLLOW_CREDENTIALS_KEY, setFollowItemStatus, type FollowFeedHelpers, ty
 import { openPhotoLightbox } from '../../src/react/photo-lightbox/photo-lightbox-dialog';
 import { queryClient } from '../../src/react/query';
 import { wantFollowKey } from '../../src/react/wants/wants';
-import { click, mount, settle } from './render';
+import { buttonNamed, click, mount, pending, settle, type } from './render';
 
 /* 灯箱自己的开合与翻页在 `photo-lightbox.test.tsx`；这里只看详情把哪一组、从第几张交给它。 */
 vi.mock('../../src/react/photo-lightbox/photo-lightbox-dialog', () => ({ openPhotoLightbox: vi.fn(async () => {}) }));
@@ -48,7 +48,7 @@ type ActionMocks = { [K in keyof FollowDetailActions]: Mock<FollowDetailActions[
 function actions(): ActionMocks {
   return {
     close: vi.fn(), openItem: vi.fn(), openAuthor: vi.fn(), openTag: vi.fn(), present: vi.fn(), mountPlayer: vi.fn(() => vi.fn()),
-    toast: vi.fn(), failure: vi.fn(),
+    toast: vi.fn(), failure: vi.fn(), canFlip: vi.fn(() => false),
   };
 }
 
@@ -59,6 +59,7 @@ const data = (shown: FollowDetailItem, row: FollowGroup | null = group(shown)): 
 function serve({ page = null as unknown, status = 200 } = {}) {
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.startsWith('/api/follow/credentials')) return { ok: true, status: 200, json: async () => ({ providers: [] }) };
+    if (url.startsWith('/api/tag-management')) return { ok: true, status: 200, json: async () => ({ items: [], duplicate_groups: [] }) };
     if (url.startsWith('/api/follow?item=')) return { ok: true, status: 200, json: async () => structuredClone(page) };
     if (url.startsWith('/api/wants?follow=')) return { ok: true, status: 200, json: async () => ({ want: null }) };
     if (init?.method === 'POST') return { ok: status < 400, status, json: async () => (status < 400 ? { ok: true } : { detail: '写入失败' }) };
@@ -83,14 +84,108 @@ async function show(given: FollowDetailData, patch: Partial<FollowDetailProps> =
   return { host, props, actions: props.actions as ActionMocks };
 }
 
+/** 标签平时只读：先点行尾「编辑标签」，才有「添加标签」入口。 */
+const editTags = (host: Element) => click(host.querySelector('[data-follow-tags-edit]'));
+
 describe('取数', () => {
+  it('标签候选保留来源分类并按规范名称显示选中勾号', async () => {
+    const fallback = serve();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => url.startsWith('/api/tag-management')
+      ? Promise.resolve({ ok:true, json:async () => ({ items:[
+        { k:'3D', n:4, cat:'general', aliases:[], hidden:false },
+        { k:'角色', n:2, cat:'character', aliases:[], hidden:false },
+        { k:'未知', n:1, cat:'unknown', aliases:[], hidden:false },
+      ] }) }) : fallback(url, init)));
+    const { host } = await show(data(item(8, { tags:['3d'], detail_tags:['3d'], tag_types:{ '3d':'general' } })));
+    await editTags(host);
+    await click(host.querySelector('[aria-label="添加标签"]')); await settle();
+    const selected = host.querySelector('[data-pick="3D"]')!;
+    expect(selected.getAttribute('role')).toBe('option');
+    expect(selected.getAttribute('aria-selected')).toBe('true');
+    expect(selected.getAttribute('data-tag-cat')).toBe('r34-general');
+    expect(selected.querySelector('use')?.getAttribute('href')).toBe('#i-check');
+    expect(host.querySelector('[data-pick="角色"]')?.getAttribute('data-tag-cat')).toBe('r34-character');
+    expect(host.querySelector('[data-pick="未知"]')?.getAttribute('data-tag-cat')).toBe('r34-unknown');
+  });
+
+  it('手动标签提交保持输入和忙态，成功后更新详情并可移除', async () => {
+    const original = item(8, { tags: ['source'], detail_tags: ['source'], custom_tags: [] });
+    const updated = item(8, { tags: ['source', '精选'], detail_tags: ['source', '精选'], custom_tags: ['精选'] });
+    const sibling = item(9);
+    const waiting = pending<{ ok: boolean; json(): Promise<unknown> }>();
+    const fallback = serve();
+    const fetcher = vi.fn((url: string, init?: RequestInit) => url === '/api/follow/tag'
+      ? JSON.parse(String(init?.body)).operation === 'add' ? waiting.answer
+        : Promise.resolve({ ok: true, json: async () => ({ item: original, group: group(original, { variants: [sibling] }) }) })
+      : fallback(url, init));
+    vi.stubGlobal('fetch', fetcher);
+    const { host, actions: receipts } = await show(data(original));
+    queryClient.setQueryData(followItemKey(sibling.id), data(sibling, group(original, { variants: [sibling] })));
+    expect(buttonNamed('管理标签', host)).toBeNull();
+    await editTags(host);
+    await click(host.querySelector('[aria-label="添加标签"]'));
+    const input = host.querySelector<HTMLInputElement>('#tagPickSearch')!;
+    await type(input, '精选');
+    await click(host.querySelector('[data-pick="精选"]'));
+    expect(host.querySelector('[data-pick="精选"]')).toBeNull();
+    expect(fetcher.mock.calls.filter(([url]) => url === '/api/follow/tag')).toHaveLength(1);
+    expect(input.value).toBe('精选');
+    expect(host.querySelector('[aria-label="添加标签"]')?.getAttribute('aria-busy')).toBe('true');
+    expect(receipts.toast).not.toHaveBeenCalled();
+    await waiting.release({ ok: true, json: async () => ({ item: updated, group: group(updated, { variants: [sibling] }) }) });
+    await settle();
+    expect(host.querySelector('[data-remove-tag="精选"]')).not.toBeNull();
+    expect(queryClient.getQueryData<FollowDetailData>(followItemKey(sibling.id))?.group?.primary.tags).toContain('精选');
+    expect(receipts.toast).toHaveBeenCalledWith('已添加标签「精选」', expect.objectContaining({ undo: expect.any(Function) }));
+    await click(host.querySelector('[aria-label="删除标签 精选"]')); await settle();
+    expect(host.querySelector('[data-remove-tag="精选"]')).toBeNull();
+    expect(host.querySelector('[data-remove-tag="source"]')).not.toBeNull();
+    await editTags(host);
+    expect(host.querySelector('[data-follow-tag="source"]')).not.toBeNull();
+  });
+
+  it('标签收起时，刚加上的那一枚排在收起的那截里也照样露出来', async () => {
+    const many = Array.from({ length: 30 }, (_, index) => `t${String(index).padStart(2, '0')}`);
+    const original = item(8, { tags: many, detail_tags: many, custom_tags: [] });
+    const updated = item(8, { tags: [...many, 'zz'], detail_tags: [...many, 'zz'], custom_tags: ['zz'] });
+    const fallback = serve();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => url === '/api/follow/tag'
+      ? Promise.resolve({ ok: true, json: async () => ({ item: updated, group: group(updated) }) })
+      : fallback(url, init)));
+    const { host } = await show(data(original));
+    expect(host.querySelectorAll('[data-detail-tag]')).toHaveLength(20);
+    await editTags(host);
+    await click(host.querySelector('[aria-label="添加标签"]'));
+    await type(host.querySelector<HTMLInputElement>('#tagPickSearch')!, 'zz');
+    await click(host.querySelector('[data-pick="zz"]'));
+    await settle();
+    expect(host.querySelector('[data-remove-tag="zz"]')).not.toBeNull();
+    expect(host.querySelector('[data-tags-more]')?.textContent).toBe('还有 10 个');
+  });
+
+  it('手动标签失败可重新打开选择器重试原输入并显示原因', async () => {
+    const fallback = serve();
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => url === '/api/follow/tag'
+      ? Promise.resolve({ ok: false, status: 400, json: async () => ({ error: '标签名不含逗号' }) }) : fallback(url, init)));
+    const { host, actions: receipts } = await show(data(item(8)));
+    await editTags(host);
+    await click(host.querySelector('[aria-label="添加标签"]'));
+    const input = host.querySelector<HTMLInputElement>('#tagPickSearch')!;
+    await type(input, 'a,b');
+    await click(host.querySelector('[data-pick="a,b"]')); await settle();
+    await click(host.querySelector('[aria-label="添加标签"]'));
+    expect(input.value).toBe('a,b');
+    expect(host.textContent).toContain('标签名不含逗号');
+    expect(receipts.toast).not.toHaveBeenCalled();
+  });
+
   it('缓存里没有这一条就单条取 `/api/follow?item=`，取回的组里找不到这一条就报出来', async () => {
     const fetcher = serve({ page: { groups: [group(item(8))], sources: [], author_aliases: [] } });
     const props: FollowDetailProps = { id: 8, mediaIndex: null, mediaView: 'videos', relatedLimit: 0, helpers: helpers(), actions: actions() };
     const host = await mount(<QueryClientProvider client={queryClient}><FollowDetailPage {...props} /></QueryClientProvider>);
     await settle();
     expect(fetcher.mock.calls.map(([url]) => url)).toContain('/api/follow?item=8');
-    expect(host.querySelector('[data-follow-detail-name]')?.textContent).toBe('更新 8');
+    expect(host.querySelector('[data-follow-detail] [data-detail-title]')?.textContent).toBe('更新 8');
 
     queryClient.clear();
     serve({ page: { groups: [], sources: [], author_aliases: [] } });
@@ -100,7 +195,7 @@ describe('取数', () => {
       expect(gone.textContent).toContain('这条关注内容已不存在');
     });
     /* 不存在的条目重试也取不回来：只给一条回到关注的路。 */
-    const back = gone.querySelector('[data-follow-detail-gone] [data-note-action]');
+    const back = gone.querySelector('[data-follow-detail-gone] [data-note-action] button');
     expect(back?.textContent).toBe('回到关注');
     expect(gone.textContent).not.toContain('重试');
     await click(back);
@@ -122,7 +217,7 @@ describe('侧栏', () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it('自上而下：正文、操作、状态一行、标签；标签按 rule34 的类型顺序', async () => {
+  it('标签在反馈操作前显示，反馈状态紧随操作；标签按 rule34 的类型顺序', async () => {
     const { host } = await show(data(item(1, {
       summary: '正文', detail_tags: ['solo', 'kou', 'ow', 'animated', 'odd', 'tracer'],
       tag_types: { ow: 'copyright', tracer: 'character', kou: 'artist', solo: 'general', animated: 'metadata' },
@@ -130,10 +225,29 @@ describe('侧栏', () => {
     const [summary, actionsBar, state, tags] = ['[data-follow-detail-summary]', '[data-follow-detail-actions]',
       '[data-follow-state]', '[data-follow-detail-tags]'].map((selector) => host.querySelector(selector)!);
     const follows = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-    expect([follows(summary!, actionsBar!), follows(actionsBar!, state!), follows(state!, tags!)]).toEqual([true, true, true]);
-    expect([...host.querySelectorAll<HTMLElement>('[data-follow-tag]')].map((tag) => [tag.dataset.followTag, tag.dataset.tagCat]))
+    expect([follows(tags!, summary!), follows(summary!, actionsBar!), follows(actionsBar!, state!)]).toEqual([true, true, true]);
+    expect([...host.querySelectorAll<HTMLElement>('[data-follow-tag]')].map((tag) => [tag.dataset.followTag, tag.closest('[data-detail-tag]')?.getAttribute('data-tag-cat')]))
       .toEqual([['ow', 'r34-copyright'], ['tracer', 'r34-character'], ['kou', 'r34-artist'], ['solo', 'r34-general'],
         ['animated', 'r34-metadata'], ['odd', 'r34-unknown']]);
+  });
+
+  it('标题工具里的「编辑标签」切换标签增删', async () => {
+    const { host } = await show(data(item(3, { detail_tags: ['solo', 'kou'] })));
+    const tags = host.querySelector('[data-follow-detail-tags]')!;
+    expect(tags.querySelectorAll('[data-remove-tag]').length).toBe(0);
+    expect(tags.querySelector('#tagPlus')).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>('[data-title-tools] [data-follow-tags-edit]')!;
+    expect(toggle.getAttribute('aria-controls')).toBe(tags.id);
+    expect(toggle.getAttribute('aria-label')).toBe('编辑标签');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    await click(toggle);
+    expect(tags.querySelectorAll('[data-remove-tag]').length).toBe(2);
+    expect(tags.querySelector('#tagPlus')).not.toBeNull();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    await click(toggle);
+    expect(tags.querySelectorAll('[data-remove-tag]').length).toBe(0);
+    expect(tags.querySelector('#tagPlus')).toBeNull();
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('来源外链、网盘链接与下载键；发布者与署名作者不同才写', async () => {
@@ -142,11 +256,13 @@ describe('侧栏', () => {
       resource_urls: ['https://gofile.io/d/a', 'https://mega.nz/folder/b', 'https://files.example.org/c'],
     })), sources: [{ id: 1, provider: 'kemono', author_name: '作者' }] });
     const origin = host.querySelector('[data-follow-origin]')!;
+    expect(origin.closest('[data-title-tools]')).not.toBeNull();
     expect([origin.getAttribute('title'), origin.getAttribute('aria-label'), origin.getAttribute('href')])
       .toEqual(['打开来源页面', '打开来源页面', 'https://example.invalid/post/2']);
     expect([...host.querySelectorAll('[data-follow-resources] a')].map((link) => link.textContent))
       .toEqual(['Gofile', 'MEGA', 'files.example.org']);
     const download = host.querySelector('[data-follow-download]')!;
+    expect(download.closest('[data-follow-detail-actions]')).not.toBeNull();
     expect(download.hasAttribute('download')).toBe(true);
     expect(download.getAttribute('href')).toBe('/follow-stream?id=2&download=1');
     expect(host.querySelector('[data-follow-detail-identity] [data-id-name]')?.textContent).toBe('作者');
@@ -157,7 +273,7 @@ describe('侧栏', () => {
     const { host } = await show(data(item(5, { title: '', media_items: [
       { index: 0, media_kind: 'video', name: 'a.mp4', resource_group: 'g1' }, { ...image(1), resource_group: 'g1' },
     ] })));
-    expect(host.querySelector('[data-follow-detail-name]')?.textContent).toBe('未命名内容');
+    expect(host.querySelector('[data-follow-detail] [data-detail-title]')?.textContent).toBe('未命名内容');
     expect(host.querySelector('[data-follow-queue]')?.textContent).toContain('未命名内容 · 2 个媒体');
   });
 
@@ -183,7 +299,7 @@ describe('侧栏', () => {
 
   it('媒体没取回来的原因画在侧栏里', async () => {
     const { host } = await show(data(item(3, { playable: false, media_kind: 'external', media_error: '附件要登录' })));
-    expect(host.querySelector('[data-follow-media-issue]:not([hidden])')?.textContent).toBe('媒体未取得：附件要登录');
+    expect(host.querySelector('[data-follow-media-issue]:not([hidden])')?.textContent).toBe('媒体加载失败：附件要登录');
   });
 });
 
@@ -232,8 +348,9 @@ describe('写操作', () => {
     const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.startsWith('/api/wants?follow=')) return { ok: true, status: 200, json: async () => ({ want }) };
       const body = JSON.parse(String(init?.body || '{}'));
+      const previous = want ? [want] : [];
       want = body.action === 'add' ? { id: 31 } : null;
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return { ok: true, status: 200, json: async () => body.action === 'add' ? { created: true, want } : { previous } };
     });
     vi.stubGlobal('fetch', fetcher);
     const { host, actions: given } = await show(data(item(7)));
@@ -342,6 +459,24 @@ describe('文案与排序', () => {
     const { host: disabled } = await show(data(item(43)), { relatedLimit: 0 });
     expect(disabled.querySelector('[data-follow-related]')).toBeNull();
     expect(fetcher.mock.calls.some(([url]) => String(url).startsWith('/api/follow?limit='))).toBe(false);
+  });
+
+  it('接着看里的一叠悬停时问壳能不能翻卡，判据和关注列表同一个', async () => {
+    serve();
+    const next = item(52);
+    const stack = { media: 2, copies: 2, kind: 'video', faces: [
+      { thumb_url: '/follow-cover?id=52', face: 0, media_kind: 'video' },
+      { thumb_url: '/follow-cover?id=53', face: 1, media_kind: 'video' },
+    ] };
+    queryClient.setQueryData(followRelatedKey(51, 'videos', 20), {
+      pages: [{ groups: [group(next, { stack })], sources: [], author_aliases: [], counts: {}, facets: {}, offset: 0, has_more: false }],
+      pageParams: [0],
+    });
+    const { host, actions } = await show(data(item(51)), { relatedLimit: 20 });
+    const card = host.querySelector('[data-follow-related] [data-follow-item][data-collection]')!;
+    await act(async () => { card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) });
+    // 停稳一小会儿才起翻（`use-stack-flip.ts` 的起步延时），一掠而过的指针不翻。
+    await vi.waitFor(() => expect(actions.canFlip).toHaveBeenCalled(), { timeout: 2_000 });
   });
 
   it('合集行首：发布串不拿发布时间当版本标签，正文带上作者', () => {

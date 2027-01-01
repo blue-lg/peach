@@ -9,16 +9,24 @@
 import { confirmModal, MEDIA_SOURCE_ICONS } from '@peach/legacy/ui';
 import { fmtSize } from '@peach/legacy/core';
 
-import { Button } from '@/components/base/buttons/button';
+import { Button, ButtonLink } from '@/components/base/buttons/button';
 
 import { errorMessage } from '../../api';
+import { RESOURCE_SYNC_TEXT } from '../../cleanup-tool-skeletons';
 import { useBackgroundJob } from '../background-job';
 import { Fieldset, FieldsetTitle } from '../components/fieldset';
 import { Note } from '../components/note';
+import { QueryErrorNote } from '../components/query-error-note';
+import { ConnectionStatus } from '../components/connection-status';
+import { StatusLabel } from '../components/status-label';
 import { TaskProgress } from '../components/task-progress';
+import { AnimatedNumber } from '../components/animated-number';
+import { activityKind } from '../../activity-kinds';
 import { spriteGlyph } from '../components/sprite-glyph';
-import { PlainStat, plainStatClass } from '../components/stat-card';
+import { SnapshotStat } from '../components/snapshot-stat';
+import { RiDeleteBinLine, RiEyeOffLine, RiFolderLine, RiDatabase2Line } from '@remixicon/react';
 import { queryClient } from '../query';
+import type { WriterAccess } from '../router/shell-actions';
 import { SourceMark } from '../settings/section';
 import { busyProps } from '../settings/use-action';
 import { TRASH_KEY } from './data-cleanup';
@@ -27,11 +35,13 @@ import {
   purgeCount, RESOURCE_APPLY_KEY, RESOURCE_SCAN_KEY, scanLine, SOURCE_LABELS, sourceMeta, startResourceApply, startResourceScan,
   type ResourceApplyState, type ResourceScanState,
 } from './resource-sync';
+import { jobText } from '../../core/server-text';
+import { t } from '../../i18n';
 
 const COMPARE = spriteGlyph('git-compare');
 const AGAIN = spriteGlyph('rotate-cw');
-const DISCONNECTED = '暂时无法读取进度，正在重新连接…';
-const APPLY_LABEL = '清理失效条目';
+const APPLY_LABEL = t('cleanup:resourceSync.cleanUpDead');
+const STATUS_NOTE = 'px-6 py-3';
 
 /* 结果读数两行各自按卡数等分：来源几个都不折出半行。窄了照顶上那排读数折两列、一列。 */
 const RESULT_ROW = 'inline-grid w-full grid-flow-col auto-cols-fr gap-4 max-plain-stat-pair:grid-flow-row'
@@ -45,39 +55,38 @@ function ScanResult({ scan, partial = false }: { scan: ResourceScanState; partia
   return (
     <>
       <div className={RESULT_ROW}>
-        {(scan.sources ?? []).map((source) => (
-          <article key={source.location} className={plainStatClass()}>
-            <PlainStat label={SOURCE_LABELS[source.location] || '媒体来源'}
-              mark={<SourceMark mark={MEDIA_SOURCE_ICONS[source.location] ?? 'database'} />}
-              aside={<span className={source.online ? 'text-notification-success-foreground' : 'text-text-error-primary'}>
-                {source.online ? '可访问' : '离线，已跳过'}
-              </span>}
-              figure={source.online ? `${count(source.missing)} 项` : '—'}
-              meta={sourceMeta(source)} wrapMeta />
-          </article>
-        ))}
+        {(scan.sources ?? []).map((source) => {
+          const statusKey = source.online ? 'cleanup:resourceSync.online' : 'cleanup:resourceSync.offline';
+          return (
+            <SnapshotStat key={source.location} label={SOURCE_LABELS[source.location] || t('cleanup:resourceSync.storageFallback')}
+              icon={() => <SourceMark mark={MEDIA_SOURCE_ICONS[source.location] ?? 'database'} />}
+              figure={source.online ? t('cleanup:resourceSync.missingCount', { count: Number(source.missing || 0) }) : '—'}
+              meta={source.online ? sourceMeta(source) : t('cleanup:resourceSync.skipped', { summary: sourceMeta(source) })}>
+              <div className="absolute end-4 top-4">
+                <ConnectionStatus online={source.online}>
+                  <span data-copy-key={statusKey.replace(':', '.')}>{t(statusKey)}</span>
+                </ConnectionStatus>
+              </div>
+              {source.online && source.unreadable > 0 && <div data-snapshot-status="">
+                <StatusLabel tone="warning">{count(source.unreadable)} {t('cleanup:resourceSync.unreadableDirs')}</StatusLabel>
+              </div>}
+            </SnapshotStat>
+          );
+        })}
       </div>
       {!partial && <div className={RESULT_ROW}>
-        <article className={plainStatClass()}>
-          <PlainStat label="待永久删除" figure={`${count(purgeCount(scan))} 项`} meta="文件已不在盘上，含回收站" />
-        </article>
-        <article className={plainStatClass()}>
-          <PlainStat label="将标为已消失" figure={`${count(scan.vanish)} 项`} meta="带个人记录，记录留着" />
-        </article>
-        <article className={plainStatClass()}>
-          <PlainStat label="空文件夹" figure={`${count(scan.empty)} 个`} meta="保留来源根目录" />
-        </article>
-        <article className={plainStatClass()}>
-          <PlainStat label="可清理的缓存" figure={`${count(cache.files)} 个`}
+        <SnapshotStat icon={RiDeleteBinLine} accent={0} label={t('cleanup:resourceSync.toPurge')} figure={t('cleanup:resourceSync.purgeCount', { count: Number(purgeCount(scan) || 0) })} meta={t('cleanup:resourceSync.purgeHint')} />
+        <SnapshotStat icon={RiEyeOffLine} accent={1} label={t('cleanup:resourceSync.toVanish')} figure={t('cleanup:resourceSync.vanishCount', { count: Number(scan.vanish || 0) })} meta={t('cleanup:resourceSync.vanishHint')} />
+        <SnapshotStat icon={RiFolderLine} accent={2} label={t('cleanup:resourceSync.emptyDirs')} figure={t('cleanup:resourceSync.emptyDirCount', { count: Number(scan.empty || 0) })} meta={t('cleanup:resourceSync.emptyDirsHint')} />
+        <SnapshotStat icon={RiDatabase2Line} accent={3} label={t('cleanup:resourceSync.cache')} figure={t('cleanup:resourceSync.cacheCount', { count: Number(cache.files || 0) })}
             meta={cache.files ? fmtSize(cache.bytes) : ''} />
-        </article>
       </div>}
     </>
   );
 }
 
 export function ResourceSyncCard(
-  { toast }: { toast(message: string, options?: { warning?: boolean }): void },
+  { toast, writeAccess }: { toast(message: string, options?: { warning?: boolean }): void; writeAccess?: WriterAccess },
 ) {
   const apply = useBackgroundJob<ResourceApplyState, string>({
     queryKey: RESOURCE_APPLY_KEY,
@@ -90,8 +99,8 @@ export function ResourceSyncCard(
       if (out.status !== 'complete') return;
       /* 没删的几样是这一轮留下的，能删的已经删了：报警告档、写完成与没处理的数目，不说失败。 */
       const { done, left } = applyLeftovers(out);
-      if (left) toast(`已完成 ${count(done)} 项，${count(left)} 项没有处理`, { warning: true });
-      else toast('已清理失效条目');
+      if (left) toast(t('cleanup:resourceSync.applyLeftovers', { done: count(done), count: Number(left || 0) }), { warning: true });
+      else toast(t('cleanup:resourceSync.cleaned'));
     },
   });
   const scan = useBackgroundJob<ResourceScanState>({
@@ -102,14 +111,17 @@ export function ResourceSyncCard(
     onStarted: () => apply.dismiss(),
   });
 
-  const state = scan.job;
+  const state = scan.start.isPending ? undefined : scan.job;
   const scanning = scan.running || scan.start.isPending;
   const cleaning = apply.running || apply.start.isPending;
+  const actionsReady = !!scan.job && !!apply.job;
+  const canApply = actionsReady && writeAccess?.readOnly === false;
   const scanned = state?.status === 'complete' || state?.status === 'failed';
-  const label = scanning ? '扫描中' : scanned ? '重新扫描' : '检查文件';
+  const label = scanning ? t('cleanup:resourceSync.scanning') : scanned ? t('cleanup:resourceSync.scanAgain') : t('cleanup:resourceSync.checkFiles');
 
   /* 执行那一步只认这次检查的候选，逐条复核后再删；删了就没有撤销。 */
   const runApply = (payload: ResourceScanState) => void confirmModal({
+    holdToConfirm: true,
     title: APPLY_LABEL,
     body: applyConfirmText(payload),
     confirmLabel: APPLY_LABEL,
@@ -117,11 +129,11 @@ export function ResourceSyncCard(
     onConfirm: () => apply.start.mutateAsync(payload.scan_id || ''),
   });
 
-  const done = apply.outcome;
+  const done = scan.start.isPending || scan.start.isError ? null : apply.outcome;
   const receipt = (out: ResourceApplyState) => {
     const partial = applyLeftovers(out).left > 0;
     return (
-      <Note tone={partial ? 'warning' : 'success'} title={partial ? '部分完成' : '清理结果'}>
+      <Note tone={partial ? 'warning' : 'success'} title={partial ? t('cleanup:shared.partiallyCompleted') : t('cleanup:resourceSync.cleanupResult')}>
         {applyText(out, fmtSize)}
       </Note>
     );
@@ -129,65 +141,80 @@ export function ResourceSyncCard(
   let progress = null;
   let result = null;
   if (done?.status === 'failed') {
-    result = <Note tone="error" title="资源清理未完成">{done.error || '请查看任务记录，核对已处理的文件。'}</Note>;
+    result = <Note tone="error" title={t('cleanup:resourceSync.cleanupIncomplete')} action={
+      <ButtonLink href="/tasks" size="small" variant="secondary">
+        <span data-copy-key="shell.routeTitle.tasks">{t('shell:routeTitle.tasks')}</span>
+      </ButtonLink>
+    }>{jobText(done, 'error') || t('cleanup:shared.checkTaskLogFiles')}</Note>;
   } else if (done) {
     result = receipt(done);
   } else if (apply.running) {
-    progress = <TaskProgress embedded label={apply.job?.message || '正在复核并清理失效条目…'} />;
+    progress = <TaskProgress embedded kind={activityKind('resource-apply')} label={jobText(apply.job) || t('cleanup:resourceSync.applying')} />;
   } else if (scan.start.isError) {
-    result = <Note tone="error" title="扫描失败">{errorMessage(scan.start.error)}</Note>;
+    result = <Note tone="error" title={t('cleanup:resourceSync.scanFailed')}>{errorMessage(scan.start.error)}</Note>;
   } else if (scan.query.isError && state) {
-    result = <Note tone="neutral" title="任务状态">{DISCONNECTED}</Note>;
+    result = <QueryErrorNote titleKey="cleanup:resourceSync.scanStatusUnavailable" query={scan.query} className={STATUS_NOTE} />;
   } else if (state?.status === 'running') {
     const line = scanLine(state);
     progress = (
-      <TaskProgress embedded label={line} value={state.completed_sources} total={state.total_sources} />
+      <TaskProgress embedded kind={activityKind('resource-scan')} label={line}
+        labelContent={state.total_sources ? <AnimatedNumber value={line} /> : line}
+        value={state.completed_sources} total={state.total_sources} />
     );
     if (state.sources?.length) result = <ScanResult scan={state} partial />;
   } else if (state?.status === 'failed') {
     result = <>
       {state.sources?.length ? <ScanResult scan={state} partial /> : null}
-      <Note tone="error" title="扫描失败">{state.error || '后台扫描失败'}</Note>
+      <Note tone="error" title={t('cleanup:resourceSync.scanFailed')}>{jobText(state, 'error') || t('cleanup:resourceSync.backgroundScanFailed')}</Note>
     </>;
   } else if (state?.status === 'complete' && state.applied) {
     result = apply.job?.status === 'complete'
       ? receipt(apply.job)
-      : <Note tone="neutral" title="清理结果">这次检查的结果已经清理，重新扫描可再核对。</Note>;
+      : <Note tone="neutral" title={t('cleanup:resourceSync.cleanupResult')}>{t('cleanup:resourceSync.alreadyCleaned')}</Note>;
   } else if (state?.status === 'complete') {
     const changes = hasChanges(state);
     result = (
       <>
         <ScanResult scan={state} />
-        {changes ? <Note tone="neutral" title="清理内容">{applyPlanText(state)}</Note> : null}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {changes
-            ? <Button variant="danger" {...busyProps(cleaning)} onClick={() => runApply(state)}>
-                {cleaning ? '正在复核并清理…' : APPLY_LABEL}
+        {changes
+          ? <Note tone="neutral" title={t('cleanup:resourceSync.toClean')} action={
+              <Button variant="secondary" disabled={!canApply} {...busyProps(cleaning)} onClick={() => { if (canApply) runApply(state) }}>
+                {cleaning ? t('cleanup:resourceSync.applyingButton') : APPLY_LABEL}
               </Button>
-            : <p className="mr-auto text-body-regular text-notification-success-foreground">
-                已检查可访问的来源，没有待清理的记录、空文件夹或缓存。
-              </p>}
-        </div>
+            }>{applyPlanText(state)}</Note>
+          : <p className="mr-auto text-body-regular text-notification-success-foreground">
+              {t('cleanup:resourceSync.nothingToClean')}
+            </p>}
       </>
     );
   }
   if (apply.start.isError && !done) {
-    result = <>{result}<Note tone="error" title="清理失败">{errorMessage(apply.start.error)}</Note></>;
+    result = <>{result}<Note tone="error" title={t('cleanup:resourceSync.cleanupFailed')}>{errorMessage(apply.start.error)}</Note></>;
   }
 
   return (
     <section id="resource-sync" aria-labelledby="resource-sync-title" className="flex scroll-mt-20 flex-col gap-4">
+      {writeAccess?.readOnly ? <Note tone="warning" action={writeAccess.writerUrl
+        ? <ButtonLink variant="secondary" size="small" href={writeAccess.writerUrl}><span data-copy-key="cleanup.resourceSync.goToPrimary">{t('cleanup:resourceSync.goToPrimary')}</span></ButtonLink>
+        : undefined}>{writeAccess.readOnlyMessage}</Note> : null}
       <Fieldset layout="split" labelledBy="resource-sync-title" footer={
-        <Button data-resource-scan leadingIcon={scanned && !scanning ? AGAIN : COMPARE} {...busyProps(scanning)}
-          onClick={() => { if (!scanning) scan.start.mutate() }}>{label}</Button>
+        <Button data-resource-scan leadingIcon={scanned && !scanning ? AGAIN : COMPARE} disabled={!actionsReady} {...busyProps(scanning)}
+          onClick={() => { if (actionsReady && !scanning) scan.start.mutate() }}>{label}</Button>
       }>
-        <FieldsetTitle id="resource-sync-title" gap="small">资源同步</FieldsetTitle>
-        <p className="max-w-190 text-body-2-regular leading-5 text-text-secondary">
-          按馆藏记录逐条查找本地磁盘与网盘上的文件，列出文件已不存在的记录、空文件夹，以及不再被引用的缓存。
+        <FieldsetTitle id="resource-sync-title" gap="small">{t('cleanup:tools.resourceSync')}</FieldsetTitle>
+        <p className="max-w-190 text-body-2-regular text-text-secondary">
+          {RESOURCE_SYNC_TEXT}
         </p>
-        <div aria-live="polite" className="mt-4 empty:hidden">{progress}</div>
+        <div aria-live="polite" className="mt-4 flex flex-col gap-2 empty:hidden">
+          {scan.query.isPending || apply.query.isPending ? <div role="status" aria-label={t('cleanup:resourceSync.statusLoading')} data-skeleton="" className="skeleton-sheen h-6 rounded-md" /> : null}
+          {progress}
+        </div>
       </Fieldset>
-      <div aria-live="polite" className="flex flex-col gap-4 empty:hidden">{result}</div>
+      <div aria-live="polite" className="flex flex-col gap-4 empty:hidden">
+        {!scan.job && scan.query.isError ? <QueryErrorNote titleKey="cleanup:resourceSync.scanStatusUnavailable" query={scan.query} className={STATUS_NOTE} /> : null}
+        {apply.query.isError ? <QueryErrorNote titleKey="cleanup:resourceSync.applyStatusUnavailable" query={apply.query} className={STATUS_NOTE} /> : null}
+        {result}
+      </div>
     </section>
   );
 }

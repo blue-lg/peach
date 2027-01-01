@@ -1,6 +1,14 @@
 /* 卡片网格的等待与失败：壳铺的骨架怎么退场，取数失败留下什么。馆藏卡片网格与垃圾文件队列共用。 */
-import { useEffect, useLayoutEffect, useRef, useState, type AnimationEvent, type MouseEvent } from 'react';
-import { fitSkeleton, noteHtml } from '@peach/legacy/ui';
+import { useEffect, useLayoutEffect, useRef, useState, type AnimationEvent } from 'react';
+import { Button } from '@/components/base/buttons/button';
+import { fitSkeleton } from '@peach/legacy/ui';
+import { requestErrorMessage } from '@peach/legacy/core';
+import { t } from '../../i18n';
+import { Note } from './note';
+
+/** 续页哨兵提前多远开始取下一段：一屏高（隐式根的百分比按视口算）。目录接一页是一次 150–250ms
+ *  的请求加几百毫秒的渲染，只提前几百像素时，连续往下滚每一页都要在底部干等。 */
+export const LOAD_MORE_MARGIN = '100% 0px';
 
 /** 骨架与它的退场。骨架那一层在数据到了之后原地变成淡出层：同一个元素、同一段 HTML，
  *  React 不重写它，`fitSkeleton` 补齐的那几张卡也还在。骨架还没到显示门槛（`fitSkeleton`
@@ -34,13 +42,13 @@ export function useSkeletonReveal(pending: boolean, skeletonHtml: () => string) 
   return { layer, fading: phase === 'fade' };
 }
 
-/** 失败留在原位，给一颗重试。Note 由遗留层 `noteHtml` 拼，和壳里别处的失败提示是同一份。 */
+/** 失败留在原位，给一颗重试。原因按取数入口的同一套口径翻成人话（`requestErrorMessage`）。 */
 export function RetryNote({ message, onRetry }: { message: string; onRetry: () => void }) {
-  const click = (event: MouseEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest('[data-note-action]')) onRetry();
-  };
   return (
-    <div data-media-error="" onClick={click}
-      dangerouslySetInnerHTML={{ __html: noteHtml(message, { variant: 'error', actionLabel: '重试' }) }} />
+    <div data-media-error="">
+      <Note tone="error" action={<Button size="small" onClick={onRetry}>
+        <span data-copy-key="shell.shared.retryNow">{t('shell:shared.retryNow')}</span>
+      </Button>}>{requestErrorMessage(message)}</Note>
+    </div>
   );
 }

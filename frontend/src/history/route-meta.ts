@@ -14,7 +14,10 @@
  * 解码过的路径，名字里的斜杠吃掉剩下全部段，空尾段不算）。 */
 import { overlayMatch } from './overlay';
 import { entityLinkName } from '../core/entity-links';
-import { PREFERENCE_SECTIONS, CONFIGURATION_SECTIONS } from './settings-route';
+import { entityDisplayName } from '../core/entity-names';
+import { t } from '../i18n';
+import { CLEANUP_CRUMB_PAGES, type CleanupToolPath } from '../cleanup-tools';
+import { PREFERENCE_SECTIONS, CONFIGURATION_SECTIONS, REPAIR_CENTER_PATH } from './settings-route';
 
 export interface RouteMeta {
   readonly title?: string;
@@ -24,52 +27,61 @@ export interface RouteMeta {
   readonly reload?: 'reopen';
 }
 
-export const ROUTE_META: Readonly<Record<string, RouteMeta>> = {
-  '/settings': { title: '设置', refresh: 'skip' },
+const ROUTE_ENTRIES = {
+  '/settings': { title: t('shell:routeTitle.preferences'), refresh: 'skip' },
   ...Object.fromEntries(Object.entries(PREFERENCE_SECTIONS).map(([key, title]) => [`/settings/${key}`, { title, refresh: 'skip' }])),
   ...Object.fromEntries(Object.entries(CONFIGURATION_SECTIONS).map(([key, title]) => [`/settings/${key}`, { title, section: 'configuration', refresh: 'reopen' }])),
+  [REPAIR_CENTER_PATH]: { title: t('shell:routeTitle.repair'), section: 'configuration', refresh: 'reopen' },
   '/jav': { nav: 'jav', title: 'JAV', refresh: 'reopen' },
-  '/stats': { section: 'stats', title: '统计' },
-  '/taste': { section: 'taste', title: '口味', refresh: 'reopen' },
-  '/review': { section: 'review', title: '人工复核', refresh: 'reopen' },
-  '/data-cleanup': { section: 'cleanup', title: '数据管理' },
-  '/duplicates': { section: 'cleanup', title: '重复文件', refresh: 'reopen' },
-  '/quality-goals': { section: 'quality', title: '高清版', refresh: 'reopen' },
-  '/sources': { section: 'cleanup', title: '来源和凭证', refresh: 'reopen' },
-  '/subscriptions': { section: 'follow', title: '关注管理', refresh: 'skip' },
-  '/settings/library': { section: 'configuration', title: 'Peach 配置', refresh: 'reopen' },
-  '/tasks': { section: 'activity', title: '任务中心', refresh: 'reopen' },
+  '/ai': { nav: 'ai', title: t('catalog:libraryAssistant.title'), refresh: 'reopen' },
+  '/stats': { section: 'stats', title: t('shell:routeTitle.stats') },
+  '/taste': { section: 'taste', title: t('shell:routeTitle.taste'), refresh: 'reopen' },
+  '/review': { section: 'review', title: t('shell:routeTitle.review'), refresh: 'reopen' },
+  '/data-cleanup': { section: 'cleanup', title: t('shell:routeTitle.libraryTools') },
+  ...Object.fromEntries(Object.entries(CLEANUP_CRUMB_PAGES).map(([path, title]) => [path, { section: 'cleanup', title, refresh: 'reopen' }])),
+  '/duplicates': { section: 'cleanup', title: t('shell:routeTitle.duplicates'), refresh: 'reopen' },
+  '/quality-goals': { section: 'quality', title: t('shell:routeTitle.hdUpgrades'), refresh: 'reopen' },
+  '/sources': { section: 'cleanup', title: t('shell:routeTitle.sources'), refresh: 'reopen' },
+  '/subscriptions': { section: 'follow', title: t('shell:routeTitle.subscriptions'), refresh: 'skip' },
+  '/settings/library': { section: 'configuration', title: t('shell:routeTitle.settings'), refresh: 'reopen' },
+  '/tasks': { section: 'activity', title: t('shell:routeTitle.tasks'), refresh: 'reopen' },
   // 旧直达地址，改写到数据管理页的锚点，没有自己的管理身份。
-  '/resource-sync': { title: '数据管理' },
-  '/performers': { nav: 'performers', title: '艺人', reload: 'reopen' },
-  '/creators': { title: '卖家', reload: 'reopen' },
-  '/studios': { nav: 'studios', title: '厂牌', reload: 'reopen' },
-  '/agencies': { title: '事务所', reload: 'reopen' },
-  '/tags': { nav: 'tags', title: '标签', reload: 'reopen' },
+  '/resource-sync': { title: t('shell:routeTitle.libraryTools') },
+  '/performers': { nav: 'performers', title: t('shell:routeTitle.performers'), reload: 'reopen' },
+  '/creators': { title: t('shell:routeTitle.sellers'), reload: 'reopen' },
+  '/studios': { nav: 'studios', title: t('shell:shared.studios'), reload: 'reopen' },
+  '/agencies': { nav: 'agencies', title: t('shell:routeTitle.agencies'), reload: 'reopen' },
+  '/series': { nav: 'series', title: t('shell:shared.series'), reload: 'reopen' },
+  '/tags': { nav: 'tags', title: t('shell:routeTitle.tags'), reload: 'reopen' },
   '/performers/*': { reload: 'reopen' },
   '/studios/*': { reload: 'reopen' },
   '/creators/*': { reload: 'reopen' },
   '/series/*': { reload: 'reopen' },
   '/agencies/*': { reload: 'reopen' },
   '/tags/*': { reload: 'reopen' },
-  '/playlists': { nav: 'playlists', title: '播放列表', refresh: 'reopen' },
+  '/playlists': { nav: 'playlists', title: t('shell:routeTitle.playlists'), refresh: 'reopen' },
   // 关注页重画要联网取一遍卡面，「换一批」只由页面自己的按钮触发。
-  '/follow': { nav: 'follow', title: '关注', refresh: 'skip' },
-  // 目录：首页与回收站没有自己的标签，三个筛选态与垃圾文件的侧栏键与标签同 `STATE_ROUTES`、`STATE_LABELS`。
+  '/follow': { nav: 'follow', title: t('shell:routeTitle.following'), refresh: 'skip' },
+  // 目录：首页的标签按栏目取（`homeRouteLabel`），三个筛选态与垃圾文件的侧栏键与标签同 `STATE_ROUTES`、`STATE_LABELS`。
   '/': {},
-  '/unseen': { nav: 'fresh', title: '没看过' },
-  '/watch-later': { nav: 'later', title: '稍后看' },
-  '/flagged': { nav: 'flagged', title: '已标记' },
-  '/junk-files': { nav: 'ads', title: '垃圾文件' },
-  '/trash': { section: 'trash' },
+  '/unseen': { nav: 'fresh', title: t('shell:catalogView.unwatched') },
+  '/watch-later': { nav: 'later', title: t('shell:catalogView.watchLater') },
+  '/flagged': { nav: 'flagged', title: t('shell:catalogView.flagged') },
+  '/junk-files': { nav: 'ads', title: t('shell:catalogView.junkFiles') },
+  '/trash': { section: 'trash', title: t('navigation:manage.trash') },
   // 覆盖：详情、四种队列与关注详情。分卷与版本队列没有自己的标签。
-  '/assets/:id': { title: '媒体记录' },
-  '/works/:code': { nav: 'jav', title: 'JAV 作品' },
-  '/posts/:id': { title: '关注' },
+  '/assets/:id': { title: t('shell:routeTitle.mediaDetails') },
+  '/works/:code': { nav: 'jav', title: t('shell:routeTitle.javVideo') },
+  '/posts/:id': { title: t('shell:routeTitle.following') },
   // 沉浸模式进页面组，不算覆盖。
-  '/immerse': { nav: 'immerse', title: '沉浸模式' },
-  '/wall': { nav: 'wall', title: '播放墙' },
-};
+  '/immerse': { nav: 'immerse', title: t('shell:routeTitle.immersive') },
+  '/wall': { nav: 'wall', title: t('shell:routeTitle.videoWall') },
+} satisfies Readonly<Record<string, RouteMeta>>;
+
+export type RegisteredRoutePath = keyof typeof ROUTE_ENTRIES
+  | `/settings/${keyof typeof PREFERENCE_SECTIONS | keyof typeof CONFIGURATION_SECTIONS}`
+  | CleanupToolPath;
+export const ROUTE_META: Readonly<Record<string, RouteMeta>> = ROUTE_ENTRIES;
 
 /** 这条路径登记的元数据；没登记是 `null`。 */
 export function routeMetaOf(path: string): RouteMeta | null {
@@ -82,5 +94,5 @@ export function routeMetaOf(path: string): RouteMeta | null {
   const pattern = `/${segment}/*`;
   const kinds: Record<string, string> = { performers: 'performer', studios: 'studio', creators: 'creator', agencies: 'agency', series: 'series', tags: 'tag' };
   const name = /^\d+$/.test(rest.join('/')) ? entityLinkName(kinds[segment] || '', Number(rest[0])) : rest.join('/');
-  return Object.hasOwn(ROUTE_META, pattern) ? { ...ROUTE_META[pattern], title: name || '资料' } : null;
+  return Object.hasOwn(ROUTE_META, pattern) ? { ...ROUTE_META[pattern], title: name ? entityDisplayName(kinds[segment] || '', name) : t('shell:routeTitle.profileFallback') } : null;
 }

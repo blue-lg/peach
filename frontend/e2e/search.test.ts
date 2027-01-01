@@ -7,7 +7,7 @@ import { after, before, describe, it } from 'node:test';
 
 import type { Browser, Page } from 'playwright-core';
 
-import { launch, VIEWPORTS } from './harness.ts';
+import { launch, unmanagedScrollers, VIEWPORTS, withPageDiagnostics } from './harness.ts';
 import { openItemPage, type ItemVisit } from './item-fixture.ts';
 
 const DESKTOP = VIEWPORTS.find((viewport) => !viewport.mobile)!;
@@ -75,15 +75,90 @@ async function typeQuery(opened: Search, text = SUGGEST.q) {
   const { page } = opened;
   await page.locator('#q').click();
   await page.keyboard.type(text);
-  await page.locator(`${OPTION}[data-search-value="七海の夏"]`).waitFor({ timeout: 5_000 });
+  await withPageDiagnostics(page, () => `搜索建议（请求 ${opened.suggest.map(url => url.search).join('、')}）`,
+    () => page.locator(`${OPTION}[data-search-value="七海の夏"]`).waitFor({ timeout: 5_000 }));
 }
 
 describe('顶栏搜索', () => {
   let browser: Browser;
   before(async () => { browser = await launch(); });
   after(async () => { await browser?.close(); });
+  it('等待失败保留原异常以及输入、焦点和菜单现场，成功时返回原结果', async () => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.setContent('<input id="q" value="取证词"><div id="searchMenu">测试建议</div>');
+      await page.locator('#q').focus();
+      const failure = new Error('原始等待失败');
+      await assert.rejects(withPageDiagnostics(page, '诊断夹具', async () => { throw failure }), error => {
+        assert.equal((error as Error).cause, failure);
+        assert.match((error as Error).message, /原始等待失败/);
+        assert.match((error as Error).message, /取证词/);
+        assert.match((error as Error).message, /测试建议/);
+        assert.match((error as Error).message, /focus/);
+        return true;
+      });
+      assert.equal(await withPageDiagnostics(page, '成功夹具', async () => 42), 42);
+    } finally { await context.close(); }
+  });
 
   for (const viewport of VIEWPORTS) {
+    it(`${viewport.name} 搜索长列表使用覆盖式滑块并可拖动，关闭重开保留一套轨道`, async () => {
+      const opened = await openSearch(browser, { viewport, limit: 30,
+        history: Array.from({ length: 30 }, (_, index) => `搜索记录 ${index + 1}`) });
+      const { page } = opened;
+      try {
+        if (viewport.mobile) await page.locator('#searchBtn').click();
+        await page.locator('#q').click();
+        await page.waitForFunction(() => {
+          const menu = document.querySelector<HTMLElement>('#searchMenu')!;
+          return menu.dataset.overlayScrollbar === 'true'
+            && menu.querySelectorAll('[data-remove-history]').length === 30
+            && !menu.querySelector('[data-search-placeholder],[aria-busy="true"]')
+            && menu.scrollHeight - menu.clientHeight > 100;
+        });
+        const track = page.locator(`${MENU} > [data-overlay-track="y"]`);
+        await track.waitFor({ state: 'visible' });
+        assert.equal(await page.locator(MENU).evaluate(node => getComputedStyle(node).scrollbarWidth), 'none');
+        const start = (await track.boundingBox())!;
+        await page.locator(MENU).evaluate(node => { node.scrollTop = 100 });
+        await page.waitForFunction(() => {
+          const menu = document.querySelector<HTMLElement>('#searchMenu')!;
+          const track = menu.querySelector<HTMLElement>(':scope > .ov-y')!;
+          return Math.abs(menu.scrollTop - 100) <= 1 && !!track.style.transform
+            && Math.abs(new DOMMatrixReadOnly(track.style.transform).m42 - menu.scrollTop) <= 1;
+        });
+        const moved = (await track.boundingBox())!;
+        assert.ok(Math.abs(start.y - moved.y) <= 1, '轨道应保持在下拉框可视边缘');
+        const thumb = (await track.locator('.ovthumb').boundingBox())!;
+        await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2 + 40, { steps: 5 });
+        await page.mouse.up();
+        assert.ok(await page.locator(MENU).evaluate(node => node.scrollTop > 100));
+        const beforeWheel = await page.locator(MENU).evaluate(node => node.scrollTop);
+        const menuBox = (await page.locator(MENU).boundingBox())!;
+        await page.mouse.move(menuBox.x + menuBox.width / 2, menuBox.y + menuBox.height / 2);
+        await page.mouse.wheel(0, 140);
+        await page.waitForFunction(previous => document.querySelector('#searchMenu')!.scrollTop > previous, beforeWheel);
+        await page.keyboard.press('Escape');
+        await page.locator(MENU).waitFor({ state: 'hidden' });
+        await page.locator('#q').click();
+        await track.waitFor({ state: 'visible' });
+        assert.equal(await track.count(), 1);
+        assert.deepEqual(await unmanagedScrollers(page), []);
+        assert.deepEqual(opened.problems, []);
+      } catch (error) {
+        const state = await page.locator(MENU).evaluate(menu => ({
+          history: menu.querySelectorAll('[data-remove-history]').length,
+          pending: menu.querySelectorAll('[data-search-placeholder],[aria-busy="true"]').length,
+          scrollTop: menu.scrollTop, range: menu.scrollHeight - menu.clientHeight,
+          transform: menu.querySelector<HTMLElement>(':scope > .ov-y')?.style.transform,
+        })).catch(() => '未取得');
+        throw new Error(`${String(error)}；搜索滚动状态：${JSON.stringify(state)}`, { cause: error });
+      } finally { await opened.close(); }
+    });
+
     it(`${viewport.name} 收起输入法保留搜索建议，焦点移出搜索区或点击页面关闭`, { timeout: 60_000 }, async () => {
       const opened = await openSearch(browser, { viewport, history: ['最近搜索'] });
       try {
@@ -111,25 +186,31 @@ describe('顶栏搜索', () => {
       const opened = await openSearch(browser, { viewport, history: ['最近搜索'] });
       try {
         const { page } = opened;
-        await page.route(/\/api\/jav\/discoveries\?/, route => route.fulfill({ json: { items: [
-          { id: 11, asset_id: 11, code: 'ABW-101', title: 'JAV 作品', is_jav: true, has_cover: true,
-            performer_refs: [{ id: 90001, name: '七海ひな', has_image: true }] },
-        ] } }));
-        await page.route(/\/api\/follow\?/, route => route.fulfill({ json: {
-          sources: [{ id: 1, author_key: 'name:作者', label: '作者', ref: '作者', provider: 'pixiv', official_avatar_url: '/poster?id=11' }],
-          groups: [{ primary: { id: 901, source_id: 1, title: '关注作品', thumb_url: '/poster?id=11', media_kind: 'video', status: 'saved' },
-            variants: [{ id: 902, source_id: 1, title: '图片作品', thumb_url: '/poster?id=12', media_kind: 'image', status: 'seen',
-              media_items: [{ index: 2, media_kind: 'image', thumb_url: '/poster?id=13' }] }], duplicates: [] }],
-        } }));
-        await page.route(/\/api\/follow\/authors\?/, route => route.fulfill({ json: {
-          items: [{ k: '作者', key: 'name:作者', entity_id: 90002 }],
-        } }));
-        await page.route(/\/api\/feeds\/discoveries\?/, route => route.fulfill({ json: { items: [
-          { id: 91, code: 'ABW-102', title: '订阅新作', has_cover: true },
-        ] } }));
+        // 推荐栏一个请求取齐：作品那份用演示库的真结果，其余几份换成能覆盖每一组的夹具。
+        await page.route(/\/api\/search\/recommendations/, async route => {
+          const bundle = await (await route.fetch()).json();
+          await route.fulfill({ json: { ...bundle,
+            jav: { items: [{ id: 11, asset_id: 11, code: 'ABW-101', title: 'JAV 作品', is_jav: true, has_cover: true,
+              performer_refs: [{ id: 90001, name: '七海ひな', has_image: true }] }] },
+            follow: {
+              sources: [{ id: 1, author_key: 'name:作者', label: '作者', ref: '作者', provider: 'pixiv', official_avatar_url: '/poster?id=11' }],
+              groups: [{ primary: { id: 901, source_id: 1, title: '关注作品', thumb_url: '/poster?id=11', media_kind: 'video', status: 'saved' },
+                variants: [{ id: 902, source_id: 1, title: '图片作品', thumb_url: '/poster?id=12', media_kind: 'image', status: 'seen',
+                  media_items: [{ index: 2, media_kind: 'image', thumb_url: '/poster?id=13' }] }], duplicates: [] }],
+            },
+            // 作者头像读名册那一行自己的地址（官方优先、归档兜底）。
+            authors: { items: [{ k: '作者', key: 'name:作者', entity_id: 90002, avatar: '/poster?id=11', avatar_fallback: '' }] },
+            feeds: { items: [{ id: 91, code: 'ABW-102', title: '订阅新作', has_cover: true }] },
+          } });
+        });
+        // 推荐在页面空闲时就预取好了，那时夹具还没挂上；挂好之后重开一次页面，预取走夹具。
+        await page.reload({ waitUntil: 'load' });
+        await page.locator(`${MENU} > .peach-react`).waitFor({ state: 'attached', timeout: 15_000 });
         if (viewport.mobile) await page.locator('#searchBtn').click();
         await page.locator('#q').click();
         await page.locator(`${MENU} [data-search-recommendations]`).waitFor();
+        // 推荐没到之前栏里先是按最终版式摆的占位，等占位都换成真行再数。
+        await page.waitForFunction(() => !document.querySelector('#searchMenu [data-search-placeholder]'), undefined, { timeout: 10_000 });
         assert.equal(await page.locator(`${MENU} [data-kind="author"] [data-search-face] img`).count(), 1);
         for (const kind of ['asset', 'jav', 'post', 'photo', 'release']) {
           const cover = page.locator(`${MENU} [data-kind="${kind}"] [data-search-pic] img`).first();
@@ -144,14 +225,14 @@ describe('顶栏搜索', () => {
         assert.ok(overflow.scrollWidth <= overflow.width + 1);
         assert.ok(overflow.right <= overflow.viewport + 1);
         assert.equal(await page.locator(`${MENU} [data-kind="photo"] h3 a`).getAttribute('href'), '/follow?media=images');
-        assert.ok((await page.locator(`${MENU} [data-kind="photo"] img`).getAttribute('src'))?.includes('id=13'));
+        assert.ok((await page.locator(`${MENU} [data-kind="photo"] [data-search-pic] img`).getAttribute('src'))?.includes('id=13'));
         await page.screenshot({ path: `../build/agent-verification/browser/search-recommendations-${viewport.name}.png` });
         const subscription = page.locator(`${MENU} [data-kind="performer"] h3 a`);
         await subscription.focus();
         await page.waitForTimeout(180);
         assert.equal(await page.locator(MENU).isVisible(), true, '菜单内键盘焦点关闭了推荐');
         await subscription.press('Enter');
-        await page.waitForURL('**/subscriptions?tab=feeds');
+        await page.waitForURL('**/subscriptions?tab=add');
         assert.ok(!new URL(page.url()).searchParams.has('q'));
       } finally { await opened.close(); }
     });
@@ -227,10 +308,11 @@ describe('顶栏搜索', () => {
       const { page, posts } = opened;
       await typeQuery(opened);
       assert.deepEqual(await active(page), [], '刚画出来就有选中');
-      for (const [key, want] of [['ArrowDown', '七海ひな'], ['ArrowDown', '七海の夏'], ['ArrowDown', '七海ひな'],
+      for (const [key, want] of [['ArrowUp', '七海の夏'], ['ArrowDown', '七海ひな'], ['ArrowDown', '七海の夏'], ['ArrowDown', '七海ひな'],
         ['ArrowUp', '七海の夏']] as const) {
         await page.keyboard.press(key);
         assert.deepEqual(await active(page), [want], `${key} 之后选中的不对`);
+        assert.equal(await page.locator(`${MENU} [role="status"][aria-atomic="true"]`).textContent(), want);
       }
       assert.equal(await page.locator('#q').inputValue(), SUGGEST.q, '上下键不该改输入框里的字');
       await page.keyboard.press('Enter');
@@ -239,6 +321,26 @@ describe('顶栏搜索', () => {
       assert.equal(await page.locator('#q').inputValue(), '七海の夏');
       assert.deepEqual(posts, [{ query: '七海の夏' }]);
       assert.notEqual(await page.evaluate(() => document.activeElement?.id), 'q', '提交之后焦点还留在输入框里');
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('搜索结果页的标题写搜索词；点侧栏「首页」回到不带词的首页', { timeout: 60_000 }, async () => {
+    const opened = await openSearch(browser);
+    try {
+      const { page } = opened;
+      const title = page.locator('#catalogPageHeading [data-page-title]');
+      await typeQuery(opened);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => new URLSearchParams(location.search).has('q'), undefined, { timeout: 5_000 });
+      const searched = `搜索结果：「${query(page)!}」`;
+      await page.waitForFunction(text => document.querySelector('#catalogPageHeading [data-page-title]')?.textContent === text,
+        searched, { timeout: 5_000 });
+      await page.locator('[data-nav][aria-label="首页"]').first().click();
+      await page.waitForFunction(() => !new URLSearchParams(location.search).has('q'), undefined, { timeout: 5_000 });
+      assert.equal(await title.textContent(), '首页');
+      assert.equal(await page.locator('#q').inputValue(), '', '回到首页后搜索框里还留着词');
     } finally {
       await opened.close();
     }
@@ -298,6 +400,31 @@ describe('顶栏搜索', () => {
       await page.keyboard.press('Enter');
       await page.waitForFunction(() => new URLSearchParams(location.search).get('q') === '七海');
       assert.deepEqual(posts, [{ query: '七海' }]);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('搜索记录删除失败后保留原记录并显示原因', async () => {
+    const opened = await openSearch(browser, { history: ['保留的记录'] });
+    try {
+      const { page } = opened;
+      await page.route(/\/api\/search-history/, route => route.request().method() === 'POST'
+        ? route.fulfill({ status: 409, json: { error: 'read-only' } }) : route.fallback());
+      await page.locator('#q').click();
+      const remove = page.locator(`${MENU} [data-remove-history="保留的记录"]`);
+      await remove.scrollIntoViewIfNeeded();
+      const hit = await remove.evaluate(button => {
+        const box = button.getBoundingClientRect();
+        const row = button.closest('[data-search-option]')!.getBoundingClientRect();
+        const x = row.right - 8, y = box.top + box.height / 2;
+        return { x, y, hitsRemove: button.contains(document.elementFromPoint(x, y)) };
+      });
+      assert.ok(hit.hitsRemove);
+      await page.mouse.click(hit.x, hit.y);
+      const notice = page.locator(MENU).getByRole('alert');
+      await notice.getByText('未能删除搜索记录', { exact: true }).waitFor();
+      assert.equal(await remove.isVisible(), true);
     } finally {
       await opened.close();
     }

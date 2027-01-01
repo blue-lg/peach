@@ -14,7 +14,8 @@
  * 位移与抻长交给 `useViewGlide` 的纵轴版，同筛选条那几排是同一种动法。
  *
  * 标题行 `[data-sidebar-head]` 画成一个没有子节点的空槽：品牌与开合键是壳的节点，由壳挪进来，组件不往这个
- * 槽里画任何东西，重画也就不碰它们。
+ * 槽里画任何东西，重画也就不碰它们。头尾两处另由 `sidebar-chrome.tsx` 画：媒体库切换弹层里的内容
+ * portal 进壳的弹层，底栏 portal 进 `#drawer` 末尾壳建好的 `.board-sidebar-foot`。
  *
  * 分组的开合走共用 Collapse 的 `setCollapseOpen`（同设置页的 `Disclosure`）：原生 `details` 给键盘与
  * 无障碍语义，`open` 不写成受控属性，收起的那段过渡里它才不会被重新画成展开。
@@ -23,25 +24,37 @@
  * `sidebar.css`，不用工具类。 */
 import {
   createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
-  type DragEvent, type MouseEvent, type ReactNode,
+  type CSSProperties, type MouseEvent, type ReactNode,
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 
 import { growCollapse, popBadges, setCollapseOpen } from '@peach/legacy/ui';
 
 import { useViewGlide } from '../components/use-view-glide';
-import { Icon } from '../settings-panel/icon';
+import { Icon, RemixIcon } from '../settings-panel/icon';
 import type {
-  SidebarApi, SidebarChip, SidebarContent, SidebarDot, SidebarFacets, SidebarHost, SidebarProps,
+  SidebarApi, SidebarChip, SidebarColumnContext, SidebarContent, SidebarDot, SidebarFacets, SidebarHost, SidebarProps,
 } from './sidebar-api';
-import { moveSidebarKey, useCommitSidebarOrder } from './sidebar-order';
+import { useCommitNavigationOrder, useCommitSidebarFilterOrder } from './sidebar-order';
+import { useSidebarReorder } from './use-sidebar-reorder';
+import { resetSidebarOrder } from '../../sidebar';
+import { NavigationDropLine, NavigationOrderMenu } from '../components/navigation-order';
+import { t } from '../../i18n';
+import { SidebarWidth } from './sidebar-width';
+import { Duration } from './duration-filter';
+import { openMediaDirectory } from '../catalog-folders/media-directory-navigation';
+import { SIDEBAR_COLUMN_FILTERS, SIDEBAR_FILTER_DEFAULTS, SIDEBAR_FILTER_LABELS, SIDEBAR_FILTER_ORDER_LABELS,
+  type SidebarFilterKey } from '../../sidebar-filters';
+import { readColumnFilters } from '../../column-filters';
+import { useCatalogListPosition } from '../catalog-grid/catalog-list-position';
+import { CatalogColumnFilter, CatalogColumnRangeFilter } from '../catalog-grid/catalog-column-filter';
+import { CountBadge } from '../components/status-label';
+import { LibraryMenu, SidebarFoot } from './sidebar-chrome';
 
 /* 首页那一项的键是空串；空串写进 dataTransfer 等于没写，给它一个占位。 */
 const HOME = '__home__';
 /* 「展开全部」之前每组先露多少条。 */
 const LIMITS = { creator: 26, tag: 30, tech: 16 } as const;
-/* 时长拉条的量程（分钟）：右端拉到头是「不限」。 */
-const DURATION_MAX = 180;
 
 let host: SidebarHost | null = null;
 /* store 里的一份：壳推来的 props 与导航按下态的代次（壳说「重读一遍」时加一，玻璃按新的按下项落位）。
@@ -53,7 +66,6 @@ function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener) };
 }
-
 function notify(): void {
   for (const listener of [...listeners]) listener();
 }
@@ -82,11 +94,15 @@ export function SidebarSurface() {
 
 function Sidebar({ host: at, props: view, epoch }: { host: SidebarHost; props: SidebarProps; epoch: number }) {
   const version = useSyncExternalStore(at.store.subscribe, at.store.version);
+  const chrome = at.chrome?.() ?? null;
   return (
     <>
       <div data-sidebar-head="" />
+      {chrome ? <><SidebarFoot chrome={chrome} /><LibraryMenu chrome={chrome} store={at.store} /></> : null}
+      {at.scroll.parentElement ? <SidebarWidth drawer={at.scroll.parentElement} openDrawer={at.openDrawer} /> : null}
       <Navigation host={at} epoch={epoch} version={version} />
-      {view.content ? <Groups host={at} content={view.content} filters={view.filters} latest={view.latest} /> : null}
+      {view.content ? <Groups key={view.content.kind} host={at} content={view.content}
+        filters={view.filters} latest={view.latest} columns={view.columns} /> : null}
     </>
   );
 }
@@ -94,7 +110,7 @@ function Sidebar({ host: at, props: view, epoch }: { host: SidebarHost; props: S
 /* ── 导航 ── */
 
 function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: number; version: number }) {
-  const commit = useCommitSidebarOrder(at.store);
+  const commit = useCommitNavigationOrder(at.store);
   const order = at.store.value.sidebarOrder;
   const byKey = new Map(at.navCatalog.map((item) => [item[0], item]));
   const items = order.map((key) => byKey.get(key)).filter((item) => item !== undefined);
@@ -102,7 +118,7 @@ function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: nu
   const column = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLSpanElement | null>(null);
   const glideKey = `${epoch}:${version}:${items.map(([key], index) => pressed[index] ? key || HOME : '').join(',')}`;
-  const glide = useViewGlide(pane, column, '[data-nav][aria-pressed="true"]', glideKey, { axis: 'y' });
+  const glide = useViewGlide(pane, column, '[data-nav]:is([aria-current="page"],[aria-pressed="true"])', glideKey, { axis: 'y' });
   const { sync } = glide;
 
   /* 抽屉开合（桌面上宽度在 60 与 260 之间过渡）、滚动层改尺寸、标题行里品牌挪进来，都只重量、
@@ -112,50 +128,48 @@ function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: nu
     const head = scroll.querySelector<HTMLElement>(':scope > [data-sidebar-head]');
     const resize = new ResizeObserver(() => sync());
     [drawer, scroll, head].forEach((node) => { if (node) resize.observe(node) });
-    document.addEventListener('board:sidebar', sync);
-    return () => { resize.disconnect(); document.removeEventListener('board:sidebar', sync) };
+    /* 开合事件在点击回调里同步发出，那一刻整页样式刚因开合类名变脏，当场量就是一次整树重算；
+       挪到下一帧和尺寸观察器一起量。 */
+    let frame = 0;
+    const later = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync() }) };
+    document.addEventListener('board:sidebar', later);
+    return () => { resize.disconnect(); cancelAnimationFrame(frame); document.removeEventListener('board:sidebar', later) };
   }, [at, sync]);
 
-  const [dragging, setDragging] = useState<string | null>(null);
-  const [drop, setDrop] = useState<{ key: string; after: boolean } | null>(null);
-  const clearDrag = () => { setDragging(null); setDrop(null) };
-  const drag = (key: string) => ({
-    draggable: true,
-    onDragStart: (event: DragEvent<HTMLButtonElement>) => {
-      setDragging(key);
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', key || HOME);
-    },
-    onDragOver: (event: DragEvent<HTMLButtonElement>) => {
-      if (dragging === null || dragging === key) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-      const after = event.clientY > event.currentTarget.getBoundingClientRect().top + event.currentTarget.offsetHeight / 2;
-      if (drop?.key !== key || drop.after !== after) setDrop({ key, after });
-    },
-    onDrop: (event: DragEvent<HTMLButtonElement>) => {
-      event.preventDefault();
-      const from = dragging, after = drop?.key === key ? drop.after : false;
-      clearDrag();
-      const next = from === null ? null : moveSidebarKey(order, from, key, after);
-      if (next) commit(next);
-    },
-    onDragEnd: clearDrag,
-  });
+  const reorder = useSidebarReorder(column, order, commit, () => requestAnimationFrame(sync));
 
   const drawer = at.scroll.parentElement;
   return (
     <>
-      <div data-sidebar-nav="" ref={column} onPointerLeave={glide.leave}>
-        {items.map(([key, label, glyph], index) => (
-          <button type="button" key={key || HOME} data-nav={key} aria-pressed={pressed[index]} aria-label={label}
-            data-dragging={dragging === key ? '' : undefined}
-            data-drop={drop?.key === key ? (drop.after ? 'after' : 'before') : undefined}
-            onClick={() => at.navTo(key)} onPointerEnter={glide.hover} {...drag(key)}>
-            {key === '' ? <img data-sidebar-home-logo="" src="/peach-logo.png" alt="" /> : <Icon name={glyph} />}
-            <span>{label}</span>
-          </button>
-        ))}
+      <div data-sidebar-nav="" role="navigation" aria-label={t('navigation:navigationGroups.sidebar')} ref={column} onPointerLeave={glide.leave}
+        data-reordering={reorder.picked ? '' : undefined} onClickCapture={reorder.clickCapture}>
+        {items.map(([key, label, glyph], index) => {
+          const nudge = reorder.nudge(key);
+          const href = at.navHref?.(key);
+          const Item = href ? 'a' : 'button';
+          return (
+          <Item {...(href ? { href, 'aria-current': pressed[index] ? 'page' as const : undefined }
+            : { type: 'button' as const, 'aria-pressed': pressed[index] })} key={key || HOME} data-nav={key} aria-label={label}
+            data-dragging={reorder.picked?.key === key ? '' : undefined}
+            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+            style={{ '--sidebar-picked-top': reorder.picked?.key === key ? `${reorder.picked.offset}px` : undefined,
+              '--sidebar-nudge': `${nudge.distance}px`, '--sidebar-delay': `${nudge.delay}ms` } as CSSProperties}
+            onClick={event => {
+              if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button) return;
+              event.preventDefault(); at.navTo(key);
+            }} onDoubleClick={() => at.navToTop()} onPointerEnter={glide.hover}
+            {...reorder.bindings(key)}>
+            {key === '' ? <img data-sidebar-home-logo="" src="/peach-logo-64.png"
+              srcSet="/peach-logo-64.png 64w, /peach-logo-128.png 128w" sizes="24px" width={24} height={24} alt=""
+              decoding="async" draggable={false} /> : <Icon name={glyph} />}
+            <span data-copy-key={key === 'ai' ? 'catalog.libraryAssistant.title' : undefined}>{label}</span>
+          </Item>
+        )})}
+        {reorder.hint ? <span data-sidebar-drop-line="" aria-hidden="true"
+          style={{ '--sidebar-line-top': `${reorder.linePosition}px` } as CSSProperties}><span /></span> : null}
+        <NavigationOrderMenu order={{ label: t('navigation:navigationGroups.sidebar'), keys: order, defaults: resetSidebarOrder(order), commit }}
+          onPointerEnter={glide.leave} />
+        <span role="status" aria-live="polite" data-sidebar-order-status="">{reorder.announcement}</span>
       </div>
       {drawer ? createPortal(<span data-sidebar-glide="" aria-hidden="true" ref={pane} />, drawer) : null}
     </>
@@ -165,11 +179,13 @@ function Navigation({ host: at, epoch, version }: { host: SidebarHost; epoch: nu
 /* ── 筛选分组 ── */
 
 interface GroupSpec {
-  title: string;
   kind: string;
   body: ReactNode;
   active: boolean;
+  action?: ReactNode;
+  deferBody?: boolean;
 }
+type GroupSpecs = Partial<Record<SidebarFilterKey, GroupSpec | null>>;
 
 const selectedValues = (filters: SidebarProps['filters'], key: string) =>
   String(filters[key] ?? '').split(',').filter(Boolean);
@@ -178,35 +194,83 @@ function countsOf(latest: SidebarFacets | null): Map<string, number> | null {
   if (!latest) return null;
   const counts = new Map<string, number>();
   const rows: [string, SidebarChip[]][] = [['loc', latest.locations], ['orient', latest.orientations],
-    ['region', latest.regions], ['creator', latest.creators], ['tag', latest.tags], ['tag', latest.tech]];
+    ['region', latest.regions], ['year', latest.years || []], ['creator', latest.creators], ['tag', latest.tags], ['tag', latest.tech]];
   for (const [key, chips] of rows) for (const chip of chips) counts.set(`${key}\n${chip.value}`, chip.n ?? 0);
   return counts;
 }
 
-function Groups({ host: at, content, filters, latest }: {
+function Groups({ host: at, content, filters, latest, columns }: {
   host: SidebarHost; content: SidebarContent; filters: SidebarProps['filters']; latest: SidebarFacets | null;
+  columns?: SidebarColumnContext;
 }) {
+  const [position, setPosition] = useCatalogListPosition(columns?.listScope ?? '');
+  const columnRef = useRef<HTMLDivElement>(null);
+  const save = useCommitSidebarFilterOrder(at.store, content.kind);
   const key = content.kind === 'catalog' ? content.key
     : `follow:${content.selected.join(',')}:${content.tags.map((row) => row.value).join(',')}`
       + `:${(content.providers || []).map((row) => row.value).join(',')}:${filters.provider ?? ''}`
       + `:${content.duration ? 1 : 0}:${filters.dur_min ?? ''}:${filters.dur_max ?? ''}`;
-  /* 计数徽标弹不弹由 `popBadges` 按上一次见到的值判断，不按节点是不是新建的判断：每来一份新聚合
-     问一次，换一条筛选时整列计数才不会一起弹。 */
+  /* 每份聚合只淡入比上一次变了的徽标。 */
   useLayoutEffect(() => { if (content.kind === 'catalog') popBadges(at.scroll, 'drawer') }, [at, key, content.kind]);
   const groups = content.kind === 'catalog'
     ? catalogGroups(at, content.facets, filters, latest, key)
     : followGroups(at, content, filters);
-  let index = 0;
-  return groups.map((group) => group && (
-    <Group key={group.title} title={group.title} kind={group.kind} active={group.active} index={index++} epoch={key}>
-      {group.body}
-    </Group>
-  ));
+  const order: readonly string[] = at.store.value.sidebarFilters?.[content.kind] ?? SIDEBAR_FILTER_DEFAULTS[content.kind];
+  if (content.kind === 'catalog' && columns) {
+    const selected = readColumnFilters(position.filters.column_filters);
+    const onChange = (next: Record<string, string>) =>
+      setPosition(current => ({ ...current, filters: next, pagination: { ...current.pagination, pageIndex: 0 } }));
+    for (const column of SIDEBAR_COLUMN_FILTERS) {
+      if (!order.includes(column)) continue;
+      const props = { label: t(SIDEBAR_FILTER_LABELS[column]), scope: columns.scope, revision: columns.revision,
+        filters: position.filters, onChange, embedded: true };
+      groups[column] = {
+        kind: 'meta', active: selected[column] !== undefined, deferBody: true,
+        body: <div className="peach-react" data-glass-filter-fields="">
+          {column === 'rating' || column === 'resolution'
+            ? <CatalogColumnFilter {...props} column={column} tagLabel={value => value} />
+            : <CatalogColumnRangeFilter {...props} column={column} key={JSON.stringify(selected[column])} />}
+        </div>,
+      };
+    }
+  }
+  const visible = order.filter(id => groups[id as SidebarFilterKey]);
+  const reorder = useSidebarReorder(columnRef, visible, next => {
+    const keys = new Set(visible);
+    let index = 0;
+    save(order.map(id => keys.has(id) ? next[index++]! : id));
+  }, () => {}, 'y', 'tab');
+  const sortable = visible.length > 1;
+  return <div ref={columnRef} data-sidebar-filter-groups="" data-navigation-order="sidebar-filters" data-navigation-axis="y"
+    data-reordering={reorder.picked ? '' : undefined} onClickCapture={reorder.clickCapture}>
+    {visible.map((id, index) => {
+      const groupKey = id as SidebarFilterKey;
+      const group = groups[groupKey]!;
+      const labelKey = SIDEBAR_FILTER_LABELS[groupKey];
+      const title = t(labelKey);
+      const { distance, delay } = reorder.nudge(id);
+      return <div key={id} data-tab={id} data-sidebar-tool-group={group.action ? '' : undefined}
+        role="group" aria-label={title} data-dragging={reorder.picked?.key === id ? '' : undefined}
+        style={{ '--navigation-picked-offset': reorder.picked?.key === id ? `${reorder.picked.offset}px` : undefined,
+          '--sidebar-nudge': `${distance}px`, '--sidebar-delay': `${delay}ms` } as CSSProperties}
+        {...(sortable ? reorder.bindings(id, undefined, '[data-sidebar-toggle]') : undefined)}>
+        <Group title={title} copyKey={labelKey.replace(':', '.')} kind={group.kind} active={group.active}
+          index={index} epoch={key} deferBody={group.deferBody} sortable={sortable}>
+          {group.body}
+        </Group>
+        {group.action}
+      </div>;
+    })}
+    <NavigationDropLine reorder={reorder} />
+    <NavigationOrderMenu order={{ label: t(SIDEBAR_FILTER_ORDER_LABELS[content.kind]), keys: order,
+      defaults: resetSidebarOrder(order, SIDEBAR_FILTER_DEFAULTS[content.kind]), commit: save }} />
+    <span role="status" aria-live="polite" data-sidebar-order-status="">{reorder.announcement}</span>
+  </div>;
 }
 
 function catalogGroups(
   at: SidebarHost, facets: SidebarFacets, filters: SidebarProps['filters'], latest: SidebarFacets | null, epoch: string,
-): (GroupSpec | null)[] {
+): GroupSpecs {
   const counts = countsOf(latest);
   const chips = (rows: SidebarChip[], key: string, multi: boolean): GroupSpec['body'] | null => {
     if (!rows.length) return null;
@@ -217,54 +281,59 @@ function catalogGroups(
     if (!rows.length) return null;
     const selected = selectedValues(filters, key);
     const active = rows.some((row) => selected.includes(row.value));
-    if (!more) return { title, kind, active, body: chips(rows, key, multi) };
+    if (!more) return { kind, active, body: chips(rows, key, multi) };
     const source = more === 'creator' ? latest?.creators : more === 'tag' ? latest?.tags : latest?.tech;
     return {
-      title, kind, active,
+      kind, active,
       body: <MoreList epoch={epoch} title={title} rows={rows} latest={source ?? null} limit={LIMITS[more]} filterKey={key}
         selected={selected} counts={counts} host={at} expandable={more !== 'tech'} />,
     };
   };
-  return [
-    spec('来源', 'src', facets.locations, 'loc', true),
-    facets.duration
-      ? { title: '时长', kind: 'meta', active: false, body: <Duration host={at} filters={filters} /> }
+  return {
+    storage: { kind: 'src',
+      active: facets.locations.some(row => selectedValues(filters, 'loc').includes(row.value)),
+      action: <button type="button" data-sidebar-directory="" aria-label={t('shell:mediaDirectory.title')}
+        title={t('shell:mediaDirectory.title')} onClick={() => openMediaDirectory()}><RemixIcon name="ri-folder-3-line" /></button>,
+      body: chips(facets.locations, 'loc', true) },
+    duration: facets.duration
+      ? { kind: 'meta', active: false, body: <Duration host={at} filters={filters} /> }
       : null,
     /* 产地紧挨着来源：两者回答的都是「这批片打哪来」，一个说存储，一个说发行体系。可多选。 */
-    spec('产地', 'general', facets.regions, 'region', true),
-    spec('画幅', 'meta', facets.orientations, 'orient', false),
-    spec('创作者', 'artist', facets.creators, 'creator', false, 'creator'),
-    spec('内容标签', 'general', facets.tags, 'tag', false, 'tag'),
-    spec('影片属性', 'meta', facets.tech, 'tag', false, 'tech'),
-    facets.followTags.length ? {
-      title: '关注标签', kind: 'online', active: false,
+    region: spec(t(SIDEBAR_FILTER_LABELS.region), 'general', facets.regions, 'region', true),
+    releaseYear: spec(t(SIDEBAR_FILTER_LABELS.releaseYear), 'meta', facets.years || [], 'year', true),
+    orientation: spec(t(SIDEBAR_FILTER_LABELS.orientation), 'meta', facets.orientations, 'orient', false),
+    creators: spec(t(SIDEBAR_FILTER_LABELS.creators), 'artist', facets.creators, 'creator', false, 'creator'),
+    contentTags: spec(t(SIDEBAR_FILTER_LABELS.contentTags), 'general', facets.tags, 'tag', false, 'tag'),
+    videoProperties: spec(t(SIDEBAR_FILTER_LABELS.videoProperties), 'meta', facets.tech, 'tag', false, 'tech'),
+    followingTags: facets.followTags.length ? {
+      kind: 'online', active: false,
       body: <FollowChips rows={facets.followTags} host={at} selected={null} badges />,
     } : null,
-  ];
+  };
 }
 
 /* 关注页与关注详情：次序同目录那一列，来源、时长在前，内容标签在后。来源与时长回的是关注页的筛选，
    不是目录的 `commitContextFilter`。 */
 function followGroups(
   at: SidebarHost, content: Extract<SidebarContent, { kind: 'follow' }>, filters: SidebarProps['filters'],
-): (GroupSpec | null)[] {
+): GroupSpecs {
   const providers = content.providers || [];
   const provider = selectedValues(filters, 'provider');
   const selected = new Set(content.selected);
-  return [
-    providers.length ? {
-      title: '来源', kind: 'src', active: providers.some((row) => provider.includes(row.value)),
+  return {
+    storage: providers.length ? {
+      kind: 'src', active: providers.some((row) => provider.includes(row.value)),
       body: <ChipList rows={providers} filterKey="provider" multi={false} selected={provider} counts={null} host={at}
         onToggle={(_key, value) => at.selectFollowProvider(value)} />,
     } : null,
-    content.duration
-      ? { title: '时长', kind: 'meta', active: false, body: <Duration host={at} filters={filters} commit={at.setFollowDuration} /> }
+    duration: content.duration
+      ? { kind: 'meta', active: false, body: <Duration host={at} filters={filters} commit={at.setFollowDuration} /> }
       : null,
-    content.tags.length ? {
-      title: '内容标签', kind: 'online', active: content.tags.some((row) => selected.has(row.value)),
+    contentTags: content.tags.length ? {
+      kind: 'online', active: content.tags.some((row) => selected.has(row.value)),
       body: <FollowChips rows={content.tags} host={at} selected={selected} badges={false} />,
     } : null,
-  ];
+  };
 }
 
 /* 一进来只有正在生效的那几组是展开的。挑两组常驻展开等于替人决定他这次要按哪个维度筛，而侧栏一屏
@@ -275,12 +344,15 @@ function wantOpen(title: string, active: boolean): boolean {
   return saved !== null ? saved === 'open' : active;
 }
 
-function Group({ title, kind, active, index, epoch, children }: {
-  title: string; kind: string; active: boolean; index: number; epoch: string; children: ReactNode;
+function Group({ title, copyKey, kind, active, index, epoch, children, deferBody, sortable }: {
+  title: string; copyKey: string; kind: string; active: boolean; index: number; epoch: string;
+  children: ReactNode; deferBody?: boolean; sortable: boolean;
 }) {
   const details = useRef<HTMLDetailsElement | null>(null);
   const body = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(() => wantOpen(title, active));
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open && !wasOpen) setWasOpen(true);
   const mounted = useRef(false);
   /* 第一次挂上时把初始状态落到 DOM；往后每来一份新聚合，没被人开合过的组重新按按下态定。 */
   useLayoutEffect(() => {
@@ -306,13 +378,14 @@ function Group({ title, kind, active, index, epoch, children }: {
   const collapseId = `sidebar-collapse-${index}`;
   return (
     <details ref={details} data-sidebar-group={title} data-sidebar-kind={kind}>
-      <summary role="button" data-sidebar-toggle="" aria-expanded={open} aria-controls={collapseId} onClick={toggle}>
-        <Icon name="chevron-right" /><span>{title}</span>
+      <summary role="button" data-sidebar-toggle="" aria-expanded={open} aria-controls={collapseId}
+        aria-keyshortcuts={sortable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined} onClick={toggle}>
+        <Icon name="chevron-right" /><span data-copy-key={copyKey}>{title}</span>
       </summary>
       <div ref={body} data-sidebar-collapse="" id={collapseId} inert={!open}>
         <div data-sidebar-collapse-body="">
           <div data-sidebar-body="" id={`sidebar-group-${encodeURIComponent(title)}`}>
-            <GroupToggle.Provider value={toggle}>{children}</GroupToggle.Provider>
+            <GroupToggle.Provider value={toggle}>{!deferBody || open || wasOpen ? children : null}</GroupToggle.Provider>
           </div>
         </div>
       </div>
@@ -347,7 +420,7 @@ function ChipList({ rows, filterKey, multi, selected, counts, host: at, onToggle
             onClick={() => onToggle(filterKey, row.value, multi)}>
             <Dot dot={row.dot} />
             <span data-sidebar-chip-label="">{row.label}</span>
-            {n === null ? null : <span data-sidebar-count="" data-count-badge={`${filterKey}:${row.value}`}>{n.toLocaleString()}</span>}
+            {n === null ? null : <CountBadge variant="inline" data-sidebar-count="" badge={`${filterKey}:${row.value}`} value={n} />}
           </button>
         );
       })}
@@ -405,7 +478,7 @@ function MoreList({ epoch, title, rows, latest, limit, filterKey, selected, coun
         counts={counts} host={at} />
       {expandable && rows.length > limit
         ? <button type="button" ref={button} data-sidebar-more={filterKey} aria-expanded={expanded}
-            aria-label={`${expanded ? '收起' : '展开全部'}${title}`} onClick={more}><Icon name="chevron-down" /></button>
+            aria-label={t(expanded ? 'navigation:sidebarFilters.collapseGroup' : 'navigation:sidebarFilters.expandGroup', { title })} onClick={more}><Icon name="chevron-down" /></button>
         : null}
     </>
   );
@@ -421,95 +494,10 @@ function FollowChips({ rows, host: at, selected, badges }: {
           aria-pressed={selected ? selected.has(row.value) : undefined} title={row.label}
           onClick={() => (selected ? at.selectFollowTag(row.value) : at.openFollowTag(row.value))}>
           <span data-sidebar-chip-label="">{row.label}</span>
-          <span data-sidebar-count="" data-count-badge={badges ? `follow:${row.value}` : undefined}>
-            {badges ? (row.n ?? 0).toLocaleString() : row.n}
-          </span>
+          <CountBadge variant="inline" data-sidebar-count="" badge={badges ? `follow:${row.value}` : undefined}
+            value={badges ? row.n ?? 0 : row.n ?? ''} />
         </button>
       ))}
-    </div>
-  );
-}
-
-/* ── 时长 ──
-   时长只有一处读数：手柄上方那枚气泡。另起一行写「不限 — 不限」是同一件事说第二遍，而且滑块不动时
-   它永远是那句话。两端都常显：这里是唯一报数的地方，藏起来的话不碰滑块就看不出当前筛的是哪一段。 */
-
-const minutesOf = (seconds: unknown, fallback: number) =>
-  seconds ? Math.min(DURATION_MAX, Number(seconds) / 60) : fallback;
-
-function Duration({ host: at, filters, commit: onCommit = at.setDuration }: {
-  host: SidebarHost; filters: SidebarProps['filters'];
-  /** 松手时回给谁：缺省是目录筛选，关注页换成它自己的。 */
-  commit?: SidebarHost['setDuration'];
-}) {
-  const source = `${filters.dur_min ?? ''}:${filters.dur_max ?? ''}`;
-  const [seen, setSeen] = useState(source);
-  const [range, setRange] = useState(() => [minutesOf(filters.dur_min, 0), minutesOf(filters.dur_max, DURATION_MAX)]);
-  /* 刚动过的那枚压在上面：两端拖到一起时它们会叠，底下那枚报的是自己停下的位置。 */
-  const [active, setActive] = useState<'min' | 'max'>('max');
-  if (seen !== source) {
-    setSeen(source);
-    setRange([minutesOf(filters.dur_min, 0), minutesOf(filters.dur_max, DURATION_MAX)]);
-  }
-  const [lo, hi] = range;
-  const group = useRef<HTMLDivElement | null>(null);
-  const minInput = useRef<HTMLInputElement | null>(null);
-  const maxInput = useRef<HTMLInputElement | null>(null);
-  const latest = useRef(range);
-  latest.current = range;
-
-  const move = (end: 'min' | 'max', value: number) => {
-    let [nextLo, nextHi] = end === 'min' ? [value, hi] : [lo, value];
-    if (nextLo > nextHi) { if (end === 'min') nextHi = nextLo; else nextLo = nextHi }
-    setActive(end);
-    setRange([nextLo, nextHi]);
-    return [nextLo, nextHi];
-  };
-
-  /* 拖动只改读数，松手（`change`）才提交：React 的 onChange 接的是每一步 input。 */
-  useEffect(() => {
-    const commit = () => onCommit(latest.current[0], latest.current[1]);
-    const inputs = [minInput.current, maxInput.current];
-    inputs.forEach((input) => input?.addEventListener('change', commit));
-    return () => inputs.forEach((input) => input?.removeEventListener('change', commit));
-  }, [onCommit]);
-
-  /* 已选那一截与两枚气泡的位置写在样式变量与 `left` 上。气泡对着手柄居中，伸出轨道的那一截按实测
-     溢出量收回来：侧栏只比轨道宽出一点点，越界的半截被侧栏裁掉，读数就只剩一半。量之前先把上一次的
-     位移清掉，否则量到的是已经收过一次的位置，越拖越偏。 */
-  useLayoutEffect(() => {
-    const node = group.current;
-    if (!node) return;
-    node.style.setProperty('--lo', `${lo / DURATION_MAX * 100}%`);
-    node.style.setProperty('--hi', `${hi / DURATION_MAX * 100}%`);
-    const bounds = node.getBoundingClientRect();
-    node.querySelectorAll<HTMLElement>('[data-sidebar-range-tip]').forEach((tip) => {
-      const value = tip.dataset.rangeEnd === 'max' ? hi : lo;
-      tip.style.left = `${value / DURATION_MAX * 100}%`;
-      tip.style.setProperty('--range-tip-shift', '0px');
-      const box = tip.getBoundingClientRect();
-      const shift = box.right > bounds.right ? bounds.right - box.right : box.left < bounds.left ? bounds.left - box.left : 0;
-      if (shift) tip.style.setProperty('--range-tip-shift', `${Math.round(shift)}px`);
-    });
-  }, [lo, hi]);
-
-  const tip = (end: 'min' | 'max', value: number) => (
-    <output data-sidebar-range-tip="" data-range-end={end} data-range-active={active === end ? '' : undefined} aria-hidden="true">
-      {end === 'max' && value >= DURATION_MAX ? '不限' : `${value} 分钟`}
-    </output>
-  );
-  return (
-    <div data-sidebar-duration="">
-      <div data-sidebar-range="" id="durationRange" ref={group}>
-        <span data-sidebar-range-base="" />
-        <span data-sidebar-range-fill="" />
-        <input id="durMin" type="range" min="0" max={DURATION_MAX} step="5" value={lo} aria-label="最短时长（分钟）"
-          ref={minInput} onChange={(event) => move('min', Number(event.currentTarget.value))} />
-        <input id="durMax" type="range" min="0" max={DURATION_MAX} step="5" value={hi} aria-label="最长时长（分钟）"
-          ref={maxInput} onChange={(event) => move('max', Number(event.currentTarget.value))} />
-        {tip('min', lo)}
-        {tip('max', hi)}
-      </div>
     </div>
   );
 }

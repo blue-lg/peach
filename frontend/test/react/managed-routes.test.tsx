@@ -9,6 +9,7 @@ import { act, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { NavigateFunction } from 'react-router';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { CONFIGURATION_URL } from '../../src/configuration-endpoints';
 
 import type {
   ConfigurationProps, DataCleanupProps, DuplicatesProps, FollowManageProps, QualityGoalsProps, ReviewProps,
@@ -22,14 +23,20 @@ const REACT_IMPORT_TIMEOUT_MS = 30_000;
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-beforeAll(async () => { await import('../../src/react/router/router') }, REACT_IMPORT_TIMEOUT_MS);
+beforeAll(async () => {
+  await import('../../src/react/router/router');
+  await (await import('../../src/react/router/route-chunk')).loadRouteChunks();
+}, REACT_IMPORT_TIMEOUT_MS);
 
 async function load(path = '/') {
   vi.resetModules();
   window.history.replaceState(null, '', path);
-  const [history, router, routes] = await Promise.all([
+  const [history, router, routes, chunks] = await Promise.all([
     import('../../src/history'), import('../../src/react/router/router'), import('../../src/react/router/managed-routes'),
+    import('../../src/react/router/route-chunk'),
   ]);
+  // 下面有用例直接调 `page()` 读 props，不经首屏取数；低频页的代码先装上。
+  await chunks.loadRouteChunks();
   return { ...history, ...router, ...routes };
 }
 type Loaded = Awaited<ReturnType<typeof load>>;
@@ -45,9 +52,10 @@ function shellActions(): ShellActions {
   const sections: Record<string, string> = { review: '/review', quality: '/quality-goals', trash: '/trash' };
   return {
     openItem: vi.fn(), openEntity: vi.fn(), openTag: vi.fn(), openTasteSignal: vi.fn(), navigate: vi.fn(),
+    playSavedFilter: vi.fn(),
     openManage: vi.fn(), managePath: vi.fn((section: string) => sections[section] ?? ''), openFollow: vi.fn(),
     receipt: vi.fn(), toast: vi.fn(), failure: vi.fn(), revealSource: vi.fn(async () => ''),
-    reopenTutorial: vi.fn(async () => {}), requestConfigurationSection: vi.fn(),
+    reopenTutorial: vi.fn(async () => {}),
     routeReview: vi.fn(), routeFollowManage: vi.fn(), saveFollowPreference: vi.fn(), srcBadge: () => '',
     routeIndex: vi.fn(), savePeopleLayout: vi.fn(), exitSelectMode: vi.fn(),
     personAvatar: vi.fn(() => ({ html: '', face: '' })), authorAvatar: vi.fn(() => ''), showIndexTags: vi.fn(),
@@ -72,11 +80,14 @@ function surface() {
   return { stats, skeleton: stats.firstElementChild! };
 }
 
-/** 活动页首屏那一份 `/api/tasks`：只有一轮刚跑完的，名字用来认出画的是哪一次取回来的。 */
+/**
+ * 活动页首屏那一份 `/api/tasks`：只有一轮刚跑完的，名字用来认出画的是哪一次取回来的。
+ * 任务名按 `task_key` 取译文，自定义名字配一个没登记的 key，界面才照显这个名字。
+ */
 const tasks = (label = '追更检查') => ({
   available: true, running: [], skipped: [],
   finished: [{
-    id: 1, task_key: 'follow-check', task_label: label, trigger: 'manual', status: 'succeeded', host: 'desk',
+    id: 1, task_key: label === '追更检查' ? 'follow-check' : 'sample-run', task_label: label, trigger: 'manual', status: 'succeeded', host: 'desk',
     started_at: '2026-09-11T10:00:00Z', finished_at: '2026-09-11T10:00:05Z', elapsed_seconds: 5,
     progress_current: null, progress_total: null, progress_label: '', result_summary: {}, error: '',
     parent_run_id: null, root_run_id: null, followup_key: '', followup_depth: 0,
@@ -311,7 +322,7 @@ it('配置页打开返回的那一刻，页签条已经在容器里，选中的�
   await mount(r);
   r.connectManagedRoutes(Promise.resolve(r.prefetchManagedRoute));
   vi.stubGlobal('fetch', vi.fn(async (url: string) => ({ ok: true, status: 200, json: async () => {
-    if (url === '/api/configuration') return configuration;
+    if (url.split('?')[0] === CONFIGURATION_URL) return configuration;
     if (url === '/api/configuration/indexers') return { indexers: [], max_indexers: 4 };
     if (url === '/api/follow/credentials') return { root: '', providers: [] };
     if (url === '/api/follow/schedule') return { enabled: false, available: true, interval_minutes: 60 };
@@ -320,11 +331,11 @@ it('配置页打开返回的那一刻，页签条已经在容器里，选中的�
   await act(async () => {
     const open = { section: '网络与访问' };
     expect(await r.openManagedRoute('/settings/library', open, { container: stats, isCurrent: () => true })).toBe(true);
-    const tabs = [...stats.querySelectorAll('.ui-configpage > .ui-board-local-nav[role="tablist"] > [role="tab"]')];
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['媒体库与入库', '来源与订阅', '网络与访问', '应用与维护', '系统诊断']);
-    expect(tabs.map((tab) => tab.getAttribute('aria-selected'))).toEqual(['false', 'false', 'true', 'false', 'false']);
+    const tabs = [...stats.querySelectorAll('.ui-configpage [role="tablist"] > [role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['媒体库与入库', '来源与订阅', 'AI 接入', '网络与访问', '应用与维护', '系统诊断']);
+    expect(tabs.map((tab) => tab.getAttribute('aria-selected'))).toEqual(['false', 'false', 'false', 'true', 'false', 'false']);
     const active = stats.querySelector('.ui-board-group-active');
-    expect(active?.id).toBe(tabs[2].getAttribute('aria-controls'));
+    expect(active?.id).toBe(tabs.find(tab => tab.textContent === '网络与访问')?.getAttribute('aria-controls'));
     expect(stats.querySelector('.ui-configpage')?.parentElement?.classList.contains('peach-react')).toBe(true);
   });
 });
@@ -357,33 +368,24 @@ function element<P>(path: keyof Loaded['MANAGED_ROUTES'], r: Loaded, open: objec
     open, actions, go).props;
 }
 
-it('诊断页先选配置分栏再导航，作品与任务交给共享入口', async () => {
+it('诊断页的作品交给共享入口，各项去处由页内链接承担、不调用 go', async () => {
   const r = await load();
   const actions = shellActions();
-  const order: string[] = [];
-  const go = vi.fn((path: string) => { order.push(path) });
-  vi.mocked(actions.requestConfigurationSection).mockImplementation(section => { order.push(section) });
+  const go = vi.fn();
   const page = element<ConfigurationProps & { diagnostics: ReactElement<DiagnosticsProps> }>('/settings/diagnostics', r, {}, actions, go);
   const props = page.diagnostics.props;
-  props.configure('网络与访问');
   props.openItem(12);
-  props.navigate('/tasks');
-  expect(order).toEqual(['网络与访问', '/settings/network', '/tasks']);
   expect(actions.openItem).toHaveBeenCalledWith(12);
+  expect(go).not.toHaveBeenCalled();
 });
 
-it('统计页：点标签交壳回目录；「添加媒体目录」先交页签再换到配置页', async () => {
+it('统计页：点标签交壳回目录', async () => {
   const r = await load();
   const actions = shellActions();
-  const order: string[] = [];
-  const go = vi.fn((path: string) => { order.push(`go ${path}`) });
-  vi.mocked(actions.requestConfigurationSection).mockImplementation((section) => { order.push(`section ${section}`) });
-  const props = element<StatsProps>('/stats', r, { configurable: false }, actions, go);
+  const props = element<StatsProps>('/stats', r, {}, actions, vi.fn());
   props.onTag('痴女');
-  props.openMediaSettings();
   expect(vi.mocked(actions.openTag).mock.calls).toEqual([['痴女']]);
-  expect(order).toEqual(['section 媒体库与入库', 'go /settings/library']);
-  expect([props.configurable, props.tagLabel('JK制服')]).toEqual([false, 'JK制服']);
+  expect(props.tagLabel('JK制服')).toBe('JK制服');
 });
 
 it('口味页：总结里的下一步按路径走 go', async () => {
@@ -407,7 +409,7 @@ it('数据管理页：复核、高清版与重复文件走 go，垃圾文件与�
   props.toast('做完了', { warning: true });
   props.toast('做完了');
   expect(vi.mocked(actions.toast).mock.calls).toEqual([[{ text: '做完了' }, { sound: 'warning' }]]);
-  expect(vi.mocked(actions.receipt).mock.calls).toEqual([['做完了']]);
+  expect(vi.mocked(actions.receipt).mock.calls).toEqual([['做完了', {}]]);
 });
 
 it('复核页与关注管理页把地址写回壳，不重开', async () => {
@@ -459,7 +461,7 @@ it('回执、打开作品与资料页都交回壳：都走过去时回执', asyn
   expect(vi.mocked(actions.failure).mock.calls).toEqual([['删除', 'boom']]);
   expect(actions.toast).not.toHaveBeenCalled();
   expect(vi.mocked(actions.receipt).mock.calls).toEqual([
-    ['已提交离线下载'], ['已删除', { undo }], ['已保留', {}], ['已保存配置'], ['已判定'], ['已添加 1 个关注来源'], ['已导入'],
+    ['已提交离线下载'], ['已删除', { undo }], ['已保留', {}], ['已保存配置'], ['已判定', {}], ['已添加 1 个关注来源', {}], ['已导入'],
   ]);
 });
 
@@ -520,7 +522,7 @@ it('冷启动深链索引页：壳画的骨架留到首屏取齐，换成整页�
   await act(async () => { expect(await opened).toBe(true) });
   expect(fetch.indexCalls()).toBe(1);
   expect(batches[0], '骨架撤下的那一批变化里整页已经画好').toEqual({ skeleton: false, painted: true });
-  expect(index.querySelector(':scope > .peach-react [data-index-search]')).not.toBeNull();
+  expect(index.querySelector(':scope > .peach-react [data-filter-search]')).not.toBeNull();
 });
 
 /* 壳那枚选择键关掉时经 `updateManagedRoute` 把新值推进画着的那一页：只合并这一项，其余 props 照旧，
@@ -535,13 +537,14 @@ it('就地更新：合并进画着的那一页，不重挂、不重取，代次�
   await act(async () => { await r.openManagedRoute('/tags', tagsOpen(true), { container: index, isCurrent: () => true }) });
   const revision = r.managedEntry(index)?.revision;
   const calls = fetch.fetched.mock.calls.length;
-  const input = index.querySelector('[data-index-search] input');
+  const input = index.querySelector('[data-filter-search] input');
+  expect(input, '标签页的查找在筛选浮层里').not.toBeNull();
   const tag = () => index.querySelector<HTMLElement>('[data-alpha-tag][data-k="痴女"]')!;
   await act(async () => { tag().click() });
   expect(tag().getAttribute('aria-pressed')).toBe('true');
   await act(async () => { r.updateManagedRoute(index, { selectMode: false }) });
   expect(tag().getAttribute('aria-pressed'), '关掉选择键时所选要跟着清空').toBe('false');
-  expect(index.querySelector('[data-index-search] input'), '推新值不许重挂').toBe(input);
+  expect(index.querySelector('[data-filter-search] input'), '推新值不许重挂').toBe(input);
   expect(r.managedEntry(index)?.revision).toBe(revision);
   expect(r.managedEntry(index)?.props).toMatchObject({ kind: 'tags', selectMode: false, layout: 'big' });
   expect(fetch.fetched.mock.calls.length, '推新值不许重取').toBe(calls);

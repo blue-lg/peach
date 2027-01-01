@@ -78,8 +78,16 @@
   --tag-fill:color-mix(in srgb,var(--surface) 82%,var(--ground));
   /* 一行里的输入框、下拉触发器和按钮共用这一个高度。写成变量是因为差 3px 就不是一行了，
      而窄屏那条把输入框字号顶到 16 像素的防放大规则只抬没写死高度的那几个，同排的按钮不动。
-     Geist 自己的实测值是 32px，见 docs/reference-snapshots/vercel-geist-controls-measured.md。 */
-  --control-h:38px;
+     Geist 自己的实测值是 32px，见 docs/reference-snapshots/vercel-geist-controls-measured.md。
+     四档用法见 docs/zh-CN/dev/DESIGN_GUIDELINES.md 第 11 节，与 frontend/src/react/base.css 同名同值。 */
+  --control-h-inline:28px; /* 行内档：标签、标签删除、标题旁的小工具 */
+  --control-h-compact:32px; /* 紧凑档：行操作、卡片悬浮动作、卡内次级操作、筛选条 */
+  --control-h:36px; /* 默认档：表单字段与同组按钮、页面与分区操作、页签外框、导航 */
+  --control-h-large:40px; /* 大档：顶栏搜索与图标键、播放器控制条、首页厂牌胶囊 */
+  /* 旧模板与 React 新作卡共用窄卡头像几何，避免两条渲染路径各自漂移。 */
+  --media-avatar-tight:30px;
+  --media-avatar-tight-step:8px;
+  --media-avatar-tight-max:64px;
   /* 框体上下两条横条的统一高度。写成变量是因为它同时管数据管理的卡片、链接管理
      和资源同步：这三处任何一处单独调，页面上就会出现两种「同一种条」。 */
   --fieldset-bar-h:52px;
@@ -109,15 +117,16 @@
   --overlay-5:rgba(0,0,0,.05);--border-10:rgba(0,0,0,.10);--border-15:rgba(0,0,0,.15);
   /* 输入框静止那条边。2026-09-05 实测 vercel.com 的输入框：静止 1px 的
      gray-alpha-400、悬停 alpha-500。焦点不是蓝的——蓝在这套里只给链接和数据。
-     悬停与聚焦的环另走 BoardUI Input 的 border-button 两档，见 .geist-input；
-     --field-ring-focus 留给 .pickrow 这类「选中的那一行」标边。 */
+     悬停与聚焦的环另走 BoardUI Input 的 border-button 两档。 */
   --field-ring:rgba(0,0,0,.08);--field-ring-hover:rgba(0,0,0,.21);
-  --field-ring-focus:rgba(0,0,0,.34);
   /* 字号只有这一套刻度。之前站内散着 22 种字号（9…48px），相邻两档差半像素，
      既排不出层级也没法复核。收敛成 8 档，下限 12px：更小的灰字在 Vercel 的
      design.md 里被明确列为要拒绝的生成式设计反射。新增字号前先证明现有 8 档都不合适。 */
   --fs-xs:12px; --fs-sm:13px; --fs-md:14px; --fs-lg:16px;
   --fs-xl:20px; --fs-2xl:24px; --fs-3xl:32px; --fs-4xl:48px;
+  /* 与文字同行的图标画框，按所在文字字号缩放。雪碧图字形在 24 画框里笔画约占 75%，
+     1.2em 让它和同排汉字的墨迹一样大；React 岛 `frontend/src/react/base.css` 同名同值。 */
+  --icon-inline:1.2em;
 }
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
   --ground:#080A0D; --surface:#0C0F14; --sunk:#0B0D11; --hover:rgba(255,255,255,.07); --skeleton-sheen:rgba(255,255,255,.12);
@@ -127,7 +136,6 @@
   --frost-panel:rgba(6,9,14,.94); --frost-light:rgba(14,18,24,.90);
   --overlay-5:rgba(245,250,255,.05);--border-10:rgba(245,250,255,.10);--border-15:rgba(245,250,255,.15);
   --field-ring:rgba(255,255,255,.14);--field-ring-hover:rgba(255,255,255,.24);
-  --field-ring-focus:rgba(255,255,255,.51);
   --page:#04060A;
   --picked:var(--inset);
   --rating:#E5B34A;
@@ -141,7 +149,6 @@
   --frost-panel:rgba(6,9,14,.94); --frost-light:rgba(14,18,24,.90);
   --overlay-5:rgba(245,250,255,.05);--border-10:rgba(245,250,255,.10);--border-15:rgba(245,250,255,.15);
   --field-ring:rgba(255,255,255,.14);--field-ring-hover:rgba(255,255,255,.24);
-  --field-ring-focus:rgba(255,255,255,.51);
   --page:#04060A;
   --picked:var(--inset);
   --rating:#E5B34A;
@@ -156,6 +163,9 @@
    宽度归零，跳版的前提也一并消失——设置面板、灯箱和播放器给 body 加 overflow:hidden 时，
    本来就没有东西会消失。 */
 html{color-scheme:light;scroll-padding-top:calc(var(--topH) + 8px);scrollbar-width:none}
+/* 汉字与拉丁字母、数字之间由浏览器加约 1/8em 的间距（CSS Text 4 `text-autospace`）。界面文案按写作规范
+   手写空格，已有空格处不再加；受益的是片名、文件名这类馆藏文本。不支持的浏览器原样显示。 */
+html{text-autospace:normal}
 /* 这段内边距给的是跳到锚点、键盘移焦时的落点，免得目标钻到粘性顶栏底下。焦点就在顶栏
    里时它反而帮倒忙：搜索框本来就钉在视口上沿，却落在这段「被盖住」的区域里，浏览器每敲
    一个字都要把光标往下滚，而顶栏跟着一起走，页面就一路往回退。 */
@@ -163,7 +173,6 @@ html:has(.top :focus){scroll-padding-top:0}
 html::-webkit-scrollbar{display:none}
 /* 换筛选那一路上关掉滚动锚定：卡片换成骨架、骨架再换成新卡片，锚定每一步都要照新内容
    把位置推一次，而这一路正有一段回到顶部的滚动在走，两边会互相顶。 */
-html.refiltering{overflow-anchor:none}
 @media (prefers-color-scheme:dark){html:not([data-theme="light"]){color-scheme:dark}}
 html[data-theme="dark"]{color-scheme:dark}
 html,body{margin:0;padding:0}
@@ -199,6 +208,7 @@ body{background:var(--page);color:var(--ink);
    溢出由抽屉的 overflow:hidden 连圆角一起裁掉，这一层不必自己再写一遍圆角。
    首屏 ambient-in 那一下淡入留着：这一层一直在动，开页时从 0 亮起来读成「灯亮了」，
    直接带着满强度出现反而像一张贴图突然贴上去。 */
+html[data-home-glow-idle]{--glow-idle-play:paused}
 .glowlayer{--ambient-opacity:calc(var(--glow-strength) * var(--glow-theme-scale));
   position:absolute;inset:0;z-index:-2;pointer-events:none}
 .glowlayer::before{content:"";position:absolute;z-index:0;pointer-events:none;inset:0;
@@ -209,7 +219,7 @@ body{background:var(--page);color:var(--ink);
   background-size:200% 200%;background-repeat:no-repeat;
   background-position:50% 20%,80% 70%,20% 80%;
   animation:glowdriftx calc(41s * var(--glow-drift-scale)) linear infinite,glowdrifty calc(67s * var(--glow-drift-scale)) linear infinite,ambient-in .8s ease .5s both;
-  animation-play-state:var(--glow-drift-play),var(--glow-drift-play),running}
+  animation-play-state:var(--glow-idle-play,var(--glow-drift-play)),var(--glow-idle-play,var(--glow-drift-play)),running}
 /* 三条轨迹是同一条李萨如曲线的三个相位：第一枚与 board.css 的 --glass-drift-a 同相，
    第二枚是它的镜像，第三枚横向错四分之一周期、纵向错八分之一，三枚因此从不在同一处会合。 */
 @keyframes glowdriftx{
@@ -247,7 +257,7 @@ body{background:var(--page);color:var(--ink);
    的人要的正是「别再动了」。停在当前那一帧，光还在，只是不动——整层关掉等于换了个配色。 */
 @media (prefers-reduced-motion:reduce){.glowlayer::before{animation:ambient-in .8s ease .5s both}}
 .disp{font-family:Bahnschrift,"Segoe UI Variable Display","Microsoft YaHei UI",sans-serif;
-  font-weight:600;letter-spacing:.02em}
+  font-weight:600}
 .mono{font-family:"Cascadia Mono",Consolas,ui-monospace,"Microsoft YaHei UI","PingFang SC",monospace;
   font-variant-numeric:tabular-nums;font-size:var(--fs-xs)}
 button,input,textarea{font:inherit;color:inherit}
@@ -261,38 +271,8 @@ button,[role="button"],summary{user-select:none;-webkit-user-select:none;-webkit
   user-select:auto;-webkit-user-select:auto;-webkit-touch-callout:default}
 /* React 子树的焦点环由 BoardUI 组件自己画（输入框画在外框上）；`:where` 让特指度保持 0,1,0。 */
 :where(:not(.peach-react *)):focus-visible{outline:2px solid var(--tungsten);outline-offset:2px}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-/* 静态搜索框：React 接管前的骨架里用（索引页标题行），接管后换成 BoardUI 的 InputBase。
-   两者是同一只框的前后两帧，几何与面照 InputBase 取：无边框的填充底、20px 图标距左 8px、
-   文字从 34px 起（8 + 20 + 2 + 4），框高跟同一行按钮共用 --control-h。 */
-.geist-search{position:relative;min-width:0}
-.geist-search-prefix{position:absolute;z-index:1;left:8px;top:calc((var(--control-h) - 20px) / 2);
-  display:grid;place-items:center;width:20px;height:20px;color:var(--color-text-tertiary);pointer-events:none}
-.geist-search-prefix>svg{width:20px;height:20px;stroke:currentColor;stroke-width:2;fill:none}
-.geist-search input[type="search"]{width:100%;min-width:0;height:var(--control-h);
-  box-sizing:border-box;border:0;border-radius:var(--control-radius);
-  background:var(--color-background-tertiary-default);color:var(--ink);padding:0 8px 0 34px;font-size:var(--fs-md);
-  font-family:inherit;line-height:20px;transition:box-shadow .12s ease}
-.geist-search input[type="search"]::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none}
-.geist-search input[type="search"]::placeholder{color:var(--color-text-tertiary)}
-/* 悬停与聚焦是同一枚 2px inset ring 在两档灰之间换档，聚焦压过悬停（BoardUI Input
-   的 `ring-2 ring-inset`，2026-09-09 取证登记 boardui-input）。上游把 box-shadow 写进了
-   transition，环是渐变出来的，不是硬切。 */
-.geist-search input[type="search"]:hover{box-shadow:inset 0 0 0 2px var(--color-border-button-hover)}
-.geist-search input[type="search"]:focus{outline:0;box-shadow:inset 0 0 0 2px var(--color-border-button-active)}
-/* 纯文本输入框：全站唯一一份。此前每处自己拼内边距，控件高度散在 34/40/43 三档，
-   而 <=760px 那条把输入框字号顶到 16 像素的防放大规则只抬没写死高度的那几个，
-   同一行里的按钮不动，两个控件就差一截。
-   高度走 --control-h，与 .geist-search 同档；同一行的按钮和下拉触发器引用同一个 token，
-   要换档只改 :root 那一处。Geist 自己的实测值是 32px，见
-   docs/reference-snapshots/vercel-geist-controls-measured.md。 */
-.geist-input{box-sizing:border-box;width:100%;min-width:0;height:var(--control-h);
-  border:1px solid var(--field-ring);border-radius:var(--control-radius);
-  background:var(--ground);color:var(--ink);padding:0 12px;
-  font:inherit;font-size:var(--fs-md);line-height:20px;transition:box-shadow .12s ease}
-.geist-input::placeholder{color:var(--muted)}
-.geist-input:hover{box-shadow:inset 0 0 0 2px var(--color-border-button-hover)}
-.geist-input:focus{outline:0;box-shadow:inset 0 0 0 2px var(--color-border-button-active)}
+/* 伪元素一并选上：遗留骨架的微光写在 `::after` 上，只写 `*` 时减少动效也照样扫。 */
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 /* 按钮分档只靠填充，边框一条不画：Geist 的四个变体 `border-width` 全是 0、字重全是 500。
    次级那一档另挂一圈 `box-shadow:0 0 0 1px`（2026-09-07 复测 vercel.com/geist/button：次级
    填 #FFFFFF、环 rgb(235,235,235)；primary #171717、error、warning 三档 `box-shadow:none`；
@@ -314,7 +294,7 @@ button,[role="button"],summary{user-select:none;-webkit-user-select:none;-webkit
 .geist-button:hover:not(:disabled){background:color-mix(in srgb,var(--ink) 8%,var(--ground))}
 .geist-button,.geist-button:hover{text-decoration:none}
 /* 按钮里唯一还挂图标的一类是走出 Peach 的链接，那一枚的长相由下面两条说。 */
-.geist-button svg{width:14px;height:14px;flex:none;stroke:currentColor;fill:none;stroke-width:2}
+.geist-button svg{width:var(--icon-inline);height:var(--icon-inline);flex:none;stroke:currentColor;fill:none;stroke-width:2}
 .geist-button:focus-visible{outline:2px solid var(--tungsten);outline-offset:2px}
 .geist-button:disabled{background:var(--sunk);color:var(--muted);cursor:not-allowed}
 /* Vercel/Geist loading actions look unavailable and reject repeat activation,
@@ -383,6 +363,9 @@ button.danger.danger:disabled{
 .ov-x .ovthumb{left:0;bottom:0;height:3px}
 .ov-y:hover .ovthumb,.ov-y.dragging .ovthumb{width:6px}
 .ov-x:hover .ovthumb,.ov-x.dragging .ovthumb{height:6px}
+/* 横排、表格按住拖动（`wireHorizontalScroller`）时整页锁成「抓取中」并且不选字：只给滚动容器写光标的话，
+   内容在指针底下移动，按钮的手形、文字的竖线轮流冒出来，看着一直在闪。 */
+html[data-drag-scrolling],html[data-drag-scrolling] *{cursor:grabbing!important;user-select:none!important}
 .ovtrack.page{position:fixed;top:0;bottom:0;right:0;z-index:91;pointer-events:none}
 @media (pointer:fine){.ovtrack.page .ovthumb{pointer-events:auto}}
 .ovtrack.page:hover .ovthumb{width:3px}
@@ -396,7 +379,7 @@ body.settings-open>.ovtrack.page,body.photolight-open>.ovtrack.page{display:none
 [data-overlay-scrollbar]{scrollbar-width:none}
 [data-overlay-scrollbar]::-webkit-scrollbar{display:none}
 /* 边缘只提示仍可滚动的方向；透明渐隐适配每一档底色，覆盖层不拦点击与滚轮。 */
-[data-scroll-edges]{mask-image:linear-gradient(to bottom,transparent,#000 var(--scroll-edge-top),#000 calc(100% - var(--scroll-edge-bottom)),transparent)}
+[data-scroll-edges]{mask-image:var(--scroll-edges-mask,linear-gradient(to bottom,transparent,#000 var(--scroll-edge-top),#000 calc(100% - var(--scroll-edge-bottom)),transparent))}
 /* 横向行不显示滚动条（本来就能拖动/滚轮横滚） */
 .tier,.tagbar,.srow{scrollbar-width:none}
 .tier::-webkit-scrollbar,.tagbar::-webkit-scrollbar,
@@ -421,59 +404,6 @@ body.settings-open>.ovtrack.page,body.photolight-open>.ovtrack.page{display:none
    margin:auto 的居中盒，菜单会被拉宽并落在屏幕正中，而定位算的是 left/top。 */
 .popmenu[popover]{inset:auto;margin:0}
 
-/* Geist Select：触发器穿输入框那身盒子，面板就是上面那个锚定菜单。为什么不用原生
-   下拉、几何取自哪里，见 frontend/src/ui-kit/select-field.ts 的头注释。 */
-.gselectfield{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:space-between;
-  gap:8px;width:100%;min-width:0;height:var(--control-h);padding:0 10px 0 12px;
-  border:1px solid var(--field-ring);border-radius:var(--control-radius);
-  background:var(--ground);color:var(--ink);font:inherit;font-size:var(--fs-md);line-height:20px;
-  text-align:left;cursor:pointer;transition:border-color .12s ease,background-color .12s ease,box-shadow .12s ease}
-.gselectfield>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gselectmenu [data-select-content]{display:flex;align-items:center;gap:8px;min-width:0}
-.gselectfield .gselectmark{vertical-align:-3px;margin-inline-end:8px}
-.gselectmark{width:16px;height:16px;flex:none;object-fit:contain;stroke:currentColor;fill:none;stroke-width:2}
-.gselectfield>svg{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;color:var(--muted)}
-.gselectfield:hover:not(:disabled){border-color:var(--field-ring-hover)}
-/* 展开时按住焦点态：菜单开着而触发器看起来没被点中，读起来像两个控件。 */
-.gselectfield[aria-expanded="true"]{box-shadow:inset 0 0 0 2px var(--color-border-button-active)}
-.gselectfield:disabled{background:var(--surface);color:var(--muted);cursor:not-allowed}
-.gselectfield:focus-visible{outline:2px solid var(--tungsten);outline-offset:2px}
-/* 行首是站标，不是勾：选中态只有填充，行里也就没有一枚勾要占位。几何以 board.css 那条
-   浮层菜单项为准，这里是遗留层自己的基线，两边的内边距写同一个值。 */
-.popmenu.gselectmenu button{display:flex;align-items:center;justify-content:flex-start;gap:8px;width:100%;min-height:var(--control-h);
-  padding:0 8px;border:0;border-radius:var(--control-radius);background:transparent;color:var(--ink-2);
-  font:inherit;font-size:var(--fs-md);text-align:left;cursor:pointer}
-.popmenu.gselectmenu button:hover{background:var(--hover);color:var(--ink)}
-.popmenu.gselectmenu button[aria-selected="true"]{background:var(--hover);color:var(--ink)}
-
-/* Geist Modal 的操作条；弹层本身、正文与表单的几何在 frontend/src/ui-kit/modal.css。 */
-.geist-modal-footer{position:sticky;bottom:0;display:flex;justify-content:space-between;gap:16px;
-  padding:12px;background:var(--surface)}
-.geist-modal-footer>div{display:flex;gap:16px}
-.modalfield{display:grid;gap:8px}
-.modalfield>span{color:var(--muted);font-size:var(--fs-xs)}
-/* 一排能撤掉的名牌。整块不是命中区，能点的只有每块右边那一枚——名字本身在这里
-   没有别的动作，让整行可点只会让人以为点了会发生什么。 */
-.aliaschips{display:flex;flex-wrap:wrap;gap:6px}
-.aliaschip{display:inline-flex;align-items:center;gap:2px;min-height:28px;padding:0 2px 0 10px;
-  border:1px solid var(--border-10);border-radius:var(--pill-radius);background:var(--overlay-5);
-  color:var(--ink-2);font-size:var(--fs-sm);overflow-wrap:anywhere}
-.aliaschip button{display:grid;place-items:center;width:24px;height:24px;flex:none;padding:0;border:0;
-  border-radius:50%;background:transparent;color:var(--muted);cursor:pointer}
-.aliaschip button:hover{background:var(--hover);color:var(--drop)}
-.aliaschip svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;
-  stroke-linecap:round;stroke-linejoin:round}
-/* 勾选一行等于选中它，所以整行都是命中区，勾选框在行首。 */
-.picklist{display:grid;gap:6px;max-height:280px;overflow-y:auto;overscroll-behavior:contain}
-.pickrow{display:flex;align-items:center;gap:11px;min-height:44px;padding:0 12px;
-  border:1px solid var(--border-10);border-radius:var(--control-radius);
-  background:var(--overlay-5);color:var(--ink);cursor:pointer}
-.pickrow:hover{background:var(--hover)}
-.pickrow:has(input:checked){border-color:var(--field-ring-focus)}
-.pickrowtext{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
-  min-width:0;flex:1}
-.pickrowtext b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.pickrowtext small{flex:none;color:var(--muted)}
 
 /* 「图比框小就别放大」的共用摆法。索引页的厂牌大格和厂牌资料页的大位共用它：那两处
    摆的都是标识，而标识的原始尺寸差得很远，实测 42 px 到 1378 px 都有。

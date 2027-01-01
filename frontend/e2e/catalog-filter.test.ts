@@ -9,7 +9,7 @@ import { after, before, describe, it } from 'node:test';
 
 import type { Browser, Page } from 'playwright-core';
 
-import { launch, layout, settle, VIEWPORTS } from './harness.ts';
+import { launch, layout, settle, VIEWPORTS, withPageDiagnostics } from './harness.ts';
 import { CATALOG, ITEM, openItemPage, type ItemVisit } from './item-fixture.ts';
 
 const DESKTOP = VIEWPORTS.find((viewport) => !viewport.mobile)!;
@@ -27,8 +27,9 @@ const STUDIOS = Array.from({ length: 10 }, (_, at) => ({ k: `演示厂牌${at + 
 const TAGS = Array.from({ length: 40 }, (_, at) => ({ k: `演示标签${String(at + 1).padStart(2, '0')}`, n: 90 - at }));
 
 interface Counts {
-  /** 目录网格那一路：竖屏那一排（`orient=竖屏`）与只探有没有内容的 `limit=1` 各走各的，不算在里面。 */
+  /** 目录分页带 offset；竖屏、搜索推荐与库存在性探测各走各的。窄屏首批可以只有一张。 */
   items: URL[];
+  summaries: URL[];
   facets: URL[];
   tops: URL[];
 }
@@ -38,10 +39,10 @@ const pathIs = (page: Page, path: string) => page.waitForFunction(
 const withoutPlayer = (problems: string[]) => problems.filter((line) => !line.includes('VIDEOJS'));
 
 /** 等 Node 这一侧记下的请求数到位：桩在 Node 里计数，页面里的 `waitForFunction` 读不到。 */
-async function until(done: () => boolean, message: string, timeout = 10_000) {
+async function until(done: () => boolean, message: string | (() => string), timeout = 10_000) {
   const end = Date.now() + timeout;
   while (!done()) {
-    if (Date.now() > end) assert.fail(message);
+    if (Date.now() > end) assert.fail(typeof message === 'function' ? message() : message);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
@@ -50,7 +51,7 @@ async function until(done: () => boolean, message: string, timeout = 10_000) {
 async function openHome(browser: Browser, path = '/', viewport = DESKTOP): Promise<ItemVisit & { counts: Counts }> {
   const opened = await openItemPage(browser, '/', viewport, { ready: '#grid [data-media-card]' });
   const { page } = opened;
-  const counts: Counts = { items: [], facets: [], tops: [] };
+  const counts: Counts = { items: [], summaries: [], facets: [], tops: [] };
   await page.route((url) => url.pathname === '/api/tops', (route) => {
     const url = new URL(route.request().url());
     counts.tops.push(url);
@@ -59,15 +60,17 @@ async function openHome(browser: Browser, path = '/', viewport = DESKTOP): Promi
     return route.fulfill({ json: { performers, studios: page ? [] : STUDIOS } });
   });
   await page.route((url) => url.pathname === '/api/facets', async (route) => {
-    counts.facets.push(new URL(route.request().url()));
+    const url = new URL(route.request().url());
+    counts.facets.push(url);
     const response = await route.fetch();
-    await route.fulfill({ json: { ...await response.json(), tags: TAGS } });
+    await route.fulfill({ json: { ...await response.json(), tags: url.searchParams.has('scope_kind') ? TAGS.slice(0, 1) : TAGS } });
   });
   /* 加一条标签筛选，列表就只剩一半：读数跟着换，才看得出这一趟真按新口径取了。 */
   await page.route((url) => url.pathname === '/api/items', (route) => {
     const url = new URL(route.request().url());
-    if (!url.searchParams.has('orient') && url.searchParams.get('limit') !== '1') counts.items.push(url);
-    const ids = url.searchParams.get('tag') ? CATALOG.slice(0, 3) : CATALOG;
+    if (url.searchParams.get('summary_only') === '1') counts.summaries.push(url);
+    else if (!url.searchParams.has('orient') && url.searchParams.has('offset')) counts.items.push(url);
+    const ids = url.searchParams.get('tag') || url.searchParams.get('owner') === 'none' ? CATALOG.slice(0, 3) : CATALOG;
     return route.fulfill({ json: {
       items: ids.map((id) => ({ id, name: `sample_${id}.mp4`, title: `演示作品 ${id}`, is_jav: false, medium: 'video',
         location: 'local', has_thumb: true, duration: 3600, studio: 'Peach Studio', performers: [], tags: [] })),
@@ -78,20 +81,93 @@ async function openHome(browser: Browser, path = '/', viewport = DESKTOP): Promi
   await page.locator(READOUT, { hasText: '个符合' }).waitFor({ timeout: 15_000 });
   await page.locator(`${FILTER} [data-tier-performer]`).first().waitFor({ timeout: 15_000 });
   await settle(page);
-  // 关页时 `/api/facets` 那一趟 `route.fetch` 可能还在路上，它落空不算失败。
-  return { ...opened, counts, close: async () => {
-    await page.unrouteAll({ behavior: 'ignoreErrors' });
-    await opened.close();
-  } };
+  return { ...opened, counts };
 }
 
-const tag = (page: Page, key: string) => page.locator(`${FILTER} [data-catalog-tag="${key}"]`);
+const tagTrigger = (page: Page) => page.locator(`${FILTER} [data-table-column-filter="home-tags"]`);
+const tagMenu = (page: Page) => page.getByRole('dialog', { name: '标签', exact: true });
+const tag = (page: Page, key: string) => tagMenu(page).locator(`[data-filter-option="${key}"]`);
 const chips = (page: Page) => page.locator('#combo [data-combo-chip]');
 
 describe('首页筛选条', () => {
   let browser: Browser;
   before(async () => { browser = await launch(); });
   after(async () => { await browser?.close(); });
+
+  const entityReturns = [
+    { kind: 'creator', segment: 'creators', viewport: DESKTOP },
+    { kind: 'creator', segment: 'creators', viewport: PHONE },
+    { kind: 'performer', segment: 'performers', viewport: DESKTOP },
+    { kind: 'studio', segment: 'studios', viewport: DESKTOP },
+    { kind: 'series', segment: 'series', viewport: DESKTOP },
+    { kind: 'agency', segment: 'agencies', viewport: DESKTOP },
+    { kind: 'tag', segment: 'tags', viewport: DESKTOP },
+  ];
+  for (const { kind, segment, viewport } of entityReturns) {
+    it(`${viewport.name} 从 ${kind} 资料深链返回首页恢复馆藏标签，重复往返沿用首页范围`, { timeout: 60_000 }, async () => {
+      const opened = await openHome(browser, '/', viewport);
+      const { page, counts } = opened;
+      try {
+        await page.route((url) => url.pathname === '/api/entity', route => route.fulfill({ json: {
+          id: 90_102, kind, canonical_name: '演示实体', aliases: [], display_aliases: [], user_aliases: [],
+          asset_count: CATALOG.length, tags: TAGS.slice(0, 1), related_performers: [], links: [], metadata: {},
+          has_image: false, has_avatar: false, avatar_focus: null, representative_asset_id: null, entry_links: [], feed: null,
+        } }));
+        await page.route((url) => url.pathname === '/api/photos', route => route.fulfill({ json: {
+          total: 0, sample_total: 0, sets: [], items: [], has_more: false, seed: '',
+        } }));
+        await page.goto(new URL(`/${segment}/${encodeURIComponent('演示实体')}`, page.url()).href, { waitUntil: 'load' });
+        await pathIs(page, `/${segment}/90102`);
+        for (let pass = 0; pass < 2; pass += 1) {
+          await withPageDiagnostics(page, () => `${kind} 资料页就绪 ${JSON.stringify(opened.problems)}`, () =>
+            page.locator('[data-entity-filter-glass] [data-entity-readout]').waitFor({ timeout: 10_000 }));
+          await settle(page);
+          const before = counts.facets.length;
+          if (viewport.mobile) await page.getByRole('button', { name: '展开侧栏', exact: true }).click();
+          await page.locator('[data-nav=""]:visible').first().click();
+          await pathIs(page, '/');
+          await tagTrigger(page).click();
+          await tagMenu(page).locator('[data-filter-option]').last().waitFor();
+          await settle(page);
+          const queries = counts.facets.slice(before);
+          assert.ok(queries.every(url => !url.searchParams.has('scope_kind') && !url.searchParams.has('scope_name')),
+            '首页聚合仍带有资料页范围');
+          assert.ok(await tagMenu(page).locator('[data-filter-option]').count() > 1, '首页只留下资料页的标签');
+          await page.keyboard.press('Escape');
+          if (pass === 0) {
+            assert.ok(queries.length > 0, '深链首次返回首页应读取馆藏聚合');
+            await page.goBack();
+            await pathIs(page, `/${segment}/90102`);
+          }
+        }
+        assert.deepEqual(withoutPlayer(opened.problems), []);
+      } finally { await opened.close(); }
+    });
+  }
+
+  it('JAV 读数尚未返回时保持两行骨架，内容就绪后再决定合行', { timeout: 60_000 }, async () => {
+    const opened = await openHome(browser, '/?jav=1');
+    const { page } = opened;
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve });
+    try {
+      await page.route((url) => url.pathname === '/api/facets', async route => {
+        const response = await route.fetch();
+        await route.fulfill({ json: { ...await response.json(), tags: TAGS.slice(0, 1) } });
+      });
+      await page.route((url) => url.pathname === '/api/items', async route => { await waiting; await route.fallback() });
+      await page.setViewportSize({ width: 1920, height: 900 });
+      await page.reload();
+      const frame = page.locator(`${FILTER} [data-catalog-frame]`);
+      await tagTrigger(page).waitFor();
+      assert.equal(await frame.getAttribute('data-single-row'), null);
+      assert.equal(await frame.evaluate(node => node.getBoundingClientRect().height), 96);
+      release();
+      await page.locator(READOUT, { hasText: '个符合' }).waitFor();
+      await page.locator(`${FILTER} [data-catalog-frame][data-single-row]`).waitFor();
+      assert.deepEqual(opened.problems, []);
+    } finally { release(); await opened.close() }
+  });
 
   it('少量筛选项与右侧操作按容器宽度同行或分行', { timeout: 60_000 }, async () => {
     const opened = await openHome(browser);
@@ -104,7 +180,7 @@ describe('首页筛选条', () => {
       await page.setViewportSize({ width: 1920, height: 900 });
       await page.reload(); await settle(page);
       const frame = page.locator(`${FILTER} [data-catalog-frame]`);
-      await frame.locator('[data-catalog-tag]').first().waitFor();
+      await tagTrigger(page).waitFor();
       await page.locator(`${FILTER} [data-catalog-frame][data-single-row]`).waitFor();
       const wide = await frame.evaluate(element => {
         const top = element.querySelector('[data-filter-row="top"]')!.getBoundingClientRect();
@@ -133,11 +209,14 @@ describe('首页筛选条', () => {
               color: style.color, border: style.border, shadow: style.boxShadow, radius: style.borderRadius };
           });
           return { heights: candidates.map(node => ({ label: node.getAttribute('aria-label') || node.textContent,
-            height: node.getBoundingClientRect().height })), actions };
+            height: node.getBoundingClientRect().height })), actions,
+            compact: parseFloat(getComputedStyle(frame).getPropertyValue('--control-h-compact')) };
         });
-        for (const control of controls.heights) assert.equal(control.height, 30, JSON.stringify(control));
+        // 筛选条整条取紧凑档：页签、药丸、分段与两枚动作键同高。
+        assert.equal(controls.compact, 32);
+        for (const control of controls.heights) assert.equal(control.height, controls.compact, JSON.stringify(control));
         assert.deepEqual(controls.actions[0], controls.actions[1]);
-        assert.equal(controls.actions[0].width, 30);
+        assert.equal(controls.actions[0].width, controls.compact);
         assert.equal(controls.actions[0].color, 'rgb(255, 255, 255)');
         assert.match(controls.actions[0].background, /^linear-gradient\(/);
         const gap = await opened.page.evaluate(() => document.querySelector('#grid [data-media-card]')!.getBoundingClientRect().top
@@ -172,44 +251,80 @@ describe('首页筛选条', () => {
     try {
       const { page, counts } = opened;
       /* 首屏那批标签按种子从四十枚里抽，点屏幕上的第一枚，不点清单里的第一枚。 */
-      const key = (await page.locator(`${FILTER} [data-catalog-tag]`).first().getAttribute('data-catalog-tag'))!;
+      await tagTrigger(page).click();
+      const key = (await tagMenu(page).locator('[data-filter-option]').first().getAttribute('data-filter-option'))!;
       await page.evaluate((filter) => {
         const first = document.querySelector(`${filter} [data-tier-performer]`) as HTMLElement & { __kept?: boolean };
         first.__kept = true;
       }, FILTER);
-      const [items, facets] = [counts.items.length, counts.facets.length];
-      const order = () => page.locator(`${FILTER} [data-catalog-tag]`).evaluateAll((pills) =>
-        pills.map((pill) => pill.getAttribute('data-catalog-tag')));
-      const members = await order();
+      const [items, facets, summaries] = [counts.items.length, counts.facets.length, counts.summaries.length];
       /* 计数是标签的附注：隔开一段、字号降一档、字色退一档，不和标签名读成一个词。 */
       const footnote = await tag(page, key).evaluate((pill) => {
         const badge = pill.querySelector('[data-count-badge]')!;
         const [p, b] = [getComputedStyle(pill), getComputedStyle(badge)];
-        return { gap: parseFloat(b.marginLeft), smaller: parseFloat(b.fontSize) < parseFloat(p.fontSize),
+        return { gap: parseFloat(p.columnGap), smaller: parseFloat(b.fontSize) < parseFloat(p.fontSize),
           dimmer: b.color !== p.color, spaced: !/\s$/.test(badge.previousSibling?.textContent ?? '') };
       });
       assert.ok(footnote.gap >= 4, `计数离标签只有 ${footnote.gap}px`);
       assert.deepEqual([footnote.smaller, footnote.dimmer, footnote.spaced], [true, true, true],
         '计数和标签同字号、同色，或者靠空格文本节点隔开');
       await tag(page, key).click();
-      await page.locator(`${FILTER} [data-catalog-tag="${key}"][aria-pressed="true"]`).waitFor({ timeout: 2_000 });
+      await tagTrigger(page).click();
+      assert.equal(await tag(page, key).getAttribute('aria-checked'), 'true');
+      await page.keyboard.press('Escape');
       await chips(page).filter({ hasText: key }).waitFor();
       await page.locator(READOUT, { hasText: '3 个符合' }).waitFor();
       assert.equal(new URL(page.url()).searchParams.get('tag'), key);
       assert.deepEqual(counts.items.slice(items).map((url) => url.searchParams.get('tag')), [key],
         '点一枚标签应当只按新口径取一次列表');
+      assert.deepEqual(counts.summaries.slice(summaries).map((url) => url.searchParams.get('tag')), [key],
+        '独立读数应当按新口径取一次统计');
       assert.deepEqual(counts.facets.slice(facets).map((url) => url.searchParams.get('tag')), [key],
         '侧栏计数应当按新口径取一次聚合');
       /* 口径变了两排头像会按新口径再取一次（`getBarsData`），但同一位的那一格原地换数，不拆了重建。 */
       assert.equal(await page.evaluate((filter) => !!(document.querySelector(`${filter} [data-tier-performer]`) as
         (HTMLElement & { __kept?: boolean }) | null)?.__kept, FILTER), true, '加一条筛选把头像条拆了重建');
-      /* 标签条的成员与次序不动：刚点的那枚还在原位，没被挪到最前面去。 */
-      assert.deepEqual(await order(), members, '加一条筛选把标签条重排了');
       await chips(page).filter({ hasText: key }).getByRole('button').click();
       await page.locator(READOUT, { hasText: `${CATALOG.length} 个符合` }).waitFor();
-      await page.locator(`${FILTER} [data-catalog-tag="${key}"][aria-pressed="false"]`).waitFor({ timeout: 2_000 });
+      await tagTrigger(page).click();
+      assert.equal(await tag(page, key).getAttribute('aria-checked'), 'false');
+      await page.keyboard.press('Escape');
       assert.equal(await chips(page).count(), 0);
       assert.deepEqual(withoutPlayer(opened.problems), []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('头像续页失败后提示重试同一页', { timeout: 30_000 }, async () => {
+    const opened = await openHome(browser);
+    try {
+      const { page } = opened;
+      let available = false;
+      const requests: number[] = [];
+      await page.route(url => url.pathname === '/api/tops', route => {
+        const pageNumber = Number(new URL(route.request().url()).searchParams.get('page') || 0);
+        if (!pageNumber) return route.fulfill({ json: { performers: PERFORMERS.slice(0, 40), studios: [] } });
+        requests.push(pageNumber);
+        return pageNumber === 1 && !available
+          ? route.fulfill({ status: 503, json: { error: 'unavailable' } })
+          : route.fulfill({ json: { performers: pageNumber === 1 ? PERFORMERS.slice(40) : [], studios: [] } });
+      });
+      await page.reload();
+      const row = page.locator(`${FILTER} [data-catalog-tier="performers"]`);
+      await row.locator('[data-tier-performer]').first().waitFor();
+      for (let index = 0; !requests.length && index < 12; index += 1) {
+        await row.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+        await page.waitForTimeout(80);
+      }
+      const note = page.locator(FILTER).getByRole('alert').filter({ hasText: '未能加载更多头像' });
+      await note.waitFor();
+      available = true;
+      await note.getByRole('button').click();
+      await note.waitFor({ state: 'hidden' });
+      await until(() => requests.length >= 2, '没有重试首页续页');
+      assert.deepEqual(requests.slice(0, 2), [1, 1]);
+      await row.locator('[data-tier-performer]').nth(40).waitFor();
     } finally {
       await opened.close();
     }
@@ -241,14 +356,17 @@ describe('首页筛选条', () => {
     }
   });
 
-  it('排序键：按下态当场到位，网格只重取一次；再点一次同一枚翻方向', { timeout: 60_000 }, async () => {
+  it('排序下拉明确选择方向；打开菜单不重取，选择后网格只重取一次', { timeout: 60_000 }, async () => {
     const opened = await openHome(browser);
     try {
       const { page, counts } = opened;
       const key = page.locator(`${FILTER} [data-entity-sort="new"]`);
       const before = counts.items.length;
       await key.click();
-      await page.locator(`${FILTER} [data-entity-sort="new"][aria-pressed="true"]`).waitFor({ timeout: 2_000 });
+      await page.locator('[data-sort-direction-menu]').waitFor();
+      assert.equal(counts.items.length, before, '打开排序菜单时不重取作品');
+      await page.locator('[data-sort-direction-menu] [data-filter-option="desc"]').click();
+      await page.locator(`${FILTER} [data-entity-sort="new"][data-sort-current="true"]`).waitFor({ timeout: 2_000 });
       await until(() => counts.items.length > before, '换排序之后没有重取列表');
       await settle(page);
       assert.deepEqual(counts.items.slice(before).map((url) => url.searchParams.get('sort')), ['new'],
@@ -256,6 +374,7 @@ describe('首页筛选条', () => {
       /* 只数第一页：厂牌那排挂上时在右端，续要的那次空页与排序无关。 */
       assert.equal(counts.tops.filter((url) => !url.searchParams.has('page')).length, 1, '换排序不该重取两排头像');
       await key.click();
+      await page.locator('[data-sort-direction-menu] [data-filter-option="asc"]').click();
       await until(() => counts.items.length > before + 1, '翻方向之后没有重取列表');
       await settle(page);
       assert.deepEqual(counts.items.slice(before).map((url) => url.searchParams.get('dir') || ''), ['desc', 'asc']);
@@ -289,8 +408,9 @@ describe('首页筛选条', () => {
     try {
       const { page, counts } = opened;
       const before = counts.items.length;
+      const homeIds = await page.locator('#grid [data-media-card]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-id')));
       if (viewport.mobile) await page.locator('#filterBtn').click();
-      await page.locator('button[data-nav="jav"]:visible').first().click();
+      await page.locator('a[data-nav="jav"]:visible').first().click();
       await page.waitForFunction(() => location.pathname === '/' && new URLSearchParams(location.search).get('jav') === '1');
       await page.getByRole('tab', { name: '馆藏', exact: true, selected: true }).waitFor();
       await page.locator('#grid [data-media-card]').first().waitFor();
@@ -302,7 +422,7 @@ describe('首页筛选条', () => {
       await page.locator(`${FILTER} input[name="jav-layout"]`).first().waitFor({ state: 'attached' });
       assert.ok(await page.locator(`${FILTER} [data-tier-performer]`).count() > 0, 'JAV 没有女优筛选');
       assert.ok(await page.locator(`${FILTER} [data-tier-studio]`).count() > 0, 'JAV 没有厂牌筛选');
-      assert.ok(await page.locator(`${FILTER} [data-catalog-tag]`).count() > 0, 'JAV 没有标签筛选');
+      assert.ok(await tagTrigger(page).isVisible(), 'JAV 没有标签筛选');
       assert.equal(await page.getByRole('textbox', { name: '搜索作品', exact: true }).count(), 0);
       const width = await page.evaluate(() => ({
         grid: document.querySelector('#grid')!.getBoundingClientRect().width,
@@ -315,7 +435,10 @@ describe('首页筛选条', () => {
       if (viewport.mobile) await page.locator('#searchBtn').click();
       await page.locator('#q').fill('演示作品');
       await page.locator('#q').press('Enter');
-      await until(() => counts.items.length > beforeSearch, '作品搜索没有重取 JAV 馆藏');
+      await withPageDiagnostics(page, '作品搜索没有按搜索词重取 JAV 馆藏', () => until(
+        () => counts.items.slice(beforeSearch).some(url => url.searchParams.get('q') === '演示作品'),
+        () => JSON.stringify({ url: page.url(), list: counts.items.slice(beforeSearch).map(url => url.search),
+          summaries: counts.summaries.map(url => url.search) })));
       assert.equal(counts.items.at(-1)?.searchParams.get('jav'), '1');
       assert.equal(counts.items.at(-1)?.searchParams.get('q'), '演示作品');
       assert.equal(new URL(page.url()).searchParams.get('jav'), '1');
@@ -323,22 +446,28 @@ describe('首页筛选条', () => {
       if (viewport.mobile) await page.locator('#searchBack').click();
       await page.getByRole('tab', { name: '发现', exact: true }).click();
       await page.getByRole('tab', { name: '发现', exact: true, selected: true }).waitFor();
-      assert.equal(await page.locator('#javLibraryHeader').isVisible(), false);
+      assert.equal(await page.locator('#javLibraryHeader').isVisible(), true, '换分区后页头仍是常驻的那一棵');
+      // 页签在常驻页头里立刻选中，分区正文随后才挂上：等正文到了再换下一个分区。
+      await settle(page);
       await page.getByRole('tab', { name: '想要', exact: true }).click();
       await page.getByRole('tab', { name: '想要', exact: true, selected: true }).waitFor();
+      await settle(page);
       await page.getByRole('tab', { name: '馆藏', exact: true }).click();
       await page.getByRole('tab', { name: '馆藏', exact: true, selected: true }).waitFor();
       await page.locator('#grid [data-media-card]').first().waitFor();
       assert.equal(await page.locator(`${FILTER} input[name="jav-layout"][value="big"]`).isChecked(), true);
       const box = await layout(page);
       assert.ok(box.scrollWidth <= box.viewportWidth, 'JAV 页面横向溢出');
+      await settle(page);
+      const beforeHome = counts.items.length;
       if (viewport.mobile) await page.locator('#filterBtn').click();
-      await page.locator('button[data-nav=""]:visible').first().click();
+      await page.locator('a[data-nav=""]:visible').first().click();
       await page.waitForFunction(() => location.pathname === '/' && !new URLSearchParams(location.search).has('jav'));
       await page.locator(`${FILTER} input[name="home-layout"]`).first().waitFor({ state: 'attached' });
       await page.locator(READOUT, { hasText: '个符合' }).waitFor();
       await settle(page);
-      assert.notEqual(counts.items.at(-1)?.searchParams.get('jav'), '1');
+      assert.equal(counts.items.length, beforeHome, '返回首页沿用原来的目录缓存');
+      assert.deepEqual(await page.locator('#grid [data-media-card]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-id'))), homeIds);
       assert.equal(await page.locator('#javLibraryHeader').isVisible(), false);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
@@ -347,23 +476,31 @@ describe('首页筛选条', () => {
   });
   }
 
-  it('未归属跟着地址走：侧栏回首页按全库取，后退回到带它的地址再按它取', { timeout: 60_000 }, async () => {
+  it('未归属随首页位置保留，撤掉筛选后取全库，后退恢复未归属缓存', { timeout: 60_000 }, async () => {
     const opened = await openHome(browser, '/?owner=none');
     try {
       const { page, counts } = opened;
       assert.equal(counts.items.at(-1)?.searchParams.get('owner'), 'none', '地址上的未归属没有进列表请求');
       let before = counts.items.length;
+      const mainCards = page.locator('#grid [data-media-grid] > [data-media-card]');
+      const filteredIds = await mainCards.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-id')));
       await page.locator('[data-nav=""]:visible').first().click();
-      await page.waitForFunction(() => location.pathname === '/' && !location.search);
-      await until(() => counts.items.length > before, '回首页之后没有重取列表');
       await settle(page);
-      assert.equal(counts.items.at(-1)?.searchParams.has('owner'), false, '回首页之后还带着未归属');
+      assert.equal(new URL(page.url()).searchParams.get('owner'), 'none');
+      assert.equal(counts.items.length, before, '点击当前栏目保留筛选');
+      await chips(page).filter({ hasText: '未归属' }).getByRole('button').click();
+      await page.waitForFunction(() => !new URLSearchParams(location.search).has('owner'));
+      await until(() => counts.items.length > before, '撤掉未归属之后没有重取列表');
+      await settle(page);
+      assert.equal(counts.items.at(-1)?.searchParams.has('owner'), false);
+      assert.equal(await mainCards.count(), CATALOG.length);
       before = counts.items.length;
       await page.goBack();
       await page.waitForFunction(() => new URLSearchParams(location.search).get('owner') === 'none');
-      await until(() => counts.items.length > before, '后退之后没有重取列表');
       await settle(page);
-      assert.equal(counts.items.at(-1)?.searchParams.get('owner'), 'none', '后退回来没有按地址上的未归属取');
+      assert.equal(counts.items.length, before, '后退恢复已取得的未归属结果');
+      assert.equal(await chips(page).filter({ hasText: '未归属' }).count(), 1);
+      assert.deepEqual(await mainCards.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-id'))), filteredIds);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();
@@ -424,13 +561,16 @@ describe('首页筛选条', () => {
           const { left, width } = node.getBoundingClientRect();
           return { left: Math.round(left), width: Math.round(width) };
         };
+        const glide = document.querySelector(`${filter} [data-view-glide]`);
         return {
-          glide: rect(document.querySelector(`${filter} [data-view-glide]`)),
+          glide: rect(glide),
+          sheen: glide ? getComputedStyle(glide).backgroundImage : '',
           key: rect(document.querySelector(`${filter} [data-catalog-view][aria-pressed="true"]`)),
         };
       }, FILTER);
       assert.ok(back.glide && back.key && Math.abs(back.glide.left - back.key.left) <= 1
         && Math.abs(back.glide.width - back.key.width) <= 1, `玻璃没有垫在当前视图下面 ${JSON.stringify(back)}`);
+      assert.match(back.sheen, /^linear-gradient\(/, '首页滑块使用玻璃高光');
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();
@@ -478,6 +618,41 @@ describe('首页筛选条', () => {
       }
       const measured = await layout(page);
       assert.deepEqual(measured.offenders, [], `筛选条把页面撑宽了：${measured.offenders.join('、')}`);
+      assert.deepEqual(withoutPlayer(opened.problems), []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('上次两排都没人：再进首页时取回之前不铺两排占位，浮层不随取回移位', { timeout: 60_000 }, async () => {
+    const opened = await openHome(browser);
+    try {
+      const { page } = opened;
+      let delay = 0;
+      // 后注册的先拦：这一组两排都没人，第二次进页拖住三秒，量的就是取回之前那一刻。
+      await page.route((url) => url.pathname === '/api/tops', async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        await route.fulfill({ json: { performers: [], studios: [] } });
+      });
+      await page.reload();
+      await page.locator(`${FILTER} [data-catalog-root]:not([data-loading])`).waitFor();
+      await settle(page);
+      delay = 3_000;
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const frame = page.locator(`${FILTER} [data-catalog-frame]`);
+      await frame.waitFor();
+      const read = () => page.evaluate((filter) => ({
+        rows: document.querySelectorAll(`${filter} [data-catalog-tier]`).length,
+        loading: !!document.querySelector(`${filter} [data-catalog-root][data-loading]`),
+        top: Math.round(document.querySelector(`${filter} [data-catalog-frame]`)!.getBoundingClientRect().top),
+      }), FILTER);
+      const waiting = await read();
+      assert.deepEqual({ rows: waiting.rows, loading: waiting.loading }, { rows: 0, loading: true }, JSON.stringify(waiting));
+      await page.locator(`${FILTER} [data-catalog-root]:not([data-loading])`).waitFor({ timeout: 10_000 });
+      await settle(page);
+      const done = await read();
+      assert.equal(done.rows, 0);
+      assert.ok(Math.abs(done.top - waiting.top) <= 1, `取回后浮层移位：${waiting.top} → ${done.top}`);
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();

@@ -28,7 +28,11 @@
 .peach-react [data-item-gallery] { display: flex; flex-direction: column; justify-content: center; align-items: center; }
 .peach-react [data-item-gallery] > [class~="video-js"] { order: 0; flex: none; }
 .peach-react [data-item-gallery] > [data-carousel-below] { order: 1; flex: none; }
-.peach-react [data-item-gallery]:not([data-item-picture]) > [data-jav-preview-toggle] { left: 64px; }
+.peach-react [data-item-media] > [data-player-toolbar] { position: absolute; z-index: 8; top: 11px; left: 11px; right: 59px; display: flex; flex-wrap: wrap; align-items: center; gap: 7px; pointer-events: none; }
+.peach-react [data-player-toolbar] > :is([data-player-stats-slot], [data-player-net-slot]) { display: contents; }
+.peach-react [data-player-toolbar] :is([data-player-stats-button], [data-player-net], [data-jav-preview-toggle]) { position: relative; top: auto; left: auto; flex: none; }
+.peach-react [data-player-toolbar] button { pointer-events: auto; }
+.peach-react [data-item-gallery][data-item-picture] [data-player-toolbar] > :is([data-player-stats-slot], [data-player-net-slot]) { display: none; }
 .peach-react [data-item-gallery][data-item-picture] > :is([class~="video-js"], video, [data-item-gate], #playerStatsBtn, #playerStats, #playerNet, [data-ambient-canvas]) { display: none; }
 .peach-react [data-catalog-picture] { display: block; width: 100%; height: auto; max-height: calc(76vh - 112px); object-fit: contain; min-height: 0; }
 .peach-react [data-item-gallery][data-item-picture] > [role="note"] { margin: 24px; }
@@ -38,7 +42,7 @@
   height: 100%;
   aspect-ratio: auto;
   border-radius: inherit;
-  background: var(--sunk);
+  background: var(--color-background-secondary-default);
   border: 1px dashed var(--meter);
   display: flex;
   flex-direction: column;
@@ -47,9 +51,9 @@
   gap: 10px;
   cursor: pointer;
 }
-:where(.peach-react [data-item-detail] [data-item-gate]) b { font-size: var(--fs-md); }
+:where(.peach-react [data-item-detail] [data-item-gate]) b { font-size: var(--text-body-regular); }
 /* 来源徽标自己的字色（`.srcbig.metered` 那一档）要留着，这两条的权重不能高过它。 */
-:where(.peach-react [data-item-detail] [data-item-gate]) span { font-size: var(--fs-xs); color: var(--muted); }
+:where(.peach-react [data-item-detail] [data-item-gate]) > span { font-size: var(--text-caption-1-regular); color: var(--color-text-secondary); }
 /* 脱盘：实线框、页面底色，说明一句一行居中；「重新检测」是这一块唯一的动作。 */
 .peach-react [data-item-detail] [data-item-gate="offline"] {
   cursor: default;
@@ -57,25 +61,34 @@
   gap: 7px;
   min-height: 220px;
   padding: 24px;
-  background: var(--ground);
-  color: var(--ink);
+  background: var(--color-background-secondary-default);
+  color: var(--color-text-primary);
 }
 .peach-react [data-item-detail] [data-item-gate="offline"] b { letter-spacing: .08em; }
-.peach-react [data-item-detail] [data-item-gate="offline"] span {
+.peach-react [data-item-detail] [data-item-gate="offline"] > span {
   max-width: 34ch;
   text-align: center;
   line-height: 1.6;
-  color: var(--ink-2);
+  color: var(--color-text-secondary);
 }
 .peach-react [data-item-detail] [data-item-gate="offline"] button { cursor: pointer; margin-top: 4px; }
 
 /* ── 队列行 ──
-   徽章和标题同一行，标题那一行自己是 flex 容器：`[data-mix-item-text]` 的 b/span 都是块级的，并排只能靠
-   这一层，`min-width:0` 才让中段省略照旧按剩余宽度算。 */
-.peach-react [data-mix-queue] [data-queue-head] { display: flex; align-items: center; gap: 5px; margin-top: 0; color: var(--ink); }
+   第一行只有番号与标题，`min-width:0` 让中段省略按整行宽度算。第二行是版本字样（每段一枚）加署名，
+   署名的人像字形与字色同「接着看」卡的 `data-media-who`。`[data-mix-item-text]` 下的 span 默认是
+   块级灰字，第二行这几层要压回行内。
+   队列也出现在视频墙里，墙在自己身上改写 `--ink`、`--ink-2`、`--muted`、`--hover`
+   （`../video-wall/video-wall.css`），所以这一段的颜色读这组遗留变量，不直接读 Board token。 */
+.peach-react [data-mix-queue] [data-queue-head] { display: flex; align-items: center; margin-top: 0; color: var(--ink); }
 .peach-react [data-mix-queue] [data-queue-head] b { flex: 1; min-width: 0; }
-/* 版本字样最多占一半：长字样自己省略，番号总留得下。 */
-.peach-react [data-mix-queue] [data-queue-edition] { flex: 0 1 auto; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: normal; }
+.peach-react [data-mix-queue] [data-queue-head] [data-queue-title] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peach-react [data-mix-queue] [data-queue-meta] { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 4px; overflow: hidden; }
+.peach-react [data-mix-queue] [data-queue-meta] > span { flex: 0 1 auto; min-width: 0; margin-top: 0; }
+.peach-react [data-mix-queue] [data-queue-edition] { flex: none; font-style: normal; white-space: nowrap; }
+.peach-react [data-mix-queue] [data-queue-meta] > [data-queue-edition] + span { margin-left: 2px; }
+.peach-react [data-mix-queue] [data-queue-who] { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); }
+.peach-react [data-mix-queue] [data-queue-who] > span { display: block; margin-top: 0; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peach-react [data-mix-queue] [data-queue-who] svg { width: var(--icon-inline); height: var(--icon-inline); flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 /* 播放列表的顺序靠拖，每格右上角只剩抓手和移出，压在缩略图上，深色半透明底。 */
 .peach-react [data-mix-queue] [data-queue-edit] {
   position: absolute;
@@ -87,7 +100,7 @@
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: var(--control-radius);
+  border-radius: var(--radius-2lg);
   background: rgba(0, 0, 0, .62);
   color: #fff;
 }
@@ -97,7 +110,7 @@
   width: 26px;
   height: 26px;
   border: 0;
-  border-radius: var(--control-radius);
+  border-radius: var(--radius-2lg);
   background: transparent;
   color: #fff;
   padding: 0;
@@ -111,10 +124,10 @@
 /* ── 标题 ──
    默认折成两行：番号在前、正文在后，两行够认出是哪一部；正文动辄五六行，整段摊开会把评分、标签
    和动作全推到折叠线以下。真溢出时标题下面那排键最前面多一枚展开键，没溢出就不画它（判定在
-   `DetailTitle` 的 ResizeObserver 里）。来源徽标是行内块、站在第一行开头，随文字一起被折。那排键
+   `useFoldedTitle` 的 ResizeObserver 里）。来源徽标是行内块、站在第一行开头，随文字一起被折。那排键
    自成一行排在标题下面：夹在被折的文字末尾会一起被裁掉。徽标盒与一行等高、贴行顶，字形居中
    就落在这一行的正中；`middle` 对的是基线上方半个 x 高，番号的大写和汉字看着都比徽标高。 */
-.peach-react [data-item-detail] [data-item-title] { display: block; margin-bottom: 10px; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-item-title] { display: block; margin-bottom: 10px; }
 .peach-react [data-item-detail] [data-item-title] [class~="srcbig"] {
   display: inline-grid;
   vertical-align: top;
@@ -123,52 +136,55 @@
   margin: 0 8px 0 0;
   place-items: center;
 }
-.peach-react [data-item-detail] [data-item-title] [data-title-line] { min-width: 0; margin: 0; line-height: 1.75; }
-.peach-react [data-item-detail] [data-detail-title] {
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-item-title] [data-title-line] { min-width: 0; margin: 0; line-height: 1.75; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-detail-title] {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
   overflow: hidden;
 }
-.peach-react [data-item-detail] [data-detail-title][data-expanded] { display: block; -webkit-line-clamp: unset; line-clamp: unset; }
-.peach-react [data-item-detail] [data-detail-title][data-foldable] { cursor: pointer; }
-/* 展开、取景与两枚文件键：26px 的纯图标方键。图标必须显式写 stroke/fill，Lucide 是描边路径，
-   缺了就被按默认 fill:black 画成黑块。在线条目没有那两枚文件键，标题又没溢出时这一排里一枚
-   可见的键都没有，整行连边距一起收掉。 */
-.peach-react [data-item-detail] [data-title-tools] { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; flex-wrap: nowrap; }
-.peach-react [data-item-detail] [data-title-tools]:not(:has(button:not([hidden]))) { display: none; }
-.peach-react [data-item-detail] [data-title-tools] button {
-  width: 26px;
-  height: 26px;
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-detail-title][data-expanded] { display: block; -webkit-line-clamp: unset; line-clamp: unset; }
+/* 番号段同卡片标题（media-card.css）：拆成行内的几枚，放不下的整枚折到下一行。整块不折时，
+   窄屏下它会整段掉到第二行，第一行只剩来源徽标，标题被两行上限挤得一个字不剩。 */
+.peach-react [data-item-detail] [data-detail-title] [class~="ui-javidentity"] { display: inline; white-space: normal; }
+.peach-react [data-item-detail] [data-detail-title] [class~="javedition"] { margin-left: 5px; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-detail-title][data-foldable] { cursor: pointer; }
+/* 标题下方的操作共用行内档的图标方键。Lucide 使用描边路径，
+   显式设置 stroke/fill，保持图标轮廓。 */
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-title-tools] { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; flex-wrap: nowrap; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-title-tools]:not(:has(:is(button, [data-title-tool-link]):not([hidden]))) { display: none; }
+.peach-react :is([data-detail-edit-control]:where(:not([data-media-overlay-action])), :is([data-item-detail], [data-follow-detail]) [data-title-tools] :is(button, a:where([data-title-tool-link]))) {
+  width: var(--control-h-inline);
+  height: var(--control-h-inline);
   display: inline-grid;
   place-items: center;
   flex: none;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--muted);
+  border: 1px solid var(--color-border-button-default);
+  border-radius: var(--radius-lg);
+  background: var(--color-background-primary-default);
+  color: var(--color-text-secondary);
   padding: 0;
   line-height: 1;
   cursor: pointer;
 }
-.peach-react [data-item-detail] [data-title-tools] button[hidden] { display: none; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-title-tools] button[hidden] { display: none; }
 /* 取景键包在一层 24px 行高的块级宿主里，按钮按 inline-grid 落在行框基线上，这一排高 26.5px，
    同排的键居中后下移 0.25px，侧栏下方各块的纵向位置都以这一排为准。 */
 .peach-react [data-item-detail] [data-title-tools] [data-cover-crop-host] { display: contents; }
-.peach-react [data-item-detail] [data-title-tools] button svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; }
-.peach-react [data-item-detail] [data-title-tools] button > svg {
+.peach-react :is([data-detail-edit-control]:where(:not([data-media-overlay-action])), :is([data-item-detail], [data-follow-detail]) [data-title-tools] :is(button, a:where([data-title-tool-link]))) svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; }
+.peach-react :is([data-detail-edit-control]:where(:not([data-media-overlay-action])), :is([data-item-detail], [data-follow-detail]) [data-title-tools] :is(button, a:where([data-title-tool-link]))) > svg {
   display: block;
   margin: 0;
   flex-shrink: 0;
   align-self: center;
   justify-self: center;
 }
-.peach-react [data-item-detail] [data-title-tools] button:hover { background: var(--hover); color: var(--ink); }
-.peach-react [data-item-detail] [data-title-tools] button:disabled {
-  background: var(--sunk);
-  border-color: var(--line-soft);
-  color: var(--muted);
+.peach-react :is([data-detail-edit-control]:where(:not([data-media-overlay-action])), :is([data-item-detail], [data-follow-detail]) [data-title-tools] :is(button, a:where([data-title-tool-link]))):hover { background: var(--color-background-primary-hover); color: var(--color-text-primary); }
+.peach-react :is([data-detail-edit-control]:where(:not([data-media-overlay-action])), :is([data-item-detail], [data-follow-detail]) [data-title-tools] button):disabled {
+  background: var(--color-background-secondary-default);
+  border-color: var(--color-separator-border);
+  color: var(--color-text-secondary);
   cursor: not-allowed;
 }
 .peach-react [data-item-detail] [data-title-state] {
@@ -176,8 +192,8 @@
   min-width: 0;
   flex: 1 1 100%;
   margin: -4px 0 10px;
-  font-size: var(--fs-xs);
-  color: var(--muted);
+  font-size: var(--text-caption-1-regular);
+  color: var(--color-text-secondary);
 }
 .peach-react [data-item-detail] [data-title-state]:empty { display: none; }
 
@@ -191,42 +207,18 @@
    空心，再把指针那一颗和它左边的填上。`:has(~ …:hover)` 是这里唯一需要的「前一个兄弟」——把 DOM
    倒过来写也能做到，代价是读屏和 Tab 顺序跟着倒过来。 */
 .peach-react [data-item-detail] [data-item-rating] { display: flex; align-items: center; gap: 8px; margin: -6px 0 10px; }
-.peach-react [data-item-detail] [data-rating-stars] { display: inline-flex; align-items: center; gap: 2px; margin-left: -4px; }
-.peach-react [data-item-detail] [data-rate] {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--control-radius);
-  background: transparent;
-  color: var(--rating);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-.peach-react [data-item-detail] [data-rate] svg {
-  width: 19px;
-  height: 19px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.peach-react [data-item-detail] [data-rate][data-on="true"] svg { fill: currentColor; }
-.peach-react [data-item-detail] [data-rating-stars]:hover button[data-rate] svg { fill: none; }
-.peach-react [data-item-detail] [data-rating-stars]:hover button[data-rate]:hover svg,
-.peach-react [data-item-detail] [data-rating-stars]:hover button[data-rate]:has(~ [data-rate]:hover) svg { fill: currentColor; }
-.peach-react [data-item-detail] [data-rate]:focus-visible { outline: 2px solid var(--tungsten); outline-offset: 2px; }
-.peach-react [data-item-detail] [data-rating-value] { color: var(--muted); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.peach-react [data-item-detail] [data-rating-stars] { margin-left: -4px; }
+/* 「正在补全」排在标题工具与星级之间：星形在 26px 方块里上下各空约 4px，下边距少给这 4px，上下印出来都是 14px。 */
+.peach-react [data-item-detail] [data-pending-work] { margin: 0 0 12px; }
+.peach-react [data-item-detail] [data-rating-value] { color: var(--color-text-secondary); font-size: var(--text-caption-1-regular); font-variant-numeric: tabular-nums; }
 
 /* ── 规格行 ──
    产地那一条是能点开的集合，其余几条是读数。按钮只脱掉浏览器默认外观，位置、字号和颜色与读数
    同一套，两者在同一行上不能高低不齐。 */
-.peach-react [data-item-detail] [data-spec-item] { display: inline-flex; align-items: center; gap: 5px; }
-.peach-react [data-item-detail] [data-spec-item] svg {
-  width: 15px;
-  height: 15px;
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-spec-item] { display: inline-flex; align-items: center; gap: 5px; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-spec-item] svg {
+  width: var(--icon-inline);
+  height: var(--icon-inline);
   flex: none;
   stroke: currentColor;
   fill: none;
@@ -235,11 +227,11 @@
   stroke-linejoin: round;
 }
 .peach-react [data-item-detail] [data-open-region] { border: 0; background: transparent; padding: 0; font: inherit; color: inherit; cursor: pointer; }
-.peach-react [data-item-detail] [data-open-region]:hover { color: var(--ink); }
+.peach-react [data-item-detail] [data-open-region]:hover { color: var(--color-text-primary); }
 
 /* ── 出演与署名 ──
    按类别分组：组标题在上，同类横向排开并按需换行；每个名字独占一行会让共演作品撑满整个侧栏。
-   组标题、头像和名字共用左边缘，详情栏里的所有身份信息都从内容区起点对齐。 */
+   名字在头像正下方居中；格比头像宽，整排往左让出半个差值，头像左缘仍和组标题对齐。 */
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-item-identity] { display: flex; flex-direction: column; gap: 14px; margin: 0 0 18px; }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-identity-primary] { display: flex; flex-wrap: wrap; gap: 14px 26px; align-items: flex-start; }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-identity-primary] > [data-id-group] { width: max-content; max-width: 100%; }
@@ -247,19 +239,22 @@
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-group="performer"] { --id-cell: 58px; }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-label] {
   margin: 0 0 7px;
-  font-size: var(--fs-xs);
+  font-size: var(--text-caption-1-regular);
   font-weight: 400;
-  color: var(--muted);
+  color: var(--color-text-secondary);
   letter-spacing: .04em;
 }
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-row] { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-start; }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-row] {
+  display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-start;
+  margin-inline-start: calc((var(--id-face, 46px) - var(--id-cell, 62px)) / 2);
+}
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-group="performer"] [data-id-row] { gap: 10px; }
 /* 有实体 id 的格是入口（`data-entity-kind`），「未归属」指向一个集合，样式同源；没有 id 的只是
    一个名字，不给指针。可点的身份只用颜色、头像描边反馈，不用下划线。 */
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell] {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 5px;
   width: var(--id-cell, 62px);
   border: 0;
@@ -269,11 +264,11 @@
   cursor: default;
 }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]) {
-  color: var(--tungsten);
+  color: var(--color-border-focus-ring);
   cursor: pointer;
   text-decoration: none;
 }
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover { color: var(--ink); }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover { color: var(--color-text-primary); }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell][hidden] { display: none; }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-face] {
   position: relative;
@@ -281,20 +276,19 @@
   height: var(--id-face, 46px);
   border-radius: 50%;
   overflow: hidden;
-  background: var(--sunk);
-  color: var(--muted);
+  background: var(--media-placeholder);
+  color: var(--color-text-secondary);
   display: grid;
   place-items: center;
-  font-size: var(--fs-md);
+  font-size: var(--text-body-regular);
 }
-/* 没有图的头像（BoardUI avatar 的首字盘）：主文字色 10% 混底、次文字色首字，不与卡片底同色。 */
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-face]:not(:has(img)) {
-  background: color-mix(in srgb, var(--color-text-primary) 10%, var(--color-background-primary-default));
+/* 没有图的头像（BoardUI avatar 的首字盘）：底照上面那块占位底，首字用次文字色。 */
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-face]:not(:has(img:not([hidden]))) {
   color: var(--color-text-secondary);
 }
-/* `#fff` 与首字母只在取不到图时露出来：厂牌标识文件是自带边距的不透明方图，图片那条 cover
-   铺满整格，不再另给 logo 格加 padding 和 contain。 */
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell="studio"] [data-id-face] { border-radius: var(--surface-radius); background: #fff; color: #555; }
+/* 厂牌标识文件是自带边距的不透明方图，图片那条 cover 铺满整格，不再另给 logo 格加 padding 和
+   contain；取不到图时露出来的还是同一块占位底和首字母。 */
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell="studio"] [data-id-face] { border-radius: var(--radius-surface); }
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-face] img {
   position: absolute;
   inset: 0;
@@ -307,19 +301,19 @@
 /* 行高必须容得下下伸部：1.25 在 12px 下只有 15px 行框，而这里同时开着 overflow:hidden 截省略号，
    「Prestige」的 g 尾巴会被切掉。 */
 .peach-react :is([data-item-detail], [data-follow-detail]) [data-id-name] {
-  font-size: var(--fs-xs);
+  font-size: var(--text-caption-1-regular);
   line-height: 1.5;
-  text-align: left;
+  text-align: center;
   width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ink-2);
+  color: var(--color-text-secondary);
 }
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover [data-id-face] { box-shadow: 0 0 0 2px var(--ink-2); }
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover [data-id-name] { color: var(--ink); }
-.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell][data-entity-kind]:focus-visible { outline: 2px solid var(--tungsten); outline-offset: 2px; }
-.peach-react [data-item-detail] [data-cast-more] {
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover [data-id-face] { box-shadow: 0 0 0 2px var(--color-text-secondary); }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell]:is([data-entity-kind], [data-open-unowned]):hover [data-id-name] { color: var(--color-text-primary); }
+.peach-react :is([data-item-detail], [data-follow-detail]) [data-id-cell][data-entity-kind]:focus-visible { outline: 2px solid var(--color-border-focus-ring); outline-offset: 2px; }
+.peach-react [data-item-detail] [data-cast-trigger] {
   align-self: center;
   margin: 0;
 }
@@ -332,8 +326,8 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ink-2);
-  font-size: var(--fs-sm);
+  color: var(--color-text-secondary);
+  font-size: var(--text-body-2-regular);
   line-height: 1.4;
   text-align: left;
   white-space: normal;
@@ -342,8 +336,8 @@
   cursor: default;
 }
 .peach-react [data-item-detail] [data-series-link] svg {
-  width: 16px;
-  height: 16px;
+  width: var(--icon-inline);
+  height: var(--icon-inline);
   margin-top: 1px;
   flex: none;
   stroke: currentColor;
@@ -351,128 +345,8 @@
   stroke-width: 2;
 }
 .peach-react [data-item-detail] button[data-series-link] { cursor: pointer; }
-.peach-react [data-item-detail] button[data-series-link]:hover { color: var(--tungsten); }
+.peach-react [data-item-detail] button[data-series-link]:hover { color: var(--color-border-focus-ring); }
 
-/* ── 标签 ──
-   左半边点下去是按这个标签筛选，右半边是删除；两边都有悬停反馈，筛选那边没有选中态，照孤立按钮
-   的写法抬填充。 */
-.peach-react [data-item-detail] [data-detail-tag] {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--line);
-  border-radius: var(--tag-radius);
-  background: var(--tag-fill);
-  overflow: hidden;
-  min-height: 30px;
-  max-width: 100%;
-}
-.peach-react [data-item-detail] [data-detail-tag] button { border: 0; background: transparent; color: var(--ink-2); cursor: pointer; height: 28px; }
-/* 长标签单行省略：按钮高度定死 28px，折成两行时第二行会被切掉一半。全名在 title 上。 */
-.peach-react [data-item-detail] [data-detail-tag] [data-tag] { min-width: 0; padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.peach-react [data-item-detail] [data-detail-tag] [data-remove-tag] { width: 28px; padding: 0; display: grid; place-items: center; color: var(--muted); }
-.peach-react [data-item-detail] [data-detail-tag] [data-tag]:hover { background: var(--hover); color: var(--ink); }
-.peach-react [data-item-detail] [data-detail-tag] [data-remove-tag]:hover {
-  color: var(--drop);
-  background: color-mix(in srgb, var(--drop) 12%, transparent);
-}
-.peach-react [data-item-detail] [data-detail-tag] svg,
-.peach-react [data-item-detail] [data-tag-plus] svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; }
-.peach-react [data-item-detail] [data-tag-plus] {
-  width: 30px;
-  height: 30px;
-  border: 1px dashed var(--line);
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-.peach-react [data-item-detail] [data-tag-plus]:hover { background: var(--hover); color: var(--ink); }
-
-/* 标签选择器：挂在标签行下面的磨砂浮层；进出场与全站菜单同一对关键帧（`board.css` 的
-   `board-menu-in` / `board-menu-out`），`leaving` 由 `dismissMenu` 挂上。手机上贴底、单列。 */
-.peach-react [data-item-detail] [data-tag-picker] {
-  position: absolute;
-  z-index: 120;
-  left: 12px;
-  right: 12px;
-  top: calc(100% + 8px);
-  max-height: min(480px, 70vh);
-  overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--ink) 15%, transparent);
-  border-radius: var(--floating-radius);
-  background: var(--frost-panel);
-  box-shadow: 0 24px 70px -24px #000;
-  backdrop-filter: saturate(1.8) blur(20px);
-  -webkit-backdrop-filter: saturate(1.8) blur(20px);
-}
-.peach-react [data-item-detail] [data-tag-picker][hidden] { display: none; }
-.peach-react [data-item-detail] [data-tag-picker]:not([hidden]) { animation: board-menu-in .15s ease-out backwards; transform-origin: top left; }
-.peach-react [data-item-detail] [data-tag-picker][class~="leaving"] { animation: board-menu-out .15s ease-out forwards; }
-.peach-react [data-item-detail] [data-tag-search] {
-  height: 54px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 14px;
-  border-bottom: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
-}
-.peach-react [data-item-detail] [data-tag-search] svg {
-  width: 20px;
-  height: 20px;
-  stroke: currentColor;
-  fill: none;
-  stroke-width: 2;
-  color: var(--muted);
-}
-/* 内边距与占位字色用浏览器默认值：岛的 Preflight 把它们清成 0 与半透明 currentColor，`revert` 退回 UA 值。 */
-.peach-react [data-item-detail] [data-tag-search] input {
-  min-width: 0;
-  flex: 1;
-  padding: revert;
-  border: 0;
-  background: transparent;
-  outline: 0;
-  font-size: var(--fs-lg);
-}
-.peach-react [data-item-detail] [data-tag-search] input::placeholder { color: revert; }
-.peach-react [data-item-detail] [data-tag-body] { max-height: calc(min(480px, 70vh) - 54px); overflow: auto; padding: 12px; }
-.peach-react [data-item-detail] [data-tag-section] + [data-tag-section] {
-  border-top: 1px solid color-mix(in srgb, var(--ink) 9%, transparent);
-  margin-top: 12px;
-  padding-top: 12px;
-}
-.peach-react [data-item-detail] [data-tag-section] h4 {
-  margin: 0 0 8px;
-  color: var(--muted);
-  font-size: var(--fs-xs);
-  letter-spacing: .12em;
-  font-weight: 600;
-}
-.peach-react [data-item-detail] [data-tag-grid] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 12px; }
-.peach-react [data-item-detail] [data-pick] {
-  min-width: 0;
-  height: 34px;
-  border: 0;
-  border-radius: var(--control-radius);
-  background: transparent;
-  color: var(--ink-2);
-  padding: 0 9px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-  cursor: pointer;
-}
-.peach-react [data-item-detail] [data-pick]:is(:hover, [data-active], [aria-pressed="true"]) { background: var(--hover); color: var(--ink); }
-.peach-react [data-item-detail] [data-pick-name] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.peach-react [data-item-detail] [data-pick-count] { margin-left: auto; color: var(--muted); font-size: var(--fs-xs); }
-.peach-react [data-item-detail] [data-pick] svg { width: 14px; height: 14px; flex: none; }
-@media (max-width: 760px) {
-  .peach-react [data-item-detail] [data-tag-picker] { position: fixed; left: 12px; right: 12px; top: auto; bottom: 12px; }
-  .peach-react [data-item-detail] [data-tag-grid] { grid-template-columns: 1fr; }
-}
 
 /* ── 观看轨迹 ──
    两格读数并排，各自一张浅底卡：上面一行名称与百分比，下面一条 4px 的轨。离开位置那条画看过的
@@ -484,24 +358,24 @@
   padding: 0;
   margin: 8px 0 16px;
 }
-.peach-react [data-item-detail] [data-trace-metric] { min-width: 0; padding: 14px 12px; background: var(--surface); border-radius: 12px; }
+.peach-react [data-item-detail] [data-trace-metric] { min-width: 0; padding: 14px 12px; background: var(--color-background-primary-default); border-radius: var(--radius-xl); }
 .peach-react [data-item-detail] [data-trace-label] {
   display: flex;
   justify-content: space-between;
   gap: 8px;
   margin: 0 0 12px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 18px;
+  color: var(--color-text-secondary);
+  font-size: var(--text-body-2-regular);
+  line-height: var(--text-body-2-regular--line-height);
   font-variant-numeric: tabular-nums;
 }
-.peach-react [data-item-detail] [data-trace-label] > span:last-child { color: var(--ink); font-variant-numeric: tabular-nums; }
+.peach-react [data-item-detail] [data-trace-label] > span:last-child { color: var(--color-text-primary); font-variant-numeric: tabular-nums; }
 .peach-react [data-item-detail] [data-trace-bar] {
   position: relative;
   height: 4px;
-  background: var(--line);
+  background: var(--color-border-button-default);
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 .peach-react [data-item-detail] [data-trace-bar] u {
   position: absolute;
@@ -515,7 +389,7 @@
   top: -3px;
   bottom: -3px;
   width: 2px;
-  background: var(--tungsten);
+  background: var(--color-border-focus-ring);
   border-radius: var(--pill-radius);
 }
 .peach-react [data-item-detail] [data-trace-bar] [data-trace-real] { background: color-mix(in srgb, var(--keep) 40%, transparent); }
@@ -523,15 +397,14 @@
 /* ── 操作键条里作品详情才有的几枚 ──
    这一排里的色相各自指向一种判断（红=不合口味、绿=看过、橙=回收），喜欢与加入播放列表是整理动作，
    同走中性墨色；加入播放列表开的是弹层，没有按下态，只有悬停这一档。回收站那一枚推到行尾。 */
-.peach-react [data-item-detail] [data-fb="like"]:hover { color: var(--ink); background: var(--hover); }
-.peach-react [data-item-detail] [data-fb="like"][aria-pressed="true"] { color: var(--ink); background: var(--picked); }
-.peach-react [data-item-detail] [data-fb="playlist"]:hover { color: var(--ink); background: var(--hover); }
+.peach-react [data-item-detail] [data-fb="like"]:hover { color: var(--color-text-primary); background: var(--color-background-primary-hover); }
+.peach-react [data-item-detail] [data-fb="like"][aria-pressed="true"] { color: var(--color-text-primary); background: var(--color-background-tertiary-default); }
+.peach-react [data-item-detail] [data-fb="playlist"]:hover { color: var(--color-text-primary); background: var(--color-background-primary-hover); }
 .peach-react [data-item-detail] [data-fb="reason"]:is(:hover, [aria-expanded="true"], [data-has-reason="true"]) {
   color: #FF669D;
   background: color-mix(in srgb, #FF669D 12%, transparent);
 }
-.peach-react [data-item-detail] [data-fb="dispose"] { margin-left: auto; }
-.peach-react [data-item-detail] [data-fb="dispose"]:is(:hover, [aria-pressed="true"]) {
+.peach-react [data-item-detail] button[data-fb="dispose"]:is(:hover, [aria-pressed="true"]) {
   color: var(--meter);
   background: color-mix(in srgb, var(--meter) 12%, transparent);
 }
@@ -543,24 +416,9 @@
 /* ── 喜爱理由 ── */
 .peach-react [data-item-detail] [data-item-preference] { border: 0; padding: 0; margin: 0 0 14px; background: transparent; }
 .peach-react [data-item-detail] [data-item-preference][hidden] { display: none; }
-.peach-react [data-item-detail] [data-item-preference] textarea {
-  display: block;
-  width: 100%;
-  min-height: 62px;
-  resize: vertical;
-  padding: 8px 9px;
-  color: var(--ink);
-  background: var(--ground);
-  border: 1px solid var(--line);
-  border-radius: var(--control-radius);
-  line-height: 1.5;
-  font-size: var(--fs-md);
-  transition: border-color .12s ease, box-shadow .12s ease;
-}
-.peach-react [data-item-detail] [data-item-preference] textarea:hover { border-color: var(--field-ring-hover); }
-.peach-react [data-item-detail] [data-item-preference] textarea:focus { box-shadow: inset 0 0 0 2px var(--color-border-button-active); outline: 0; }
+
 .peach-react [data-item-detail] [data-preference-foot] { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 7px; }
-.peach-react [data-item-detail] [data-preference-foot] > span { margin-right: auto; color: var(--muted); font-size: var(--fs-xs); }
+.peach-react [data-item-detail] [data-preference-foot] > span { margin-right: auto; color: var(--color-text-secondary); font-size: var(--text-caption-1-regular); }
 .peach-react [data-item-detail] [data-preference-foot] > span:empty { display: none; }
 .peach-react [data-item-detail] [data-save-preference] { min-width: 58px; padding-inline: 12px; }
 
@@ -571,54 +429,68 @@
   min-height: 40px;
   margin-bottom: 10px;
   padding: 8px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--ink);
+  border: 1px solid var(--color-border-button-default);
+  border-radius: var(--radius-2lg);
+  background: var(--color-background-primary-default);
+  color: var(--color-text-primary);
   box-shadow: inset 0 1px 0 #ffffff0a;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: var(--text-body-regular);
+  line-height: var(--text-body-regular--line-height);
   font-weight: 500;
   cursor: pointer;
   transition: background-color .14s ease;
 }
-.peach-react [data-item-detail] [data-kind="o"] svg { width: 20px; height: 20px; fill: currentColor; color: #ff669d; }
+.peach-react [data-item-detail] [data-kind="o"] svg { width: var(--icon-inline); height: var(--icon-inline); fill: currentColor; color: #ff669d; }
 .peach-react [data-item-detail] [data-kind="o"] b {
-  font-size: 12px;
+  font-size: var(--text-caption-1-regular);
   line-height: 18px;
   padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--picked);
+  border-radius: var(--radius-sm);
+  background: var(--color-background-tertiary-default);
   font-weight: 500;
 }
-.peach-react [data-item-detail] [data-kind="o"]:hover { background: var(--hover); }
+.peach-react [data-item-detail] [data-kind="o"]:hover { background: var(--color-background-primary-hover); }
 
 /* ── 接着看 ──
    底色和上面的详情栏同源：半透明的氛围色落在舞台那圈只铺到 58% 的径向渐变外面，会让这一条浅
-   一档，整幅宽度上于是有一道深浅不匀的色差。分界靠 `--line-soft` 那条明确的线画出来——「接着看」
+   一档，整幅宽度上于是有一道深浅不匀的色差。分界靠 `--color-separator-border` 那条明确的线画出来——「接着看」
    是另一件事，同色的两块之间只留白读不出边界。横排竖向不滚，滑到头也不把手势交给外面那层浮窗，
-   不画滚动条：拖动与滚轮靠壳的 `wireDrag`。 */
-.peach-react [data-item-related] { border-top: 1px solid var(--line-soft); padding: 11px 15px 12px; background: var(--detail-surface); }
+   不画滚动条：拖动与滚轮靠壳的 `wireDrag`。
+   详情底色在浅色下就是 `--color-background-secondary-default`，与全站悬停面
+   `--color-background-primary-hover` 同为 #F7F7F7，卡片悬停铺出去等于没铺；
+   这一条的悬停面照竖屏带的做法，在详情底色上压一层主文字色，两种主题都比底色深一档。卡片读
+   `--media-hover`（`../components/media-card.css`），条里封面的等待微光（`web/css/09-skeleton.css` 读遗留 `--hover`）取同一档。 */
+.peach-react [data-item-related] {
+  --media-hover: color-mix(in srgb, var(--color-text-primary) 8%, var(--detail-surface));
+  --hover: var(--media-hover);
+  border-top: 1px solid var(--color-separator-border); padding: 10px 15px 8px; background: var(--detail-surface);
+}
 .peach-react [data-item-related] > h3 {
-  margin: 0 0 8px;
-  font-size: var(--fs-xs);
+  margin: 0 0 6px;
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption-1-regular);
   letter-spacing: .1em;
-  color: var(--muted);
+  color: var(--color-text-secondary);
   text-transform: uppercase;
 }
 .peach-react [data-item-related] [data-related-row] {
   display: flex;
-  gap: 16px;
+  gap: var(--detail-card-gap);
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-inline: contain;
-  padding: 32px 16px 16px;
-  margin: -24px -16px -4px;
+  padding: 12px 16px;
+  margin: -4px -16px 0;
+  min-height: calc(var(--detail-card-height) + 24px);
+  height: calc(var(--detail-card-height) + 24px);
   scrollbar-width: none;
 }
 .peach-react [data-item-related] [data-related-row]::-webkit-scrollbar { display: none; }
-.peach-react [data-item-related] [data-related-state] { min-width: 0; }
+.peach-react [data-item-related] [data-related-state] { min-width: 0; height: calc(var(--detail-card-height) + 20px); }

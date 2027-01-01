@@ -8,7 +8,13 @@ import { playerHost } from './host';
 import { detailPlayer, resizeSoon } from './registry';
 import { PLAYER_PANEL_EVENT } from './stats';
 import type { PlayerItem, SourceQuality, VjsPlayer } from './types';
-import { SubtitleControls, subtitleIcon } from './subtitles';
+import { SubtitleControls, languageName, subtitleIcon } from './subtitles';
+import { createSeekPreview } from './seek-preview';
+import { mountPlayerRotation } from './rotation';
+import { inNativePip, mountPlayerPipControl } from './pip';
+import { mountPlaybackRate, playerMemory, qualityPixels as resolution, setAdaptiveQuality } from './memory';
+import { AFTER_PLAYBACK_CHOICES, AFTER_PLAYBACK_ICONS, afterPlaybackLabel, type AfterPlayback } from './after-playback';
+import { t } from '../i18n';
 
 type TooltipSync = (label?: string, aria?: string) => void;
 
@@ -51,7 +57,7 @@ function syncPlayerTheaterButton(button: Element | null | undefined): void {
   const theater = playerHost().settings().theaterMode;
   button.setAttribute('aria-pressed', String(theater));
   button.querySelector('use')?.setAttribute('href', theater ? '#i-theater-exit' : '#i-theater-enter');
-  theaterSyncs.get(button)?.(theater ? '默认视图' : '影院模式');
+  theaterSyncs.get(button)?.(theater ? t('catalog:playerControls.defaultView') : t('catalog:playerControls.theaterMode'));
 }
 
 export function applyTheaterMode(enabled: boolean, save = true): void {
@@ -120,48 +126,52 @@ export function mountPlayerAmbient(video: HTMLVideoElement): () => void {
  *
  *  `sourceQualities` 是来源自己给的清晰度表（[{height,label}]，从高到低）。rule34video 把每档
  *  写成独立字段，videojs 的 qualityLevels 看不到它们——那套只认 HLS/DASH 的自适应轨道，而这里
- *  是四个各自独立的 mp4。所以由调用方查好再传进来。 */
+ *  是四个各自独立的 mp4。所以由调用方查好再传进来。
+ *
+ *  `fallbackSize` 是账本记的宽高，视频还没读到尺寸时按它的短边写档位：竖屏 1080×1920 是 1080p。 */
 export function mountPlayerQualityControl(
-  player: VjsPlayer, video: HTMLVideoElement, fallbackHeight: unknown = 0, initialSourceQualities: SourceQuality[] | null = null,
+  player: VjsPlayer, video: HTMLVideoElement, fallbackSize: { width?: unknown; height?: unknown } = {}, initialSourceQualities: SourceQuality[] | null = null,
+  playbackEndControl = false,
 ): ((next: SourceQuality[] | null) => void) | undefined {
   const controlBar = player.el().querySelector<HTMLElement>('.vjs-control-bar');
   if (!controlBar || controlBar.querySelector('[data-player-quality]')) return undefined;
   const root = document.createElement('div');
   root.className = 'vjs-peach-settings vjs-control'; root.dataset.playerQuality = '';
-  root.innerHTML = `<button type="button" class="vjs-peach-settings-toggle" aria-label="播放器设置" aria-expanded="false">
+  root.innerHTML = `<button type="button" class="vjs-peach-settings-toggle" aria-label="${t('catalog:playerQuality.playerSettings')}" aria-expanded="false">
     ${icon('settings')}<span data-player-quality-badge hidden></span></button>
-    <div class="vjs-peach-settings-menu" role="menu" aria-label="播放器设置" aria-hidden="true"></div>`;
+    <div class="vjs-peach-settings-menu" role="menu" aria-label="${t('catalog:playerQuality.playerSettings')}" aria-hidden="true" inert></div>`;
   const fullscreen = controlBar.querySelector('.vjs-fullscreen-control');
   controlBar.insertBefore(root, fullscreen || null);
   const toggle = root.querySelector('button')!, badge = root.querySelector<HTMLElement>('[data-player-quality-badge]')!;
-  playerControlTooltip(toggle, '设置');
+  playerControlTooltip(toggle, t('catalog:playerQuality.settings'));
   const menu = root.querySelector<HTMLElement>('.vjs-peach-settings-menu')!;
+  const rotation = mountPlayerRotation(player, video);
+  const rememberRate = mountPlaybackRate(player, video);
+  const memory = playerMemory(player);
   let subtitleControls: SubtitleControls | undefined;
   const levels = typeof player.qualityLevels === 'function' ? player.qualityLevels() : null;
   let sourceQualities = initialSourceQualities;
   let selectedQuality = 'auto';
-  const resolution = (width: unknown, height: unknown) => {
-    const values = [Number(width), Number(height)].filter((value) => value > 0);
-    return values.length ? Math.min(...values) : 0;
-  };
+  let preferredPixels: number | undefined, qualityTouched = false;
   interface Row { key: string; label: string; pixels: number }
   const rows = (): Row[] => {
     const result: Row[] = [];
     if (levels?.length) {
-      if (levels.length > 1) result.push({ key: 'auto', label: '自动', pixels: 0 });
+      if (levels.length > 1) result.push({ key: 'auto', label: t('catalog:playerQuality.auto'), pixels: 0 });
       for (let index = 0; index < levels.length; index++) {
         const level = levels[index]!;
         const pixels = resolution(level.width, level.height)
           || (levels.length === 1 ? resolution(video.videoWidth, video.videoHeight) : 0);
-        result.push({ key: String(index), label: pixels ? `${pixels}p` : (levels.length === 1 ? '当前画质' : `线路 ${index + 1}`), pixels });
+        result.push({ key: String(index), label: pixels ? `${pixels}p` : (levels.length === 1 ? t('catalog:playerQuality.current') : t('catalog:playerQuality.stream', { number: index + 1 })), pixels });
       }
       return result;
     }
     if (sourceQualities?.length) {
-      return sourceQualities.map((quality) => ({ key: `h${quality.height}`, label: quality.label || `${quality.height}p`, pixels: quality.height }));
+      const choices = sourceQualities.map((quality) => ({ key: `h${quality.height}`, label: quality.label || `${quality.height}p`, pixels: quality.height }));
+      return choices.length > 1 ? [{ key: 'auto', label: t('catalog:playerQuality.auto'), pixels: 0 }, ...choices] : choices;
     }
-    const pixels = resolution(video.videoWidth, video.videoHeight) || Number(fallbackHeight) || 0;
-    return [{ key: 'original', label: pixels ? `${pixels}p` : '原画', pixels }];
+    const pixels = resolution(video.videoWidth, video.videoHeight) || resolution(fallbackSize.width, fallbackSize.height);
+    return [{ key: 'original', label: pixels ? `${pixels}p` : t('catalog:playerQuality.original'), pixels }];
   };
   const qualityRows = () => {
     const options = rows();
@@ -176,62 +186,138 @@ export function mountPlayerQualityControl(
   const isOpen = () => menu.getAttribute('aria-hidden') !== 'true';
   const setOpen = (open: boolean) => {
     menu.setAttribute('aria-hidden', String(!open)); toggle.setAttribute('aria-expanded', String(open));
+    menu.inert = !open;
     if (!open) subtitleControls?.hide();
     if (open) document.dispatchEvent(new CustomEvent(PLAYER_PANEL_EVENT, { detail: 'settings' }));
   };
   const close = () => setOpen(false);
   const closeSettingsForOtherPanel = (event: Event) => { if ((event as CustomEvent<string>).detail !== 'settings') close() };
   document.addEventListener(PLAYER_PANEL_EVENT, closeSettingsForOtherPanel);
-  /* 面板之间的切换照 YouTube 播放器 9470c977 的 www-player.css：popup 自己 .25s
-     cubic-bezier(.4,0,.2,1) 改高度，旧面板往来的方向滑出、新面板从去的方向滑入。
-     旧面板必须先脱离布局再滑，否则两块内容会在动画期间把菜单撑成两倍高；高度也得
-     先钉在旧值、下一帧再写新值，同一帧写两次只会直接跳到新值，看不到过渡。 */
-  const PANEL_MS = 250;
-  let panelTimer: ReturnType<typeof setTimeout> | null = null;
-  let panelRun = 0;
+  const panelTiming = { duration: 180, easing: 'cubic-bezier(.2,0,0,1)' };
+  const activePanel = () => menu.querySelector<HTMLElement>('.vjs-peach-panel:not(.vjs-peach-panel-leaving)');
+  let finishPanelTransition: (() => void) | undefined;
+  let mainPanelScroll = 0;
   const renderPanel = (html: string, direction: number): HTMLElement => {
-    const run = ++panelRun;
-    if (panelTimer) {
-      clearTimeout(panelTimer); panelTimer = null;
-      menu.classList.remove('vjs-peach-popup-animating'); menu.style.height = '';
-    }
-    menu.querySelectorAll('.vjs-peach-panel-leaving').forEach(panel => panel.remove());
-    menu.scrollTop = 0;
-    const current = menu.querySelector<HTMLElement>('.vjs-peach-panel');
-    const next = document.createElement('div'); next.className = 'vjs-peach-panel'; next.innerHTML = html;
-    if (!current || !direction || !isOpen() || matchMedia('(prefers-reduced-motion:reduce)').matches) { menu.replaceChildren(next); menu.style.height = ''; return next }
+    const current = activePanel();
     const from = menu.getBoundingClientRect().height;
+    const fromStyle = current && getComputedStyle(current);
+    const leavingFrame = { opacity: fromStyle?.opacity ?? '1', transform: fromStyle?.transform ?? 'none' };
+    const scroll = current?.scrollTop ?? 0;
+    if (direction > 0 && current?.querySelector('[data-player-ambient]')) mainPanelScroll = scroll;
+    finishPanelTransition?.();
+    const next = document.createElement('div'); next.className = 'vjs-peach-panel'; next.innerHTML = html;
+    if (current?.contains(document.activeElement)) queueMicrotask(() => {
+      if (!isOpen() || activePanel() !== next || next.contains(document.activeElement)) return;
+      (next.querySelector<HTMLElement>('[aria-checked="true"]') ?? next.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
+    });
+    if (!current || !direction || !isOpen() || matchMedia('(prefers-reduced-motion:reduce)').matches) {
+      menu.replaceChildren(next);
+      if (!direction && isOpen()) next.scrollTop = scroll;
+      return next;
+    }
+    const animations: Animation[] = [];
+    const finish = () => {
+      if (finishPanelTransition !== finish) return;
+      animations.forEach(animation => animation.cancel());
+      current.remove();
+      menu.classList.remove('vjs-peach-popup-animating');
+      finishPanelTransition = undefined;
+    };
+    finishPanelTransition = finish;
     current.classList.add('vjs-peach-panel-leaving'); current.inert = true; current.setAttribute('aria-hidden', 'true');
-    next.classList.add(direction > 0 ? 'vjs-peach-panel-animate-forward' : 'vjs-peach-panel-animate-back');
-    menu.append(next); menu.style.height = `${from}px`;
-    const to = next.scrollHeight;
-    requestAnimationFrame(() => {
-      if (run !== panelRun) return;
-      menu.classList.add('vjs-peach-popup-animating'); menu.style.height = `${to}px`;
-      next.classList.remove('vjs-peach-panel-animate-forward', 'vjs-peach-panel-animate-back');
-      current.classList.add(direction > 0 ? 'vjs-peach-panel-animate-back' : 'vjs-peach-panel-animate-forward');
-      panelTimer = setTimeout(() => {
-        panelTimer = null; current.remove();
-        menu.classList.remove('vjs-peach-popup-animating'); menu.style.height = '';
-      }, PANEL_MS);
+    menu.append(next);
+    menu.classList.add('vjs-peach-popup-animating');
+    // 倍速读数、字幕状态等在调用方填好后测量。滚动和限高属于各自的面板。
+    queueMicrotask(() => {
+      if (finishPanelTransition !== finish) return;
+      const to = next.getBoundingClientRect().height;
+      const slide = direction * 14;
+      if (from !== to) animations.push(menu.animate([{ height: `${from}px` }, { height: `${to}px` }], panelTiming));
+      animations.push(current.animate([leavingFrame, { opacity: 0, transform: `translateX(${-slide}px)` }], panelTiming));
+      animations.push(next.animate([{ opacity: 0, transform: `translateX(${slide}px)` }, { opacity: 1, transform: 'none' }], panelTiming));
+      void Promise.allSettled(animations.map(animation => animation.finished)).then(finish);
     });
     return next;
   };
   const button = (panel: HTMLElement, selector: string) => panel.querySelector<HTMLElement>(selector)!;
   /** 菜单此刻摆的是哪一面；轨道与尺寸变化只就地改这一面（`refreshPanel`）。 */
-  let view: 'main' | 'speed' | 'quality' | 'subtitles' = 'main';
+  let view: 'main' | 'speed' | 'quality' | 'subtitles' | 'rotation' | 'playback-end' = 'main';
+  const host = playerHost();
+  let afterPlayback = host.settings().afterPlayback ?? 'next';
+  const applyPlaybackEnd = (mode: AfterPlayback) => {
+    afterPlayback = mode;
+    video.loop = mode === 'repeat-one';
+  };
+  if (playbackEndControl) applyPlaybackEnd(afterPlayback);
   const showMain = (direction = 0) => {
+    const previous = view;
     view = 'main';
-    const { active } = qualityRows(), speed = Number(player.playbackRate()) || 1;
+    const { active } = qualityRows(), speed = rememberRate.current();
     const panel = renderPanel(`<div class="vjs-peach-panel-menu"><button type="button" class="vjs-peach-menu-row" role="menuitemcheckbox" data-player-ambient aria-checked="${playerHost().settings().ambientMode}">
-      ${icon('player-ambient')}<span>氛围模式</span><i class="vjs-peach-switch" aria-hidden="true"></i></button>
-      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-speed>${icon('player-speed')}<span>播放速度</span><b>${speed === 1 ? '正常' : `${speed}×`}</b>${icon('player-menu-next')}</button>
-      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-subtitles><span class="vjs-peach-menu-cc" aria-hidden="true">${subtitleIcon()}</span><span>字幕</span><b>${esc(subtitleControls?.label() || '关闭')}</b>${icon('player-menu-next')}</button>
-      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-quality-view>${icon('player-quality')}<span>清晰度</span><b>${esc(active.label)}</b>${icon('player-menu-next')}</button></div>`, direction);
+      ${icon('player-ambient')}<span>${t('catalog:playerQuality.ambientMode')}</span><i class="vjs-peach-switch" aria-hidden="true"></i></button>
+      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-speed>${icon('player-speed')}<span>${t('catalog:playerQuality.speed')}</span><b>${speed === 1 ? t('catalog:playerQuality.normalSpeed') : `${speed}×`}</b>${icon('player-menu-next')}</button>
+      ${playbackEndControl ? `<button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-playback-end>
+        ${icon('repeat', 'vjs-peach-menu-line-icon')}<span>${esc(t('settings:playbackEnd.title'))}</span><b>${esc(afterPlaybackLabel(afterPlayback))}</b>${icon('player-menu-next')}</button>` : ''}
+      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-subtitles><span class="vjs-peach-menu-cc" aria-hidden="true">${subtitleIcon()}</span><span>${t('catalog:playerControls.subtitles')}</span><b>${esc(subtitleControls?.label() || t('catalog:subtitles.off'))}</b>${icon('player-menu-next')}</button>
+      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-rotation>${icon('rotate-cw', 'vjs-peach-menu-line-icon')}<span>${t('catalog:playerQuality.rotation')}</span><b>${rotation.angle()}°</b>${icon('player-menu-next')}</button>
+      <button type="button" class="vjs-peach-menu-row" role="menuitem" data-player-quality-view>${icon('player-quality')}<span>${t('catalog:playerQuality.quality')}</span><b>${esc(active.label)}</b>${icon('player-menu-next')}</button>
+      <div data-player-memory-error hidden><p class="vjs-peach-subtitle-status" role="status"></p><button type="button" class="vjs-peach-menu-row" data-player-memory-retry>${t('catalog:playerQuality.retryMemorySave')}</button></div></div>`, direction);
     button(panel, '[data-player-ambient]').onclick = () => { applyAmbientMode(!playerHost().settings().ambientMode); showMain() };
     button(panel, '[data-player-speed]').onclick = () => showSpeed();
+    if (playbackEndControl) button(panel, '[data-player-playback-end]').onclick = () => showPlaybackEnd();
     button(panel, '[data-player-subtitles]').onclick = () => subtitleControls?.show();
     button(panel, '[data-player-quality-view]').onclick = () => showQuality();
+    button(panel, '[data-player-rotation]').onclick = () => showRotation();
+    button(panel, '[data-player-memory-retry]').onclick = () => { void memory.retry() };
+    syncMemoryError();
+    if (direction < 0 && previous !== 'main') {
+      panel.scrollTop = mainPanelScroll;
+      const selector = previous === 'quality' ? '[data-player-quality-view]' : `[data-player-${previous}]`;
+      button(panel, selector).focus({ preventScroll: true });
+    }
+  };
+  const syncMemoryError = () => {
+    const message = menu.querySelector<HTMLElement>('[data-player-memory-error]');
+    if (!message) return;
+    message.hidden = !memory.error;
+    message.querySelector('p')!.textContent = memory.error;
+  };
+  const showPlaybackEnd = (direction = 1) => {
+    view = 'playback-end';
+    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="${esc(t('catalog:playerQuality.backMenu'))}">${icon('player-menu-back')}</button><strong>${esc(t('settings:playbackEnd.title'))}</strong></div>
+      <div class="vjs-peach-panel-menu">${AFTER_PLAYBACK_CHOICES.map(mode =>
+        `<button type="button" class="vjs-peach-menu-option" role="menuitemradio" data-player-playback-end-option="${mode}" aria-checked="${mode === afterPlayback}">
+          ${icon(AFTER_PLAYBACK_ICONS[mode], 'vjs-peach-option-icon')}<span class="vjs-peach-option-label">${esc(afterPlaybackLabel(mode))}</span><span class="vjs-peach-option-check">${mode === afterPlayback ? icon('player-option-check') : ''}</span>
+        </button>`).join('')}</div>`, direction);
+    button(panel, '[data-player-menu-back]').onclick = () => showMain(-1);
+    panel.querySelectorAll<HTMLElement>('[data-player-playback-end-option]').forEach((option, index) => {
+      option.onclick = () => {
+        const mode = AFTER_PLAYBACK_CHOICES[index]!;
+        host.settings().afterPlayback = mode;
+        applyPlaybackEnd(mode);
+        host.saveSettings();
+        showMain(-1);
+      };
+    });
+  };
+  const unsubscribeSettings = playbackEndControl ? host.subscribeSettings?.(() => {
+    const mode = host.settings().afterPlayback ?? 'next';
+    if (mode === afterPlayback) return;
+    applyPlaybackEnd(mode);
+    if (isOpen() && view === 'playback-end') showPlaybackEnd(0);
+    if (isOpen() && view === 'main') {
+      const label = menu.querySelector('[data-player-playback-end] b');
+      if (label) label.textContent = afterPlaybackLabel(mode);
+    }
+  }) : undefined;
+  const showRotation = () => {
+    view = 'rotation';
+    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="${t('catalog:playerQuality.backMenu')}">${icon('player-menu-back')}</button><strong>${t('catalog:playerQuality.rotation')}</strong></div><div class="vjs-peach-panel-menu">${[0, 90, 180, 270].map(angle =>
+      `<button type="button" class="vjs-peach-menu-option" role="menuitemradio" data-player-rotation-option="${angle}" aria-checked="${angle === rotation.angle()}"><span class="vjs-peach-option-check">${angle === rotation.angle() ? icon('player-option-check') : ''}</span><span class="vjs-peach-option-label">${angle === 0 ? t('catalog:playerQuality.originalOrientation', { angle }) : `${angle}°`}</span></button>`).join('')}</div>`, 1);
+    button(panel, '[data-player-menu-back]').onclick = () => showMain(-1);
+    panel.querySelectorAll<HTMLElement>('[data-player-rotation-option]').forEach(option => {
+      option.onclick = () => { rotation.set(Number(option.dataset.playerRotationOption)); showMain(-1) };
+    });
   };
   /* 播放速度面板照 YouTube delhi-modern（player 9470c977 的 base.js）：滑条两端取播放器
      支持的最低与最高倍速，步进 0.05，加减键各动 0.05 并按两位小数收敛，读数写成 1.00x。
@@ -244,24 +330,24 @@ export function mountPlayerQualityControl(
     view = 'speed';
     const min = SPEED_MIN, max = SPEED_MAX;
     const clampSpeed = (value: number) => Math.min(max, Math.max(min, Number(value.toFixed(2))));
-    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="返回上一个菜单">${icon('player-menu-back')}</button><strong>播放速度</strong></div>
+    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="${t('catalog:playerQuality.backMenu')}">${icon('player-menu-back')}</button><strong>${t('catalog:playerQuality.speed')}</strong></div>
       <div class="vjs-peach-speed-panel"><div class="vjs-peach-speed-display"><output data-player-speed-display></output></div>
-      <div class="vjs-peach-speed-slider"><button type="button" class="vjs-peach-speed-button" data-player-speed-step="-1" aria-label="播放速度减 0.05">${icon('minus')}</button>
-      <input type="range" class="vjs-peach-speed-range" data-player-speed-range min="${min}" max="${max}" step="${SPEED_STEP}" aria-label="播放速度">
-      <button type="button" class="vjs-peach-speed-button" data-player-speed-step="1" aria-label="播放速度加 0.05">${icon('plus')}</button></div>
+      <div class="vjs-peach-speed-slider"><button type="button" class="vjs-peach-speed-button" data-player-speed-step="-1" aria-label="${t('catalog:playerQuality.speedDown', { step: SPEED_STEP })}">${icon('minus')}</button>
+      <input type="range" class="vjs-peach-speed-range" data-player-speed-range min="${min}" max="${max}" step="${SPEED_STEP}" aria-label="${t('catalog:playerQuality.speed')}">
+      <button type="button" class="vjs-peach-speed-button" data-player-speed-step="1" aria-label="${t('catalog:playerQuality.speedUp', { step: SPEED_STEP })}">${icon('plus')}</button></div>
       <div class="vjs-peach-speed-chips">${SPEED_PRESETS.map((speed) =>
-        `<span class="vjs-peach-speed-preset"><button type="button" class="vjs-peach-speed-button" data-player-speed-option="${speed}" aria-pressed="false">${speedLabel(speed)}</button>${speed === 1 ? '<span class="vjs-peach-speed-preset-label">正常</span>' : ''}</span>`).join('')}</div></div>`, direction);
+        `<span class="vjs-peach-speed-preset"><button type="button" class="vjs-peach-speed-button" data-player-speed-option="${speed}" aria-pressed="false">${speedLabel(speed)}</button>${speed === 1 ? `<span class="vjs-peach-speed-preset-label">${t('catalog:playerQuality.normalSpeed')}</span>` : ''}</span>`).join('')}</div></div>`, direction);
     const display = panel.querySelector<HTMLOutputElement>('[data-player-speed-display]')!;
     const range = panel.querySelector<HTMLInputElement>('[data-player-speed-range]')!;
     // player.playbackRate() 读的是 ratechange 之后才写的缓存，面板自己记住这一次的倍速。
-    let rate = clampSpeed(Number(player.playbackRate()) || 1);
+    let rate = clampSpeed(rememberRate.current());
     const syncSpeed = () => {
       display.textContent = `${rate.toFixed(2)}x`; range.value = String(rate);
       range.style.setProperty('--peach-speed-percent', `${(rate - min) / (max - min) * 100}%`);
       panel.querySelectorAll<HTMLElement>('[data-player-speed-option]').forEach((option) =>
         option.setAttribute('aria-pressed', String(Number(option.dataset.playerSpeedOption) === rate)));
     };
-    const setSpeed = (value: number) => { rate = clampSpeed(value); player.playbackRate(rate); syncSpeed() };
+    const setSpeed = (value: number) => { rate = clampSpeed(value); rememberRate.set(rate); syncSpeed() };
     button(panel, '[data-player-menu-back]').onclick = () => showMain(-1);
     range.oninput = () => setSpeed(Number(range.value));
     panel.querySelectorAll<HTMLElement>('[data-player-speed-step]').forEach((step) => {
@@ -272,32 +358,62 @@ export function mountPlayerQualityControl(
     });
     syncSpeed();
   };
-  /** 清晰度那一列：打开面板时画一次，轨道增减或自动档换轨时原地重画，焦点留在同一档上。 */
-  const fillQualityOptions = (list: HTMLElement) => {
+  /** 清晰度各档随面板一起绘制，轨道变化时也复用这一列。 */
+  const qualityOptionsHtml = () => {
     const { options, active } = qualityRows();
-    const focused = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.playerQualityOption : undefined;
-    list.innerHTML = options.map((option) =>
+    return options.map((option) =>
       `<button type="button" class="vjs-peach-menu-option" role="menuitemradio" data-player-quality-option="${esc(option.key)}" aria-checked="${option.key === active.key}"><span class="vjs-peach-option-check">${option.key === active.key ? icon('player-option-check') : ''}</span><span class="vjs-peach-option-label">${esc(option.label)}</span></button>`).join('');
-    const buttons = [...list.querySelectorAll<HTMLElement>('[data-player-quality-option]')];
-    buttons.find((option) => focused !== undefined && option.dataset.playerQualityOption === focused)?.focus();
-    buttons.forEach((option) => {
+  };
+  const applyQuality = (key: string) => {
+    selectedQuality = key;
+    if (levels?.length) {
+      setAdaptiveQuality(levels, key === 'auto' ? -1 : Number(key));
+      return;
+    }
+    if (!sourceQualities?.length || (key !== 'auto' && !key.startsWith('h'))) return;
+    const src = player.currentSrc() || video.getAttribute('src');
+    if (!src) return;
+    const next = new URL(src, location.origin);
+    const height = key === 'auto' ? null : key.slice(1);
+    if (next.searchParams.get('quality') === height) return;
+    if (height) next.searchParams.set('quality', height); else next.searchParams.delete('quality');
+    // 独立 MP4 档位换源时，载入后接回同一时间点和播放状态。
+    const at = player.currentTime() || 0, wasPlaying = !player.paused();
+    player.one('loadedmetadata', () => {
+      if (at > 0) player.currentTime(at);
+      if (wasPlaying) player.play()?.catch(() => {});
+    });
+    player.src({ src: next.pathname + next.search, type: 'video/mp4' });
+  };
+  const restoreQuality = () => {
+    if (preferredPixels === undefined || (!levels?.length && !sourceQualities?.length)) return;
+    const choices = rows().filter(row => row.pixels === preferredPixels);
+    const choice = choices.find(row => row.key === selectedQuality) ?? choices[0];
+    if (choice) applyQuality(choice.key);
+  };
+  /** 轨道增减或自动档换轨时原地重画这一列，焦点留在同一档上。 */
+  const fillQualityOptions = (list: HTMLElement) => {
+    const focused = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.playerQualityOption : undefined;
+    list.innerHTML = qualityOptionsHtml();
+    bindQualityOptions(list);
+    if (focused !== undefined) {
+      const options = [...list.querySelectorAll<HTMLElement>('[data-player-quality-option]')];
+      (options.find(option => option.dataset.playerQualityOption === focused) ??
+        options.find(option => option.getAttribute('aria-checked') === 'true') ?? options[0])?.focus({ preventScroll: true });
+    }
+  };
+  const bindQualityOptions = (list: HTMLElement) => {
+    list.querySelectorAll<HTMLElement>('[data-player-quality-option]').forEach((option) => {
       option.onclick = () => {
-        selectedQuality = option.dataset.playerQualityOption || 'auto';
-        if (levels?.length) {
-          for (let index = 0; index < levels.length; index++) levels[index]!.enabled = selectedQuality === 'auto' || selectedQuality === String(index);
-        }
-        /* 来源档位是四个各自独立的 mp4，不是同一条流的多个轨道，所以只能换 src。
-           记住当前进度和播放状态再换：换源会重新加载，不接回去就等于从头开始。 */
-        if (sourceQualities?.length && selectedQuality.startsWith('h')) {
-          const height = selectedQuality.slice(1);
-          const at = player.currentTime() || 0, wasPlaying = !player.paused();
-          const next = new URL(player.currentSrc() || video.src, location.origin);
-          next.searchParams.set('quality', height);
-          player.src({ src: next.pathname + next.search, type: 'video/mp4' });
-          player.one('loadedmetadata', () => {
-            if (at > 0) player.currentTime(at);
-            if (wasPlaying) player.play()?.catch(() => {});
-          });
+        const choice = rows().find(row => row.key === option.dataset.playerQualityOption);
+        if (!choice) return;
+        qualityTouched = true;
+        applyQuality(choice.key);
+        if (choice.key === 'auto' || choice.pixels > 0) {
+          preferredPixels = choice.pixels;
+          void memory.save({ quality_pixels: choice.pixels }).catch(() => {});
+        } else {
+          preferredPixels = undefined;
         }
         showMain(-1);
       };
@@ -305,40 +421,75 @@ export function mountPlayerQualityControl(
   };
   const showQuality = (direction = 1) => {
     view = 'quality';
-    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="返回上一个菜单">${icon('player-menu-back')}</button><strong>清晰度</strong></div><div class="vjs-peach-panel-menu"></div>`, direction);
+    const panel = renderPanel(`<div class="vjs-peach-panel-header"><button type="button" class="vjs-peach-menu-back" data-player-menu-back aria-label="${t('catalog:playerQuality.backMenu')}">${icon('player-menu-back')}</button><strong>${t('catalog:playerQuality.quality')}</strong></div><div class="vjs-peach-panel-menu">${qualityOptionsHtml()}</div>`, direction);
     button(panel, '[data-player-menu-back]').onclick = () => showMain(-1);
-    fillQualityOptions(button(panel, '.vjs-peach-panel-menu'));
+    bindQualityOptions(button(panel, '.vjs-peach-panel-menu'));
   };
   /* HLS 自动码率起播时轨道陆续登记、码率随网速换档，视频尺寸也跟着变：这些事件只更新角标和
      正在看的那一面。退回主菜单的话，正在清晰度面板里挑档的人会被一次换轨踢出去。 */
   const refreshPanel = () => {
+    restoreQuality();
     if (!isOpen()) { qualityRows(); return }
-    const panel = menu.lastElementChild as HTMLElement | null;
+    const panel = activePanel();
     if (view === 'quality' && panel) { fillQualityOptions(button(panel, '.vjs-peach-panel-menu')); return }
     const { active } = qualityRows();
     const label = view === 'main' ? panel?.querySelector('[data-player-quality-view] b') : null;
     if (label) label.textContent = active.label;
+    const angle = view === 'main' ? panel?.querySelector('[data-player-rotation] b') : null;
+    const speed = view === 'main' ? panel?.querySelector('[data-player-speed] b') : null;
+    if (angle) angle.textContent = `${rotation.angle()}°`;
+    if (speed) speed.textContent = rememberRate.current() === 1 ? t('catalog:playerQuality.normalSpeed') : `${rememberRate.current()}×`;
   };
-  toggle.onclick = (event) => { event.stopPropagation(); const open = !isOpen(); if (open) showMain(); setOpen(open) };
-  const outside = (event: Event) => { if (!root.contains(event.target as Node)) close() };
+  toggle.onclick = (event) => {
+    event.stopPropagation();
+    const open = !isOpen();
+    if (open) showMain();
+    setOpen(open);
+    if (open && event.detail === 0) menu.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+  };
+  const keepsMenuOpen = (target: Node): boolean =>
+    root.contains(target) || (target instanceof Element && Boolean(
+      target.closest('[data-copy-editor],[data-copy-choice]') ||
+      (root.closest('[data-player-guide]') && target.closest('.peach-guide-popover')),
+    ));
+  const outside = (event: Event) => {
+    const target = event.target;
+    if (target instanceof Element && !target.closest('[data-peach-feedback]') && !keepsMenuOpen(target)) close();
+  };
   document.addEventListener('pointerdown', outside);
+  root.addEventListener('focusout', (event) => {
+    if (isOpen() && event.relatedTarget instanceof Node && !keepsMenuOpen(event.relatedTarget)) close();
+  });
   root.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && isOpen()) { event.preventDefault(); event.stopPropagation(); close(); toggle.focus() }
     if (['ArrowDown', 'ArrowUp'].includes(event.key) && isOpen() && !(event.target instanceof HTMLInputElement)) {
       event.preventDefault();
       const buttons = [...menu.querySelectorAll<HTMLElement>('button:not([disabled]),input,a[href]')].filter(node => node.offsetParent !== null && !node.closest('[inert]'));
       const current = buttons.indexOf(document.activeElement as HTMLElement);
-      buttons[(current + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const start = current < 0 ? (step > 0 ? -1 : 0) : current;
+      buttons[(start + step + buttons.length) % buttons.length]?.focus();
     }
   });
   video.addEventListener('loadedmetadata', refreshPanel);
   video.addEventListener('resize', refreshPanel);
+  video.addEventListener('ratechange', refreshPanel);
   levels?.on?.(['addqualitylevel', 'removequalitylevel', 'change'], refreshPanel);
+  const unsubscribeMemory = memory.subscribe(() => { syncMemoryError(); refreshPanel() });
+  memory.restore(saved => {
+    if (qualityTouched || saved.quality_pixels === undefined) return;
+    preferredPixels = saved.quality_pixels;
+    refreshPanel();
+  });
   player.on('dispose', () => {
-    panelRun++;
+    unsubscribeSettings?.();
+    unsubscribeMemory();
+    video.removeEventListener('loadedmetadata', refreshPanel);
+    video.removeEventListener('resize', refreshPanel);
+    video.removeEventListener('ratechange', refreshPanel);
+    finishPanelTransition?.();
     document.removeEventListener('pointerdown', outside);
     document.removeEventListener(PLAYER_PANEL_EVENT, closeSettingsForOtherPanel);
-    if (panelTimer) clearTimeout(panelTimer);
   });
   subtitleControls = new SubtitleControls(player, video, {
     render: renderPanel, open: () => { view = 'subtitles'; setOpen(true) }, close,
@@ -358,7 +509,7 @@ function mountPlayerTheaterControl(player: VjsPlayer, settingsRoot: Element): vo
   root.innerHTML = `<button type="button" data-player-theater aria-pressed="${theater}">${icon(theater ? 'theater-exit' : 'theater-enter')}</button>`;
   controlBar.insertBefore(root, settingsRoot.nextSibling);
   const theaterButton = root.querySelector('button')!;
-  theaterSyncs.set(theaterButton, playerControlTooltip(theaterButton, '影院模式', 'T'));
+  theaterSyncs.set(theaterButton, playerControlTooltip(theaterButton, t('catalog:playerControls.theaterMode'), 'T'));
   syncPlayerTheaterButton(theaterButton);
   theaterButton.onclick = (event) => { event.stopPropagation(); applyTheaterMode(!playerHost().settings().theaterMode) };
 }
@@ -393,14 +544,14 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
   const spritePaths = (name: string) => [...(document.getElementById(`i-${name}`)?.querySelectorAll('path') || [])];
   const playIcon = morphIcon(play, 'player-play'), playPath = playIcon?.querySelector('path');
   const playD = spritePaths('player-play')[0]?.getAttribute('d') || '', pauseD = spritePaths('player-pause')[0]?.getAttribute('d') || '';
-  const syncPlayTooltip = playerControlTooltip(play, '播放', 'K');
+  const syncPlayTooltip = playerControlTooltip(play, t('catalog:shared.play'), 'K');
   /* WebKit（Safari 与 iOS 上的所有浏览器）不认 CSS 的 `d` 属性，写进 style 等于没写，图标
      停在播放那一枚。那边直接改路径属性：没有插值，瞬间切换。 */
   const cssPathD = CSS.supports('d', 'path("M0 0")');
   const syncPlayIcon = () => {
     const paused = player.paused() || player.ended(), d = paused ? playD : pauseD;
     if (playPath) { if (cssPathD) playPath.style.setProperty('d', `path("${d}")`); else playPath.setAttribute('d', d) }
-    syncPlayTooltip(paused ? '播放' : '暂停');
+    syncPlayTooltip(paused ? t('catalog:shared.play') : t('catalog:shared.pause'));
   };
   player.on(['play', 'pause', 'ended'], syncPlayIcon); syncPlayIcon();
   const volume = controlBar.querySelector<HTMLElement>(':scope>.vjs-volume-panel');
@@ -408,12 +559,12 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
   /* 静音那张图标搬进同一个 svg：挖空的喇叭和叉号跟实心喇叭、两道弧共处一处，弧缩完了
      它们才一起顶上，靠 opacity 换而不是换整块 svg。 */
   if (muteIcon) spritePaths('player-volume-muted').forEach((path) => muteIcon.append(path.cloneNode(true)));
-  const syncMuteTooltip = playerControlTooltip(mute, '静音', 'M');
+  const syncMuteTooltip = playerControlTooltip(mute, t('catalog:playerControls.mute'), 'M');
   /* 外弧跟音量走：上游 `setVolume` 里超过 50 才给 1，否则 0，静音时两道弧一起收掉。 */
   const syncVolumeIcon = () => {
     const silent = player.muted() || player.volume() === 0;
     if (muteIcon) { muteIcon.dataset.silent = String(silent); muteIcon.dataset.loud = String(!silent && player.volume() > .5) }
-    syncMuteTooltip(silent ? '取消静音' : '静音');
+    syncMuteTooltip(silent ? t('catalog:playerControls.unmute') : t('catalog:playerControls.mute'));
   };
   player.on('volumechange', syncVolumeIcon); syncVolumeIcon();
   /* 中心提示照 YouTube delhi-modern（player 9470c977 的 www-player.css 与 base.js）：一块
@@ -440,10 +591,10 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
     const target = event.target as Element;
     if (target.closest('.vjs-mute-control')) {
       const silent = player.muted() || player.volume() === 0;
-      flashBezel(silent ? 'player-volume' : 'player-volume-muted', silent ? '取消静音' : '静音');
+      flashBezel(silent ? 'player-volume' : 'player-volume-muted', silent ? t('catalog:playerControls.unmute') : t('catalog:playerControls.mute'));
     } else if (target.closest('.vjs-play-control,.vjs-tech,.vjs-poster')) {
       const paused = player.paused() || player.ended();
-      flashBezel(paused ? 'player-play' : 'player-pause', paused ? '播放' : '暂停');
+      flashBezel(paused ? 'player-play' : 'player-pause', paused ? t('catalog:shared.play') : t('catalog:shared.pause'));
     }
   }, true);
   player.on('dispose', () => { if (bezelTimer) clearTimeout(bezelTimer) });
@@ -451,28 +602,49 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
   time.type = 'button'; time.className = 'vjs-peach-time vjs-control'; time.dataset.playerTime = '';
   time.innerHTML = '<span class="vjs-peach-time-text"></span>';
   const timeText = time.querySelector('.vjs-peach-time-text')!;
-  const syncTimeTooltip = playerControlTooltip(time, '显示剩余时间');
+  const syncTimeTooltip = playerControlTooltip(time, t('catalog:playerControls.showRemaining'));
   const syncTime = () => {
     const current = Math.max(0, Number(player.currentTime()) || 0), duration = Math.max(0, Number(player.duration()) || 0);
     const left = fmtClock(Math.max(0, duration - current));
     timeText.textContent = `${remaining ? `-${left}` : fmtClock(current)} / ${fmtClock(duration)}`;
     time.dataset.remaining = String(remaining);
-    syncTimeTooltip(remaining ? '显示已播放时间' : '显示剩余时间', remaining
-      ? `剩余 ${left}，总时长 ${fmtClock(duration)}；点击显示已播放时间`
-      : `已播放 ${fmtClock(current)}，总时长 ${fmtClock(duration)}；点击显示剩余时间`);
+    syncTimeTooltip(remaining ? t('catalog:playerControls.showElapsed') : t('catalog:playerControls.showRemaining'), remaining
+      ? t('catalog:playerControls.remainingTooltip', { remaining: left, duration: fmtClock(duration) })
+      : t('catalog:playerControls.elapsedTooltip', { elapsed: fmtClock(current), duration: fmtClock(duration) }));
   };
   time.onclick = (event) => { event.stopPropagation(); remaining = !remaining; syncTime() };
   player.on(['timeupdate', 'durationchange', 'loadedmetadata'], syncTime); syncTime();
   if (volume) volume.insertAdjacentElement('afterend', time); else controlBar.append(time);
-  const pip = controlBar.querySelector<HTMLElement>(':scope>.vjs-picture-in-picture-control');
-  playerControlTooltip(controlBar.querySelector('.vjs-subtitles-control>button'), '字幕');
+  let pip = controlBar.querySelector<HTMLElement>(':scope>.vjs-picture-in-picture-control');
+  playerControlTooltip(controlBar.querySelector('.vjs-subtitles-control>button'), t('catalog:playerControls.subtitles'));
+  const host = playerHost();
+  const togglePip = host.stage()?.contains(player.el()) ? host.togglePictureInPicture : undefined;
+  if (pip && togglePip) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = pip.className;
+    button.addEventListener('click', togglePip);
+    pip.replaceWith(button);
+    pip = button;
+    const label = playerControlTooltip(button, t('catalog:playerControls.pictureInPicture'), 'I');
+    const video = player.el().querySelector<HTMLVideoElement>('video.vjs-tech');
+    const sync = () => {
+      const native = inNativePip(video);
+      button.setAttribute('aria-pressed', String(native));
+      label(native ? t('catalog:playerPip.exit') : t('catalog:playerControls.pictureInPicture'));
+    };
+    const events = ['enterpictureinpicture', 'leavepictureinpicture', 'webkitpresentationmodechanged'];
+    events.forEach(event => video?.addEventListener(event, sync));
+    player.on('dispose', () => events.forEach(event => video?.removeEventListener(event, sync)));
+    sync();
+  } else {
+    const pipLabel = playerControlTooltip(pip, t('catalog:playerControls.pictureInPicture'));
+    mountPlayerPipControl(player, pip, pipLabel, message => host.toast(message, { warn: true }));
+  }
   explicitIcon(pip, 'player-pip');
-  // i 键归迷你播放器（YouTube 的 aria-keyshortcuts="i"），画中画只留按钮。
-  const syncPipTooltip = playerControlTooltip(pip, '画中画');
-  player.on(['enterpictureinpicture', 'leavepictureinpicture'], () => syncPipTooltip(document.pictureInPictureElement ? '退出画中画' : '画中画'));
   const fullscreen = controlBar.querySelector<HTMLElement>(':scope>.vjs-fullscreen-control');
   const fullscreenUse = explicitIcon(fullscreen, 'player-fullscreen-enter');
-  const syncFullscreenTooltip = playerControlTooltip(fullscreen, '全屏', 'F');
+  const syncFullscreenTooltip = playerControlTooltip(fullscreen, t('catalog:playerControls.fullScreen'), 'F');
   /* CSS 的 `.vjs-fullscreen` 只能覆盖 Video.js 已经同步状态类的路径。实际浏览器还可能
      走 full-window 回退，或者先触发 fullscreenchange、下一帧才完成 class 更新。把播放器
      自己的 `isFullscreen()` 结果登记到 DOM，画面填充不再依赖某一个实现细节类名。 */
@@ -480,7 +652,7 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
     const active = !!player.isFullscreen();
     player.el().toggleAttribute('data-peach-fullscreen', active);
     fullscreenUse?.setAttribute('href', active ? '#i-player-fullscreen-exit' : '#i-player-fullscreen-enter');
-    syncFullscreenTooltip(active ? '退出全屏' : '全屏');
+    syncFullscreenTooltip(active ? t('catalog:playerControls.exitFullScreen') : t('catalog:playerControls.fullScreen'));
     resizeSoon(player);
   };
   player.on(['fullscreenchange', 'enterFullWindow', 'exitFullWindow'], syncFullscreenState);
@@ -493,7 +665,7 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
     fullscreen,
   ].filter((control): control is HTMLElement => !!control);
   if (!controls.length) return;
-  const group = document.createElement('div'); group.className = 'vjs-peach-right-controls'; group.setAttribute('aria-label', '播放器视图控制');
+  const group = document.createElement('div'); group.className = 'vjs-peach-right-controls'; group.setAttribute('aria-label', t('catalog:playerControls.viewControls'));
   controlBar.insertBefore(group, controls[0]!);
   controls.forEach((control) => {
     control.insertAdjacentHTML('beforeend', '<span class="vjs-peach-hover" aria-hidden="true"></span>');
@@ -511,10 +683,10 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
   expand.innerHTML = `<button type="button" data-player-expand aria-expanded="false">${icon('player-expand')}</button><span class="vjs-peach-hover" aria-hidden="true"></span>`;
   group.prepend(expand);
   const expandButton = expand.querySelector('button')!;
-  const syncExpandTooltip = playerControlTooltip(expandButton, '展开控件');
+  const syncExpandTooltip = playerControlTooltip(expandButton, t('catalog:playerControls.expandControls'));
   const setExpanded = (open: boolean) => {
     player.el().classList.toggle('vjs-peach-right-expanded', open);
-    expandButton.setAttribute('aria-expanded', String(open)); syncExpandTooltip(open ? '收起控件' : '展开控件');
+    expandButton.setAttribute('aria-expanded', String(open)); syncExpandTooltip(open ? t('catalog:playerControls.collapseControls') : t('catalog:playerControls.expandControls'));
   };
   expandButton.onclick = (event) => { event.stopPropagation(); setExpanded(!player.el().classList.contains('vjs-peach-right-expanded')) };
   const syncWidthMode = () => {
@@ -529,65 +701,30 @@ function mountPlayerChromeLayout(player: VjsPlayer): void {
   setExpanded(false); syncWidthMode();
 }
 
-interface TimelineSheets { frames: number; interval: number; columns?: number; rows?: number }
-
-/** 进度条上的拖动预览：时间与那一秒的画面。
+/** 进度条上的拖动预览：时间与那一秒的画面，取图与夹边见 `seek-preview.ts`。
  *
- *  采集任务铺好了时间轴接触印相就按它走：每 10 或 30 秒一帧，指到哪一秒看到的就是那一秒。
- *  取不到退回九宫格那九格——那是全片九等分，两小时的片子格与格之间隔着十几分钟，指的位置和
- *  看到的画面对不上，但比没有画面强。关注条目没有本地图，只报时间。 */
+ *  有可用图时鼠标悬停显示；触屏按住拖动时显示、松手收起。没有可用图时不显示浮层。 */
 export function mountPlayerSeekPreview(player: VjsPlayer, item: PlayerItem | null, options: { thumbnail?: boolean } = {}): void {
   const progress = player.el().querySelector<HTMLElement>('.vjs-control-bar .vjs-progress-control');
   if (!progress || progress.querySelector('[data-player-seek-preview]')) return;
-  const hasThumbnail = !!item && options.thumbnail !== false;
-  const preview = document.createElement('div');
-  preview.className = 'vjs-peach-seek-preview'; preview.dataset.playerSeekPreview = ''; preview.hidden = true;
-  preview.innerHTML = `${hasThumbnail ? '<i class="vjs-peach-seek-frame" hidden><img alt=""></i>' : ''}<span class="mono">0:00</span>`;
-  progress.append(preview);
-  const frame = preview.querySelector<HTMLElement>('.vjs-peach-seek-frame');
-  const image = preview.querySelector('img'), label = preview.querySelector('span')!;
-  let sheets: TimelineSheets | null = null, shown = '';
-  if (frame && item?.id) {
-    (api(`/api/timeline?id=${encodeURIComponent(item.id)}`) as Promise<TimelineSheets | null>)
-      .then((meta) => { if (meta && meta.frames > 0 && meta.interval > 0) sheets = meta }).catch(() => {});
-  }
-  const showSheetFrame = (seconds: number, sheet: TimelineSheets, box: HTMLElement, img: HTMLImageElement) => {
-    if (!item) return;
-    const columns = sheet.columns || 10, per = columns * (sheet.rows || 10);
-    const index = Math.min(sheet.frames - 1, Math.max(0, Math.floor(seconds / sheet.interval)));
-    const page = Math.floor(index / per), slot = index % per;
-    // 末张通常不满 10 行，行数按它自己那几帧反算：按满行去铺，格子会落到图外面的空白上。
-    const rows = Math.ceil(Math.min(per, sheet.frames - page * per) / columns);
-    const source = `/timeline?id=${encodeURIComponent(item.id)}&s=${page}`;
-    if (source !== shown) { shown = source; img.src = source }
-    box.hidden = false;
-    // 取景框按片源比例，图按格子铺满：两边比例一致，`fill` 才既不裁也不拉。
-    if (item.width && item.height) box.style.aspectRatio = `${item.width} / ${item.height}`;
-    img.style.objectFit = 'fill';
-    img.style.width = `${columns * 100}%`; img.style.height = `${rows * 100}%`;
-    img.style.left = `${-(slot % columns) * 100}%`; img.style.top = `${-Math.floor(slot / columns) * 100}%`;
-  };
-  let cell = -1;
+  const preview = createSeekPreview(progress, item, options);
   const move = (event: PointerEvent) => {
-    if (event.pointerType === 'touch') return;
     const duration = realDuration(player.duration()) || realDuration(item?.duration);
     if (!duration) return;
     const rect = progress.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    const width = frame ? Math.min(240, Math.max(160, rect.width * .28)) : 76;
-    const x = Math.min(rect.width - width / 2, Math.max(width / 2, event.clientX - rect.left));
-    preview.style.left = `${x}px`; preview.hidden = false; label.textContent = fmtClock(duration * ratio);
-    if (!frame || !image || !item) return;
-    if (sheets) { showSheetFrame(duration * ratio, sheets, frame, image); return }
-    const nextCell = Math.min(8, Math.floor(ratio * 9));
-    if (nextCell === cell) return;
-    cell = nextCell; frame.hidden = false; image.removeAttribute('style');
-    image.src = `/poster?id=${encodeURIComponent(item.id)}&c=${nextCell}`;
+    preview.prime();
+    preview.show((event.clientX - rect.left) / rect.width, duration);
   };
-  const hide = () => { preview.hidden = true };
-  if (image && frame) image.onerror = () => { frame.hidden = true };
-  progress.addEventListener('pointermove', move); progress.addEventListener('pointerleave', hide);
-  player.on('dispose', () => { progress.removeEventListener('pointermove', move); progress.removeEventListener('pointerleave', hide) });
+  const hide = () => preview.hide();
+  const lift = (event: PointerEvent) => { if (event.pointerType !== 'mouse') preview.hide() };
+  const listeners: [string, (event: PointerEvent) => void][] = [
+    ['pointerdown', move], ['pointermove', move], ['pointerleave', hide], ['pointerup', lift], ['pointercancel', hide],
+  ];
+  for (const [type, listener] of listeners) progress.addEventListener(type, listener as EventListener);
+  player.on('dispose', () => {
+    for (const [type, listener] of listeners) progress.removeEventListener(type, listener as EventListener);
+    preview.dispose();
+  });
 }
 
 /** 画中画那个窗口由浏览器画，站内控制条一颗键都递不进去。Media Session 的动作处理器是唯一的
@@ -635,21 +772,27 @@ export function mountPlayerMediaSession(player: VjsPlayer, item: PlayerItem): vo
 }
 
 /** 加载提示复用 YouTube e937390a 的 `FsY`：四段嵌套元素与四段动画。 */
+/** 播放器缓冲那一圈（`player.css` 的 `vjs-peach-spinner-*`）。沉浸页等媒体加载用同一份，媒体等待只有这一种转圈。 */
+export const PLAYER_SPINNER_HTML = '<span class="vjs-peach-spinner-container"><span class="vjs-peach-spinner-rotator"><span class="vjs-peach-spinner-left"><span class="vjs-peach-spinner-circle"></span></span><span class="vjs-peach-spinner-right"><span class="vjs-peach-spinner-circle"></span></span></span></span>';
+
 export function mountPlayerSpinner(player: VjsPlayer): void {
   const spinner = player.el().querySelector('.vjs-loading-spinner');
   if (!spinner || spinner.querySelector('.vjs-peach-spinner-container')) return;
-  spinner.innerHTML = '<span class="vjs-peach-spinner-container"><span class="vjs-peach-spinner-rotator"><span class="vjs-peach-spinner-left"><span class="vjs-peach-spinner-circle"></span></span><span class="vjs-peach-spinner-right"><span class="vjs-peach-spinner-circle"></span></span></span></span>';
+  spinner.innerHTML = PLAYER_SPINNER_HTML;
 }
 
 /** 本机资产的外挂字幕。服务端已经把 srt/ass/ssa 换成 WebVTT，这里只把它挂成 text track。
+ *  认出语言的轨道按语言码显示界面语言的语言名；`label` 是服务端的中文兜底或文件名多出来的那一段。
  *  一律不设 default：自动打开某一条等于替用户选了语言，而同一部片常有简体、繁体、日语三条。
  *  Peach 字幕菜单只在有轨的时候出现；轨道挂在原生 video 上，随同一枚元素保留。 */
 export function mountPlayerSubtitles(player: VjsPlayer, assetId: number): void {
-  (api(`/api/assets/${assetId}/subtitles`) as Promise<{ subtitles?: { playable?: boolean; src: string; language?: string; label: string }[] } | null>)
+  (api(`/api/assets/${assetId}/subtitles`) as Promise<{ subtitles?: { id: string; legacy_id?: string | null; playable?: boolean; src: string; language?: string; label: string }[] } | null>)
     .then((payload) => {
       if (!player || player.isDisposed()) return;
       (payload?.subtitles || []).filter((track) => track.playable).forEach((track) => {
-        player.addRemoteTextTrack({ kind: 'subtitles', src: track.src, srclang: track.language || '', label: track.label, default: false }, true);
+        player.addRemoteTextTrack({ id: track.id, kind: 'subtitles', src: track.src, srclang: track.language || '',
+          label: track.language ? languageName(track.language) : track.label, default: false,
+          ...(track.legacy_id ? { legacyId: track.legacy_id } : {}) }, true);
       });
     }).catch(() => {});
 }

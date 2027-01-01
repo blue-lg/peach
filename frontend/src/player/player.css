@@ -18,7 +18,20 @@
 .video-js>video-player>media-container{display:block;width:100%;height:100%;position:absolute;inset:0}
 .video-js :is(hlsjs-video,dash-video){display:contents}
 .video-js .vjs-tech{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.video-js .vjs-tech{touch-action:pan-y pinch-zoom}
+.video-js:is(.vjs-fullscreen,.vjs-full-window,[data-peach-fullscreen]) .vjs-tech,.video-js :fullscreen .vjs-tech,body.vjs-full-window .video-js .vjs-tech{touch-action:none}
+.video-js .vjs-peach-gesture{position:absolute;z-index:5;inset:35% auto auto 50%;transform:translateX(-50%);max-width:90%;width:max-content;padding:12px 16px;border-radius:var(--control-radius);background:rgba(0,0,0,.72);color:#fff;font-size:16px;line-height:1.5;text-align:center;pointer-events:none;font-variant-numeric:tabular-nums}
+.video-js .vjs-peach-gesture[hidden]{display:none}
+.video-js[data-player-input="touch"] .vjs-button{min-width:44px;min-height:44px}
+.video-js[data-player-input="touch"] .vjs-peach-gesture{user-select:none}
+[data-stage-media] .video-js[data-player-input="touch"] .vjs-control-bar{height:63px}
+[data-stage-media] .video-js[data-player-input="touch"] .vjs-control-bar>.vjs-play-control{flex-basis:44px;width:44px;height:44px}
+[data-stage-media] .video-js[data-player-input="touch"] :is(.vjs-peach-right-controls,.vjs-peach-right-controls>.vjs-control){height:44px!important}
+[data-stage-media] .video-js[data-player-input="touch"] .vjs-progress-control{top:-22px;height:28px}
+[data-stage-media] .video-js[data-player-input="touch"] .vjs-progress-control .vjs-progress-holder{height:28px}
 .video-js .vjs-control-bar{display:flex;position:absolute;bottom:0;left:0;width:100%;height:3em;z-index:2}
+.video-js .vjs-picture-in-picture-control[data-peach-pip-supported][hidden]{display:block!important}
+.video-js .vjs-picture-in-picture-control[aria-disabled="true"]{color:rgba(255,255,255,.45);cursor:not-allowed}
 .video-js .vjs-control{position:relative;flex:none;box-sizing:border-box;width:4em;height:3em;color:inherit}
 .video-js .vjs-button{display:block;cursor:pointer;background:none;border:0;padding:0;color:inherit;font:inherit;outline-offset:2px;touch-action:manipulation;user-select:none}
 .video-js .vjs-button:focus-visible,.video-js media-slider-thumb:focus-visible{outline:2px solid var(--tungsten)}
@@ -34,7 +47,7 @@
 .video-js.vjs-error .vjs-error-display{display:flex;align-items:center;justify-content:center}
 .video-js.vjs-user-inactive.vjs-playing .vjs-control-bar{opacity:0;pointer-events:none}
 .video-js.vjs-fullscreen{position:fixed!important;inset:0!important;width:100%!important;height:100%!important;max-height:none!important}
-.video-js media-container:fullscreen{width:100vw;height:100vh;background:#000}
+.video-js media-container:is(:fullscreen,:-webkit-full-screen){width:100vw;height:100vh;height:100dvh;background:#000}
 .video-js .vjs-modal-dialog-content{position:absolute}
 .video-js media-slider-value{position:absolute;visibility:hidden}
 .video-js .vjs-volume-panel:hover media-slider-value,.video-js .vjs-volume-panel:focus-within media-slider-value{visibility:visible}
@@ -206,11 +219,14 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
   display:flex;flex-direction:column;align-items:center;pointer-events:none;color:#fff}
 .vjs-peach-seek-preview[hidden]{display:none}
 /* 取景框自己裁，图在里面挪。时间轴预览取回来的是一张 10×10 的接触印相，要看的那一格
-   靠把图放大十倍再往左上推整格数得到；边框和圆角画在框上，图挪动时不跟着走。 */
-.vjs-peach-seek-frame{position:relative;width:240px;aspect-ratio:16/9;display:block;overflow:hidden;
+   靠把图放大十倍再往左上推整格数得到；边框和圆角画在框上，图挪动时不跟着走。
+   框按片源比例（`--seek-aspect`）取景，宽、高各有上限：横片顶到宽，竖片顶到高，竖片不会长成一整列。 */
+.vjs-peach-seek-frame{--seek-max-w:240px;--seek-max-h:180px;position:relative;
+  width:min(var(--seek-max-w),calc(var(--seek-max-h) * var(--seek-aspect,1.7778)));aspect-ratio:var(--seek-aspect,16/9);display:block;overflow:hidden;
   border:2px solid #fff;border-radius:var(--floating-radius);background:#000;box-shadow:0 8px 24px #0009}
 .vjs-peach-seek-frame[hidden]{display:none}
-.vjs-peach-seek-preview img{position:absolute;left:0;top:0;width:100%;height:100%;display:block;object-fit:cover}
+/* 拼图要放大到 10 倍再挪格子，预检的 `img{max-width:100%}` 会把它压回一格宽：两个上限都解开。 */
+.vjs-peach-seek-preview img{position:absolute;left:0;top:0;width:100%;height:100%;max-width:none;max-height:none;display:block;object-fit:cover}
 .vjs-peach-seek-preview span{min-width:58px;margin-top:8px;padding:6px 10px;border-radius:var(--pill-radius);
   background:rgba(0,0,0,.68);font-size:var(--fs-sm);font-weight:600;line-height:1;text-align:center;box-shadow:0 2px 8px #0006}
 [data-stage-media] .video-js .vjs-custom-control-spacer{display:block;flex:1 1 auto}
@@ -229,7 +245,8 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 .vjs-peach-settings [data-player-quality-badge]{position:absolute;z-index:2;right:4px;top:1px;min-width:17px;height:12px;padding:0 2px;
   display:grid;place-items:center;border-radius:var(--badge-radius);background:var(--tungsten);color:var(--ground);font-size:var(--fs-xs);font-weight:600;line-height:1;transform:scale(.67);transform-origin:top right}
 .vjs-peach-settings [data-player-quality-badge][hidden]{display:none}
-.vjs-peach-settings-menu{box-sizing:border-box;position:absolute;z-index:2300;right:-100px;bottom:52px;width:min(274px,calc(100vw - 28px));max-height:min(420px,calc(var(--peach-player-h,480px) - 74px),calc(100vh - 130px));overflow:auto;
+.vjs-peach-settings-menu{--peach-settings-panel-limit:min(420px,calc(var(--peach-player-h,480px) - 74px),calc(100vh - 130px));
+  box-sizing:border-box;position:absolute;z-index:2300;right:-100px;bottom:52px;width:min(274px,calc(100vw - 28px));overflow:clip;
   padding:0;border:0;border-radius:var(--floating-radius);background:rgba(0,0,0,.6);box-shadow:none;backdrop-filter:blur(16px);
   color:#fff;text-shadow:0 0 1px rgba(0,0,0,.8);font-weight:400;font-size:var(--fs-md);line-height:1.3;font-family:inherit}
 /* 面板的显隐照 YouTube 播放器 9470c977 的 www-player.css：`.ytp-popup` 淡入 .1s
@@ -239,14 +256,9 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 .vjs-peach-settings-menu{opacity:1;visibility:visible;transition:opacity .1s cubic-bezier(0,0,.2,1)}
 .vjs-peach-settings-menu[aria-hidden="true"]{opacity:0;visibility:hidden;pointer-events:none;
   transition:opacity .1s cubic-bezier(.4,0,1,1),visibility 0s .1s}
-/* 次级菜单同一份来源：`.ytp-popup-animating` 与其面板都是 .25s cubic-bezier(.4,0,.2,1)，
-   `.ytp-panel-animate-back/forward` 是 translateX(∓100%) 加透明度 0。 */
-.vjs-peach-settings-menu.vjs-peach-popup-animating{overflow:hidden;pointer-events:none;transition:height .25s cubic-bezier(.4,0,.2,1)}
 .vjs-peach-panel{position:relative}
-.vjs-peach-popup-animating .vjs-peach-panel{transition:transform .25s cubic-bezier(.4,0,.2,1),opacity .25s cubic-bezier(.4,0,.2,1)}
+.vjs-peach-settings-menu>.vjs-peach-panel{max-height:var(--peach-settings-panel-limit);overflow:hidden auto;overscroll-behavior:contain}
 .vjs-peach-panel-leaving{position:absolute;left:0;top:0;width:100%}
-.vjs-peach-panel-animate-back{opacity:0;transform:translateX(-100%)}
-.vjs-peach-panel-animate-forward{opacity:0;transform:translateX(100%)}
 .vjs-peach-settings-menu button{box-sizing:border-box;position:relative;isolation:isolate;overflow:hidden;width:100%;min-height:48px;padding:0;border:0;border-radius:var(--control-radius);background:transparent;color:#fff;font:inherit;cursor:pointer}
 .vjs-peach-settings-menu button:before{content:"";position:absolute;z-index:0;inset:0;border-radius:inherit;background:transparent;pointer-events:none;transition:background .1s cubic-bezier(.05,0,0,1)}
 .vjs-peach-settings-menu button:hover:before,.vjs-peach-settings-menu button:focus-visible:before{background:rgba(255,255,255,.1)}
@@ -256,6 +268,7 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 .video-js .vjs-peach-menu-row{display:grid;grid-template-columns:56px minmax(0,1fr) minmax(0,max-content) 32px;gap:0;align-items:center;padding:0!important;text-align:left}
 .vjs-peach-menu-row>svg{justify-self:start;margin-left:8px;width:24px;height:24px;fill:currentColor;stroke:none}.vjs-peach-menu-row>span{font-size:var(--fs-md);line-height:18.2px}.vjs-peach-menu-row>b{padding-left:8px;font-size:var(--fs-md);line-height:18.2px;font-weight:400;color:rgba(255,255,255,.7);white-space:nowrap}
 .vjs-peach-menu-row>svg:last-child{justify-self:center;margin:0;width:18px;height:18px;color:rgba(255,255,255,.7);fill:currentColor;stroke:none}
+.vjs-peach-menu-row>svg.vjs-peach-menu-line-icon{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .vjs-peach-menu-row[data-player-ambient]{grid-template-columns:56px minmax(0,1fr) auto;padding-right:8px!important}.vjs-peach-switch{box-sizing:border-box;display:block;position:relative;width:40px;height:24px;border-radius:var(--floating-radius);background:rgba(0,0,0,.3)}
 .vjs-peach-switch:after{content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:rgba(255,255,255,.7);box-shadow:none;transition:transform .2s cubic-bezier(.05,0,0,1),background .2s cubic-bezier(.05,0,0,1)}
 .vjs-peach-menu-row[aria-checked="true"] .vjs-peach-switch{background:rgba(255,255,255,.3)}.vjs-peach-menu-row[aria-checked="true"] .vjs-peach-switch:after{background:#fff;transform:translateX(16px)}
@@ -268,6 +281,10 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 .video-js .vjs-peach-menu-option{display:grid;grid-template-columns:40px minmax(0,1fr);align-items:center;padding:0 20px 0 8px!important;text-align:left;font-size:var(--fs-md)!important;line-height:18.2px}
 .vjs-peach-option-check{width:40px;height:24px;display:grid;place-items:center}.vjs-peach-option-check svg{width:24px;height:24px;display:block;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .vjs-peach-option-label{min-width:0}
+.video-js .vjs-peach-menu-option[data-player-playback-end-option]{grid-template-columns:20px minmax(0,1fr) 20px;gap:6px;padding:0 8px!important}
+[data-player-playback-end-option] .vjs-peach-option-icon,
+[data-player-playback-end-option] .vjs-peach-option-check svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+[data-player-playback-end-option] .vjs-peach-option-check{width:20px}
 /* 播放速度面板照 YouTube delhi-modern（player 9470c977 的 www-player.css 与 base.js）：
    内容区 24px/16px/16px 内距；读数 18px/900/22px 居中、下留 24px；滑条一行 gap 16px、
    下留 24px，加减键 32px 圆、24px 字，各动 0.05；预设胶囊 53×32、圆角 16、12px 字、gap 8px，
@@ -352,7 +369,7 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
   [data-stage-media] .video-js.vjs-layout-small .vjs-current-time,[data-stage-media] .video-js.vjs-layout-small .vjs-duration,
   [data-stage-media] .video-js.vjs-layout-small .vjs-time-divider{display:flex}
   [data-stage-media] .video-js .vjs-time-control{font-size:var(--fs-xs)}
-  .vjs-peach-seek-frame{width:160px}
+  .vjs-peach-seek-frame{--seek-max-w:160px;--seek-max-h:120px}
   .vjs-peach-settings-menu{right:-100px;width:min(274px,calc(100vw - 16px));border-radius:var(--floating-radius)}
 }
 /* 窄屏梯度照搬 YouTube delhi-modern：base.js 9470c977 里 `v.width<528` 打开 ytp-xsmall-width-mode，
@@ -375,7 +392,7 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
    窄屏照原样偏移会把整个面板推到播放器外面。贴住设置键右缘往左铺，高度按播放器
    自己的高度收顶（`--peach-player-h` 由布局脚本写在播放器元素上）。 */
 .video-js.vjs-peach-xsmall .vjs-peach-settings-menu{right:0;width:min(274px,calc(100vw - 48px));
-  max-height:calc(var(--peach-player-h,420px) - 74px)}
+  --peach-settings-panel-limit:calc(var(--peach-player-h,420px) - 74px)}
 /* 面板底边离播放器底边 66px（离设置键 52px 加控制条那 14px），顶上再留 8px，所以收顶取
    播放器高度减 74px：320px 高的播放器给出 246px。八档播放速度单列要 57+16+8×48=457px，
    排两列、行高 44px 是 57+8+4×44=241px，最挤的那个面板也不用滚。 */
@@ -392,15 +409,17 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
    盖在统计面板上方的卡片，并撤掉 Video.js 那层铺满全画面的渐变——留着它就等于用报错
    把统计面板整个糊掉，而加载失败时正需要看统计里的编码和体积。 */
 [data-stage-media] .video-js.vjs-error .vjs-error-display{background:none}
+[data-stage-media] .video-js.vjs-error .vjs-control-bar:has(.vjs-peach-settings-menu[aria-hidden="false"]){z-index:10}
+[data-stage-media] .video-js.vjs-error .vjs-peach-settings-menu{background:#151515}
 [data-stage-media] .video-js.vjs-error .vjs-error-display .vjs-modal-dialog-content{
   z-index:9;left:50%;top:50%;width:max-content;max-width:min(560px,calc(100% - 48px));height:auto;
   padding:14px 18px;border-radius:var(--surface-radius);background:rgba(2,4,8,.86);
   display:flex;align-items:center;justify-content:center;text-align:center;overflow-wrap:anywhere;
   transform:translate(-50%,-50%)}
 [data-stage-media] :is([data-stage-media]>.video-js.vjs-fullscreen,.video-js.vjs-fullscreen,.video-js[data-peach-fullscreen],body.vjs-full-window .video-js,.video-js:fullscreen,.video-js:-webkit-full-screen,.video-js:-moz-full-screen,[data-stage-media]:fullscreen>.video-js,[data-stage-media]:-webkit-full-screen>.video-js,[data-stage-media]:-moz-full-screen>.video-js){position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;padding:0!important;
-  max-width:none!important;max-height:none!important;aspect-ratio:auto!important;z-index:10000!important}
+  height:100dvh!important;max-width:none!important;max-height:none!important;aspect-ratio:auto!important;z-index:10000!important}
 [data-stage-media] :is([data-stage-media]>.video-js.vjs-fullscreen,.video-js.vjs-fullscreen,.video-js[data-peach-fullscreen],body.vjs-full-window .video-js,.video-js:fullscreen,.video-js:-webkit-full-screen,.video-js:-moz-full-screen,[data-stage-media]:fullscreen>.video-js,[data-stage-media]:-webkit-full-screen>.video-js,[data-stage-media]:-moz-full-screen>.video-js) .vjs-tech{
-  position:absolute!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;object-fit:cover!important}
+  position:absolute!important;inset:0!important;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;object-fit:contain!important}
 [data-player-stats-button]{position:absolute;left:11px;top:11px;z-index:8;width:40px;height:40px;padding:0;
   display:grid;place-items:center;border:0;border-radius:50%;
   background:rgba(0,0,0,.6);color:#fff;cursor:pointer;box-shadow:none;isolation:isolate;overflow:hidden}
@@ -411,7 +430,7 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 [data-player-stats-button]:focus-visible,[data-stage-close]:focus-visible{outline:0}
 [data-player-stats-button][aria-pressed="true"]{background:var(--hover);color:var(--ink)}
 [data-player-stats-button] svg{position:relative;z-index:1;width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:2;filter:drop-shadow(0 0 1px rgba(0,0,0,.8))}
-[data-player-stats]{position:absolute;left:11px;top:58px;z-index:8;min-width:320px;max-width:min(520px,calc(100% - 22px));
+[data-player-stats]{position:absolute;left:11px;top:58px;z-index:8;width:min(480px,calc(100% - 22px));
   max-height:calc(100% - 114px);overflow-y:auto;overscroll-behavior:contain;padding:10px 12px;border:1px solid rgba(255,255,255,.18);border-radius:var(--surface-radius);
   background:rgba(2,4,8,.78);color:#eef3f8;box-shadow:0 12px 28px #0008;
   backdrop-filter:saturate(1.25) blur(14px);font-size:var(--fs-xs);line-height:1.5;font-family:inherit}
@@ -423,6 +442,13 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 [data-player-stats-plot="speed"] i[data-bar]{background:#55b5bd}[data-player-stats-plot="activity"] i[data-bar]{background:#4ba8df}
 [data-player-stats-plot="buffer"] i[data-bar]{background:#d8e98a}[data-player-stats-plot="buffer"] i[data-bar="mid"]{background:#efb55f}[data-player-stats-plot="buffer"] i[data-bar="low"]{background:#e16962}
 [data-player-stats][hidden]{display:none}
+[data-player-waterfall]{margin-block-start:10px;padding-block-start:8px;border-top:1px solid rgba(255,255,255,.18)}
+[data-player-waterfall] h3{margin:0 0 4px;font:inherit;font-weight:600}
+[data-player-waterfall] :is(p,ol){margin:0;padding:0}
+[data-player-waterfall] li{display:grid;grid-template-columns:minmax(0,1fr) minmax(36px,1fr) max-content;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+[data-player-waterfall] li>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-request-track]{position:relative;height:7px;background:rgba(255,255,255,.12)}
+[data-request-track]>i{position:absolute;inset-block:0;min-width:1px;background:#4ba8df}
 @media(max-width:600px){[data-player-stats] dd[data-player-stats-metric]{grid-template-columns:96px minmax(0,1fr)}}
 [data-player-net]{box-sizing:border-box;position:absolute;left:58px;top:11px;z-index:8;height:40px;min-height:40px;padding:0 11px;
   display:flex;align-items:center;gap:7px;white-space:nowrap;border:0;border-radius:var(--floating-radius);
@@ -430,7 +456,7 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 /* 徽标里的图标必须自己声明描边：sprite 里的仪表盘是描边图形，不声明就按 SVG 默认的
    fill 画成黑色实心块，压在 rgba(0,0,0,.6) 的底上等于没有。速率也要按整体不换行，
    否则「640 KB/s」会在这条 flex 行里断成两行，把 40px 的胶囊顶破。 */
-[data-player-net] svg{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
+[data-player-net] svg{width:var(--icon-inline);height:var(--icon-inline);flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
 [data-player-net][hidden]{display:none}
 /* 被门挡住的 <video> 只带 hidden 属性，而 `.video-js{display:block}` 是作者样式，
    压得住 UA 的 `[hidden]`。原先靠内联 `style="display:none"` 顶住，三个门里
@@ -462,3 +488,8 @@ video.video-js{vertical-align:top;font-size:10px;line-height:1;font-family:Arial
 [data-player-menu]>span{overflow:hidden;text-overflow:ellipsis}
 [data-player-menu]>[data-player-menu-check]{grid-column:3;justify-self:center;margin:0;width:18px;height:18px;visibility:hidden}
 [data-player-menu][aria-checked="true"]>[data-player-menu-check]{visibility:visible}
+
+/* 临时倍速提示不参与点击，也不改变控制条布局。 */
+.vjs-peach-hold-speed{position:absolute;top:20px;left:50%;transform:translateX(-50%);
+  z-index:10;pointer-events:none;white-space:nowrap;padding:8px 16px;border-radius:var(--pill-radius);
+  background:rgba(0,0,0,.72);color:#fff;font-size:var(--fs-sm);font-weight:600;line-height:1.4}

@@ -8,6 +8,9 @@
 采到的原文留在 `metadata.agency` 不动：那是证据（哪个站、什么时候采的），实体是结论。
 两者都在，结论错了才有得回溯。
 
+归属只写 `entity_membership`，事务所不进 `asset_entity`：作品另存一份事务所会随移籍
+漂移，而漂移的那份没人会发现。事务所页的作品按成员取。
+
 名字里的括号按同一条规则拆：括号外是现用名，括号里和括号后跟着的是读音或旧名，
 一律留作别名。`GG(旧・Prime Agency)` 的现用名是 `GG`，而 `Prime Agency` 另有一家
 仍在营业——旧名撞上别家的现用名时不写别名，只报出来等人判。
@@ -31,6 +34,7 @@ if str(SRC_DIR) not in sys.path:
 from peach.entities import (   # noqa: E402,F401
     FORMER_PREFIX, agency_key, normalize_entity_name, rejected_agencies, split_name,
 )
+from peach.interface_text import dev as t   # noqa: E402
 from peach.review_csv import write_rows   # noqa: E402
 from peach.scripting import (   # noqa: E402
     add_ledger_write_args,
@@ -103,7 +107,7 @@ def collect(connection) -> list[dict]:
                              if name in sites), "")
         blocked = [alias for alias in item["aliases"] if alias in taken]
         item["aliases"] = [alias for alias in item["aliases"] if alias not in taken]
-        item["note"] = (f"旧称 {'、'.join(blocked)} 是另一家现用名，不写别名"
+        item["note"] = (t("install_agencies.aliasTaken", blocked='、'.join(blocked))
                         if blocked else "")
     return sorted(found.values(), key=lambda item: (-len(item["member_ids"]), item["agency"]))
 
@@ -147,9 +151,9 @@ def apply_rows(connection, rows, stamp: str) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=t("install_agencies.description"))
     add_ledger_write_args(parser)
-    parser.add_argument("--out", help="把逐家事务所的计划写成 CSV 复核产物")
+    parser.add_argument("--out", help=t("install_agencies.outHelp"))
     args = parser.parse_args()
 
     connection = open_for_write(args)
@@ -163,19 +167,20 @@ def main() -> int:
             write_rows(args.out, FIELDS, report, atomic=True, fill_missing=True)
         members = sum(len(item["member_ids"]) for item in rows)
         sited = sum(1 for item in rows if item["site"])
-        print(f"事务所 {len(rows)} 家，成员 {members} 位，有官网 {sited} 家")
+        print(t("install_agencies.summary", count=len(rows), members=members, sited=sited))
         for item in report:
             if item["note"]:
-                print(f"  ! {item['agency']}：{item['note']}")
+                print(t("install_agencies.agencyNote", agency=item['agency'], note=item['note']))
         if not args.apply:
-            print("dry-run：没有写入。加 --apply --backup <路径> 才真的写。")
+            print(t("install_agencies.dryRun"))
             return 0
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         done = apply_rows(connection, rows, stamp)
         connection.commit()
         after = counts_of(connection, EXTRA_COUNTS)
         integrity, violations = verify_after_write(connection)
-        print("写入：" + "，".join(f"{key} {value}" for key, value in done.items()))
+        print(t("install_agencies.written", agencies=done["事务所"], aliases=done["别名"],
+                memberships=done["归属"], sites=done["官网"]))
         for key in sorted(before):
             print(f"  {key}: {before[key]} -> {after[key]}")
         print(f"integrity_check={integrity} foreign_key_check={violations}")

@@ -13,13 +13,15 @@ import { apiGet } from '../api';
 import { javDisplayName, javTitleHtml } from '../core/jav-title';
 import { tagLabel } from '../core/tags';
 import { pageSkeletonHtml } from './../management-placeholder';
-import { buildBars, catalogGridLayout, catalogState, commitContextFilter, goHome, loadCatalog, mixRelated } from './catalog.js';
-import { wireDragReorder } from '../ui-kit';
+import { buildBars, catalogGridLayout, catalogState, commitContextFilter, goHome, loadCatalog, mixRelated, pagePlaybackFilters } from './catalog.js';
+import { pagePlaybackParams } from '../react/video-wall/wall-route';
 import { currentBarsContext, entityState, openEntity, revealForIsland, syncForIsland } from './entity.js';
 import { openAddToPlaylist, rereadPlaylists, saveMixAsPlaylist } from './playlists.js';
 import { releaseHoverPreviews } from './../card-art/hover';
 import { applicationEffects } from './effects';
-export const mediaState = { total: undefined, facets: undefined, stageHost: undefined, stageOpen: undefined, itemDetailHelpers: undefined, itemDetailActions: undefined, immerseHost: undefined, immerseOpen: undefined, requestedImmerseId: undefined };
+import { loadingState } from './loading.js';
+import { t } from '../i18n';
+export const mediaState = { total: undefined, facets: undefined, stageHost: undefined, stageOpen: undefined, itemDetailHelpers: undefined, itemDetailActions: undefined, immerseHost: undefined, immerseOpen: undefined, requestedImmerseId: undefined, immerseScope: null, immerseReturn: null };
 
 export function urlResume(){
   const seconds=Number(new URLSearchParams(location.search).get('t'));
@@ -42,13 +44,14 @@ export function disposeStage(push=false,preserveInlineOrigin=false,{miniplayer=t
 export function repaintDetailPoster(){stageApi()?.repaintPoster()}
 
 export function openQueue(kind,key,itemId,push,anchor=null,options={}){
-  key=+key;
-  const same=activeQueue?.kind===kind&&(kind==='playlist'?activeQueue.playlistId:activeQueue.seedId)===key;
+  key=kind==='filter'?String(key):+key;
+  const same=activeQueue?.kind===kind&&(activeQueue.filterId??activeQueue.playlistId??activeQueue.seedId)===key;
   /* 同一个队列里换条，来处保持打开队列那一刻的那一页：播放列表关掉回列表页并重读。 */
   if(push&&!same)writeShell({detailReturnPath:location.pathname+location.search});
   /* 队列地址取完数才推（`present`），背景按此刻记；同队列换条在详情地址上，沿用上一条的背景。 */
   if(push)holdOverlayBackground();
-  const queue=kind==='playlist'?{kind,playlistId:key,fresh:true}:{kind,seedId:key,fresh:!same};
+  const queue=kind==='playlist'?{kind,playlistId:key,fresh:true}:kind==='filter'
+    ?{kind,filterId:key,fresh:!same}:{kind,seedId:key,fresh:!same};
   if(options.autoplay)queue.autoplay=true;
   if(push){
     cancelQueueRequest();
@@ -70,15 +73,20 @@ export function openPlaylist(playlistId,itemId=null,push=true){return openQueue(
 
 export function hasReturnSurface(){
   return !!$('#grid').querySelector('[data-id],[data-mix-seed]')
+    ||!!document.querySelector('[data-video-wall]')
     ||!$('#index').hidden||!$('#stats').hidden;
 }
 
-export async function openItem(id,push=true,queue=null,anchor=null,queuePush=false,queueRequest=null){
+export async function openItem(id,push=true,queue=null,anchor=null,queuePush=false,queueRequest=null,returnPosition=null,resume=null){
   if(queueRequest?.cancelled)return;
   if(!queueRequest)cancelQueueRequest();
   if(push&&!queue){
+    /* 地址切到详情时顶栏已可能重排，先记打开前的背景位置。 */
+    const opener=document.activeElement;
+    const position=opener instanceof HTMLElement&&opener!==document.body
+      ? {left:window.scrollX,top:window.scrollY,anchor:opener}:null;
     writeShell({detailReturnPath:location.pathname+location.search});
-    requestOverlay('/assets/'+(+id),'item',()=>openItem(id,false,null,anchor));
+    requestOverlay('/assets/'+(+id),'item',()=>openItem(id,false,null,anchor,false,null,position,resume));
     return;
   }
   releaseHoverPreviews();
@@ -101,9 +109,9 @@ export async function openItem(id,push=true,queue=null,anchor=null,queuePush=fal
   if(stageApi()?.showing()!=='item')disposeStage(false,true,{miniplayer:false,preserveQueueRequest:queueRequest});
   writeShell({detailOriginAnchor:origin,detailOriginAbove:above,detailReturnNeedsRestore:needsReturnRestore});
   writeShell({detailReturnBarsContext:returnBars});
-  writeShell({activeQueue:queue&&{kind:queue.kind,seedId:queue.seedId,playlistId:queue.playlistId}});
+  writeShell({activeQueue:queue&&{kind:queue.kind,seedId:queue.seedId,playlistId:queue.playlistId,filterId:queue.filterId}});
   writeShell({pendingQueueRoute:queue&&queuePush
-    ? `${queue.kind}=${queue.kind==='playlist'?queue.playlistId:queue.seedId}`:null});
+    ? `${queue.kind}=${queue.filterId??queue.playlistId??queue.seedId}`:null});
   if(push&&!queue)navigationState.route('/assets/'+id,false,overlayState('item'));
   const stage=await loadStage(mediaState.stageHost);
   if(queueRequest?.cancelled)return;
@@ -116,8 +124,8 @@ export async function openItem(id,push=true,queue=null,anchor=null,queuePush=fal
     helpers:mediaState.itemDetailHelpers,actions,
     grid:{helpers:catalogState.gridHelpers,actions:catalogState.gridActions},
     layout:catalogGridLayout(),selectMode,selected:new Set(selected),seekSeconds:preferencesState.appSettings.seekSeconds,
-    resume:push||id==null?null:urlResume(),
-  });
+    resume:resume??(push||id==null?null:urlResume()),
+  },returnPosition);
   scheduleStickySurfaces();
 }
 
@@ -131,8 +139,8 @@ export async function closeItemDetail(){
   if(restoreSurface&&navigationState.managedPagePath(new URL(returnPath,location.href).pathname)){navigationState.navigatePath(returnPath);return}
   navigationState.route(returnPath);
   if(restoreSurface)writeShell({pageOpens:pageOpens+1});
-  // 播放列表页回来就从头重开、取最新的那一份（详情里可能刚加进或移出了一条）。
-  else{buildBars();if(location.pathname==='/playlists')writeShell({pageOpens:pageOpens+1})}
+  // 播放列表保留页面，只刷新续播位置和详情里修改的列表内容。
+  else{buildBars();if(location.pathname==='/playlists')rereadPlaylists()}
 }
 
 /** 库外作品在同一个详情舞台打开，来处与关闭行为跟随覆盖条目。 */
@@ -157,14 +165,23 @@ export async function openJavMovie(code,push=true){
         if(peachHistory.navigation.seq!==seq||!canonical||canonical===code)return;
         shellNavigate('/works/'+encodeURIComponent(canonical)+location.search+location.hash,
           {replace:true,state:peachHistory.navigation.location.state});
+        loadingState.syncPageTitle(location.href);
       },
-      openTag:tag=>{commitContextFilter(filters=>{filters.tag=tag});window.scrollTo({top:0,behavior:'smooth'})},
+      openTag:tag=>commitContextFilter(filters=>{filters.tag=tag}),
       receipt:message=>receiptsState.toast({text:message})}});
   scheduleStickySurfaces();
 }
 
+/** 进沉浸：从哪一页点进来就按哪一页的范围抽片（同播放墙，`pagePlaybackParams`），关掉回到那一页。
+ *  每划一条都会用 `?id=` 改写地址，范围记在这里而不放进地址；直接打开 `/immerse` 时照旧用目录筛选。 */
 export async function openTok(startId=null,push=true){
-  if(push){mediaState.requestedImmerseId=startId;navigationState.route('/immerse');return}
+  if(push){
+    if(location.pathname!=='/immerse'){
+      mediaState.immerseScope=Object.fromEntries(pagePlaybackParams(undefined,pagePlaybackFilters()));
+      mediaState.immerseReturn=location.pathname+location.search;
+    }
+    mediaState.requestedImmerseId=startId;navigationState.route('/immerse');return;
+  }
   stageApi()?.closeMiniplayer();
   await (await loadImmerse(mediaState.immerseHost)).open(startId);
 }
@@ -175,6 +192,7 @@ mediaState.facets = null;
 mediaState.stageHost = {
   player:{
     settings:()=>preferencesState.appSettings,saveSettings:()=>preferencesState.saveSettings(),
+    subscribeSettings:listener=>preferencesState.settingsStore.subscribe(listener),
     toast:(text,options)=>receiptsState.toast({text},options),
     loadSourceStatus:()=>loadSourceStatus(),offlineReason:key=>preferencesState.offlineReason(key),
   },
@@ -197,10 +215,9 @@ mediaState.itemDetailHelpers = {
   tagCandidates:()=>(mediaState.facets&&mediaState.facets.tags)||[],
   sourceOffline:key=>preferencesState.sourceOffline(key),
   offlineReason:key=>preferencesState.offlineReason(key),
-  relatedSkeletonHtml:()=>pageSkeletonHtml('正在读取推荐',{cards:true,className:'related-skeleton'}),
+  relatedSkeletonHtml:()=>pageSkeletonHtml(t('shell:skeleton.loadingRecommendations'),{cards:true,className:'related-skeleton'}),
   mixRelated:seedId=>mixRelated(seedId),
   wireDrag:el=>wireDrag(el),
-  wireDragReorder:(root,options)=>wireDragReorder(root,options),
 };
 mediaState.itemDetailActions = {
   close:()=>closeItemDetail(),
@@ -211,6 +228,7 @@ mediaState.itemDetailActions = {
     writeShell({barsContext:{type:'item',id:item.id,filters:returnBars?.type==='entity'
       ? {...returnBars.filters}:entityState.emptyEntityFilters()}});
     if(pendingQueueRoute){navigationState.queueOpenRequest=null;navigationState.route(`/assets/${item.id}?${pendingQueueRoute}`,false,overlayState('item'));writeShell({pendingQueueRoute:null})}
+    loadingState.syncPageTitle(location.href);
     buildBars();
   },
   /* 取数时发现要换去别处：保存过的在线作品转关注详情，队列取不到退回普通详情，播放列表空了
@@ -224,31 +242,31 @@ mediaState.itemDetailActions = {
       void openFollowDetail(to.id,false,null,true);return;
     }
     if(to.kind==='item'){void openItem(to.id,true);return}
+    if(to.kind==='filter-error')receiptsState.toast({text:to.message});
     // 队列地址还没推、人就停在播放列表页上：只重读那一页。
     if(to.kind==='playlists'){if(push||location.pathname!=='/playlists')openRoutedPage('/playlists');else rereadPlaylists();return}
     disposeStage(false);
   },
-  openQueueItem:(queue,id,push=true)=>void openQueue(queue.kind,queue.kind==='playlist'?queue.playlistId:queue.seedId,id,push,null,{autoplay:queue.autoplay}),
+  openQueueItem:(queue,id,push=true)=>void openQueue(queue.kind,queue.filterId??queue.playlistId??queue.seedId,id,push,null,{autoplay:queue.autoplay}),
   // 盘回来了就按正常路径重开，不在半路挂播放器；开着的队列跟着留下。
   reopen:()=>{
     const it=presentedItem;
     if(!it)return;
     const queue=activeQueue;
-    if(queue)void openQueue(queue.kind,queue.kind==='playlist'?queue.playlistId:queue.seedId,it.id,false);
+    if(queue)void openQueue(queue.kind,queue.filterId??queue.playlistId??queue.seedId,it.id,false);
     else void openItem(it.id,false);
   },
-  checkSource:async key=>(await loadSourceStatus())[key]!==false,
+  checkSource:async key=>(await loadSourceStatus(true))[key]??null,
   /* 直接进「已保存」这一档。关注页的筛选照地址推导，所以状态要先写进地址，光设全局会被推回未看。 */
   openSavedFollow:()=>{
     followState.followAuthors=new Set();followState.followProviders=new Set();followState.followTags=new Set();followState.followWorks=new Set();followState.followMediaView='videos';
-    followState.followDurMin=followState.followDurMax=0;followState.followFilter='saved';openRoutedPage(followViewPath())},
+    followState.followDurMin=followState.followDurMax=0;followState.followQuery='';followState.followFilter='saved';openRoutedPage(followViewPath())},
   openEntity:(kind,name)=>openEntity(kind,name),
-  openUnowned:()=>goHome({owner:'none'},true),
-  openRegion:region=>goHome({region:region||'none'},true),
-  openTag:tag=>{commitContextFilter(filters=>{filters.tag=tag});window.scrollTo({top:0,behavior:'smooth'})},
+  openUnowned:()=>goHome({owner:'none'}),
+  openRegion:region=>goHome({region:region||'none'}),
+  openTag:tag=>commitContextFilter(filters=>{filters.tag=tag}),
   addToPlaylist:item=>openAddToPlaylist(item),
   saveMix:options=>saveMixAsPlaylist(options),
-  editPlaylist:()=>openRoutedPage('/playlists'),
   openPlaylists:()=>openRoutedPage('/playlists'),
   reveal:id=>revealForIsland(id),
   sync:id=>syncForIsland(id),
@@ -264,16 +282,21 @@ mediaState.itemDetailActions = {
   failure:(action,error)=>receiptsState.actionFailure(action,error),
 };
 mediaState.immerseHost = {
-  filters:()=>state,
+  filters:()=>mediaState.immerseScope??state,
   seekSeconds:()=>preferencesState.appSettings.seekSeconds,
+  resumeRestartPercent:()=>preferencesState.appSettings.resumeRestartPercent,
   sourceOffline:key=>preferencesState.sourceOffline(key),
   displayName:it=>javDisplayName(it),
   /* 每换一条用 replace 写地址：每划一下都往历史里塞一条，后退键就废了。 */
   route:id=>navigationState.route('/immerse?id='+id,true),
-  closed:()=>goHome(),
+  closed:()=>{
+    const back=mediaState.immerseReturn;
+    mediaState.immerseScope=null;mediaState.immerseReturn=null;
+    if(back)navigationState.navigatePath(back);else goHome();
+  },
   openItem:id=>void openItem(id),
   openEntity:(kind,name)=>openEntity(kind,name),
-  openUnowned:()=>goHome({owner:'none'},true),
+  openUnowned:()=>goHome({owner:'none'}),
   toast:(message,{undo}={})=>receiptsState.actionReceipt(message,{undo}),
   warn:message=>receiptsState.toast({text:message},{sound:'warning'}),
   failure:(action,error)=>receiptsState.actionFailure(action,error),

@@ -1,5 +1,5 @@
-/* 管理区页头的视图模型与启动骨架（`src/manage-header.ts`）：标题取哪个名字、哪几页画面包屑、
- * 窄屏标题收档的判据、回收站说明行的三态，以及骨架转义。岛怎么接手由 `react/manage-header.test.tsx` 测。 */
+/* 管理区页头的视图模型与启动骨架（`src/manage-header.ts`）：标题、面包屑和骨架转义。
+ * 岛怎么接手由 `react/manage-header.test.tsx` 测。 */
 import { describe, expect, it } from 'vitest';
 
 import { manageHeaderSkeletonHtml, manageHeaderView, type ManageEntry, type ManageHeaderProps } from '../src/manage-header';
@@ -11,11 +11,11 @@ const SECTIONS: ManageEntry[] = [
 const MENU = SECTIONS.filter(([key]) => key !== 'trash');
 
 const props = (section: string, path: string, patch: Partial<ManageHeaderProps> = {}): ManageHeaderProps =>
-  ({ section, path, sections: SECTIONS, menu: MENU, trash: null, ...patch });
+  ({ section, path, sections: SECTIONS, menu: MENU, ...patch });
 
 describe('页头判据', () => {
   it('诊断分区共用配置页标题', () => {
-    expect(manageHeaderView(props('configuration', '/settings/diagnostics'))).toMatchObject({ title: 'Peach 配置', compact: true });
+    expect(manageHeaderView(props('configuration', '/settings/diagnostics'))).toMatchObject({ title: 'Peach 配置' });
   });
   it('不在管理区时整块不画', () => {
     expect(manageHeaderView(props('', '/'))).toBeNull();
@@ -30,23 +30,13 @@ describe('页头判据', () => {
     expect(manageHeaderView(props('trash', '/trash'))).toMatchObject({ title: '回收站', crumb: '回收站' });
   });
 
-  it('窄屏标题收一档的只有数据管理 hub、来源和凭证与配置', () => {
-    const compact = (section: string, path: string) => manageHeaderView(props(section, path))!.compact;
-    expect([compact('cleanup', '/data-cleanup'), compact('cleanup', '/sources'), compact('configuration', '/settings/library')])
-      .toEqual([true, true, true]);
-    expect([compact('cleanup', '/junk-files'), compact('cleanup', '/duplicates'), compact('stats', '/stats')])
-      .toEqual([false, false, false]);
-  });
-
-  it('说明行只在回收站：读数到之前是占位，读到以后是读数，回收站空时不给清空键', () => {
-    expect(manageHeaderView(props('stats', '/stats'))!.lede).toEqual({ kind: 'none' });
-    expect(manageHeaderView(props('trash', '/trash'))!.lede).toEqual({ kind: 'skeleton' });
-    expect(manageHeaderView(props('trash', '/trash', { trash: { total: 1234, shown: 8 } }))!.lede)
-      .toEqual({ kind: 'count', text: '1,234 个符合 · 显示 8', total: 1234 });
-    const empty = document.createElement('div');
-    empty.innerHTML = manageHeaderSkeletonHtml(props('trash', '/trash', { trash: { total: 0, shown: 0 } }));
-    expect(empty.querySelector('[data-lede-text]')!.textContent).toBe('0 个符合 · 显示 0');
-    expect(empty.querySelector('[data-empty-trash]')).toBeNull();
+  it('修复与迁移挂在应用与维护之下：标题取子页名字，面包屑回到应用与维护，管理条按下配置', () => {
+    const view = manageHeaderView(props('configuration', '/settings/maintenance/repairs'))!;
+    expect(view).toMatchObject({ title: '修复与迁移', crumb: '修复与迁移', pressed: 'configuration',
+      parent: { label: '应用与维护', href: '/settings/maintenance' } });
+    const node = document.createElement('div');
+    node.innerHTML = manageHeaderSkeletonHtml(props('configuration', '/settings/maintenance/repairs'));
+    expect(node.querySelector('[data-manage-crumb] a')!.getAttribute('href')).toBe('/settings/maintenance');
   });
 });
 
@@ -54,24 +44,24 @@ describe('启动骨架', () => {
   it('管理导航、面包屑和页面标题按层级排列', () => {
     const node = document.createElement('div');
     node.innerHTML = manageHeaderSkeletonHtml(props('cleanup', '/review'));
-    expect([...node.children].map(child => child.tagName)).toEqual(['NAV', 'NAV', 'H2']);
+    expect([...node.children].map(child => child.tagName)).toEqual(['NAV', 'DIV', 'H2']);
     expect(node.firstElementChild?.hasAttribute('data-manage-bar')).toBe(true);
+    /* 面包屑外层是岛的挂载格，里面才是 Board Breadcrumb 的导航地标。 */
     expect(node.children[1]?.hasAttribute('data-manage-crumb')).toBe(true);
+    expect(node.children[1]?.firstElementChild?.tagName).toBe('NAV');
   });
-  it('管理条标出当前项，回收站读数到之前铺两格占位', () => {
+  it('管理条标出当前项，回收站页头止于标题', () => {
     const node = document.createElement('div');
     node.innerHTML = manageHeaderSkeletonHtml(props('trash', '/trash'));
     expect([...node.querySelectorAll<HTMLElement>('[data-manage]')].map((button) => button.dataset.manage))
       .toEqual(['stats', 'cleanup', 'configuration']);
     expect([...node.querySelectorAll<HTMLElement>('[aria-pressed="true"]')].map((button) => button.dataset.manage))
       .toEqual(['cleanup']);
-    expect([...node.querySelectorAll<HTMLElement>('[data-trash-lede-skeleton]')].map((cell) => cell.dataset.trashLedeSkeleton))
-      .toEqual(['text', 'action']);
+    expect(node.lastElementChild?.hasAttribute('data-manage-title')).toBe(true);
     expect(node.querySelector('[data-manage-crumb] a')!.getAttribute('href')).toBe('/data-cleanup');
     node.innerHTML = manageHeaderSkeletonHtml(props('stats', '/stats'));
     const pressed = node.querySelector('[data-manage="stats"]')!;
     expect([pressed.getAttribute('aria-pressed'), pressed.getAttribute('aria-current')]).toEqual(['true', 'page']);
-    expect(node.querySelector('[data-manage-lede]')).toBeNull();
   });
 
   it('名字照字面写进去', () => {

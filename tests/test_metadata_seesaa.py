@@ -195,13 +195,13 @@ FAILURES = {
                 '先看站点是否要求登录再决定换凭据还是等', 403, False, True),
     'http401': ('auth', 'sougouwiki 需要登录或已被拒绝：来源返回 401，换一份凭据后重跑', 401, False, True),
     'login': ('auth', 'sougouwiki 需要登录或已被拒绝：重定向终点落在 /auth/login，换一份凭据后重跑', 200, False, True),
-    'http429': ('unavailable', 'Wiki HTTP 请求未取得', 429, True, False),
-    'http404': ('unavailable', 'Wiki HTTP 请求未取得', 404, True, False),
-    'http500': ('unavailable', 'Wiki HTTP 请求未取得', 500, True, False),
-    'challenge': ('blocked', 'Wiki 机器人验证未取得', 403, False, False),
-    'redirect': ('redirect', 'Wiki 重定向页面未取得身份验证', 0, False, False),
+    'http429': ('unavailable', 'Wiki 请求失败（HTTP 429）', 429, True, False),
+    'http404': ('unavailable', 'Wiki 请求失败（HTTP 404）', 404, True, False),
+    'http500': ('unavailable', 'Wiki 请求失败（HTTP 500）', 500, True, False),
+    'challenge': ('blocked', 'Wiki 返回机器人验证页', 403, False, False),
+    'redirect': ('redirect', '无法验证 Wiki 重定向后的页面身份', 0, False, False),
     'size': ('size_limit', 'Wiki 页面超过读取上限', 0, False, False),
-    'timeout': ('unavailable', 'Wiki 网络请求未取得', 0, True, False),
+    'timeout': ('unavailable', 'Wiki 请求超时', 0, True, False),
     'budget': ('budget', 'Wiki 本批请求已停止或达到限额', 0, True, False),
 }
 FAILURE_RESPONSES = {
@@ -231,7 +231,7 @@ class SeesaaContractTests(unittest.TestCase):
         self.assertEqual({key: dvd[key] for key in ('id', 'actresses', 'source_warnings')},
                          {'id': 'JAC-040', 'actresses': [],
                           'source_warnings': ['社区 Wiki 的出演断言需要人工复核；人物页链接不自动合并艺名',
-                                              '出演栏含未识别或不确定内容，完整出演名单未取得']})
+                                              '出演栏含未识别或不确定内容，无法确认完整出演名单']})
         self.assertEqual(dvd['wiki_evidence'], {'table': 'table_edit_1', 'row': 1, 'performer_links': [],
                                                 'performers_complete': False, 'actress_text': '未詳',
                                                 'notes': '別版 ABC-008'})
@@ -281,7 +281,7 @@ class SeesaaContractTests(unittest.TestCase):
             with self.assertRaises(MetadataProviderError) as caught:
                 source.query('ABC-009', session=session)
             self.assertEqual(described(caught.exception),
-                             ('incomplete_search', 'Wiki 搜索范围内未取得精确作品表格行', 0, True, False))
+                             ('incomplete_search', 'Wiki 搜索结果里没有完全匹配的作品表格行', 0, True, False))
 
     def test_parse_reads_one_page_without_any_transport(self):
         record = SeesaaSource().parse(Page(ROOT+'d/Label', fixture()), 'abc-007')
@@ -294,6 +294,49 @@ class SeesaaContractTests(unittest.TestCase):
     def test_registered_under_the_existing_source_identity(self):
         self.assertIs(SITE_SOURCES['sougouwiki'], SeesaaSource)
         self.assertEqual((SEESAA.name, SEESAA.provider), ('sougouwiki', 'sougouwiki'))
+
+
+class ChainWikiTests(unittest.TestCase):
+    """素人链上的认人 Wiki 经 `LibraryMetadataProvider.wiki` 问（ADR-0145）。"""
+
+    SEARCH = b'<div class="result-box"><div class="body"><h3><a href="/w/sougouwiki/d/Person">Person</a></h3></div></div>'
+    PERSON = '<div id="page-body"><div class="user-area"><a href="/w/sougouwiki/d/Label">(レーベル一覧)</a></div></div>'.encode('euc_jp')
+
+    def provider(self, root, transport):
+        from peach.library_processing import LibraryMetadataProvider
+        provider = LibraryMetadataProvider(root / 'secrets', wiki_root=root / 'pages')
+        provider.transport = transport
+        return provider
+
+    def test_one_label_table_serves_the_next_code_of_the_same_label_without_another_search(self):
+        """一张厂牌表列着同厂牌的好几部：读过之后同一次任务里的下一部不再搜索，页也落盘缓存。"""
+        table = fixture().replace(b'</table>', ('<tr><td>ABC-008</td><td></td><td>別の作品</td>'
+                                                '<td><a href="/w/sougouwiki/d/C">架空秋子</a></td><td>2024/12/01</td>'
+                                                '<td></td></tr></table>').encode('euc_jp'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            transport = Mock(side_effect=[HttpResponse(200, {}, body) for body in (self.SEARCH, self.PERSON, table)])
+            provider = self.provider(root, transport)
+            [(source, first)] = provider.wiki('sougouwiki', 'ABC-007')
+            [(_, second)] = provider.wiki('sougouwiki', 'ABC-008')
+            self.assertEqual((source, len(first['actresses']), second['actresses']),
+                             ('sougouwiki', 2, [{'japanese_name': '架空秋子'}]))
+            self.assertEqual(transport.call_count, 3)
+            self.assertEqual(len(list((root / 'pages').glob('*.json'))), 3)
+
+    def test_an_unfound_code_is_a_miss_and_a_spent_budget_is_not_a_network_failure(self):
+        """搜索范围里没找到按「没有」交出去；动作预算用尽是预算问题，不能被取页层记成网络未取得。"""
+        from peach.jav_cover_fetch import DeadlineExceeded, NotFound
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            transport = Mock(return_value=HttpResponse(200, {}, b'<div class="result-box"></div>'))
+            provider = self.provider(root, transport)
+            with self.assertRaisesRegex(NotFound, 'Wiki 搜索结果里没有'):
+                provider.wiki('sougouwiki', 'ABC-007')
+            transport.reset_mock()
+            with self.assertRaises(DeadlineExceeded):
+                provider.wiki('av_neme', 'ABC-009', deadline=0.0)
+            transport.assert_not_called()
 
 
 if __name__ == '__main__':

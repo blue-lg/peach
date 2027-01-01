@@ -1,8 +1,8 @@
 /* 人工复核页的数据契约、分组分页纯函数与写操作。三条端点在 `frontend/src` 里都只在这里
  * 声明一次（`tests/test_frontend_build.py` 盯着）。
  *
- * `['review']` 是整条复核队列。接口一次给出全部分类（实测 4.6 MB、1300 行，本机读
- *   0.1 秒），九个分类合在一个响应里，所以也只用一个 `queryKey`：分类切换是翻这一份的
+ * `['review']` 是整条复核队列。接口一次给出全部分类的可复核行，不重复传候选 CSV 的
+ *   JSON 字符串；各分类合在一个响应里，所以也只用一个 `queryKey`：分类切换是翻这一份的
  *   不同段落，不是另一份真相。判定写回来时只把那几行从缓存里摘掉（`dropReviewRows`），
  *   不为一次判定把整条队列重取一遍。
  *
@@ -13,6 +13,8 @@ import { clampPage, pageCount } from '../../pagination';
 import { selectRange } from '../../selection';
 import { queryClient } from '../query';
 import { localTime } from '../time';
+import { t } from '../../i18n';
+import { codedText, partsLabel, serverLabel, type TextPart } from '../../core/server-text';
 
 export const REVIEW_URL = '/api/review';
 export const REVIEW_DECISION_URL = '/api/review/decision';
@@ -23,15 +25,15 @@ export const REVIEW_KEY = ['review'] as const;
 
 /** 复核分类与它们在界面上的名字。次序就是页签次序。 */
 export const REVIEW_LABELS = {
-  metadata_fields: '元数据字段',
-  creator_tags: '创作者标签',
-  studio_logos: '厂牌 Logo',
-  performer_avatars: '女优头像',
-  western_identity: '西方身份回配',
-  code_creators: '番号目录存疑',
-  fc2_markings: 'FC2 评论标记',
-  fc2_similarity: 'FC2 跨号相似',
-  video_endcards: '片尾/出处证据',
+  metadata_fields: t('manage:reviewQueue.metadataFields'),
+  creator_tags: t('manage:reviewQueue.creatorTags'),
+  code_creators: t('manage:reviewQueue.codeCreators'),
+  western_identity: t('manage:reviewQueue.westernIdentity'),
+  performer_avatars: t('manage:taskSummary.actressAvatars'),
+  studio_logos: t('manage:reviewQueue.studioLogos'),
+  fc2_markings: t('manage:reviewQueue.fc2Markings'),
+  fc2_similarity: t('manage:reviewQueue.fc2Similarity'),
+  video_endcards: t('manage:reviewQueue.videoEndcards'),
 } as const;
 
 export type ReviewCategory = keyof typeof REVIEW_LABELS;
@@ -50,10 +52,14 @@ export const ENTITY_REVIEW_KINDS: Partial<Record<ReviewCategory, string>> = {
   creator_tags: 'creator', western_identity: 'creator',
 };
 
-/** 一页 20 张。接口一次给整条队列，卡的是把几百张候选表单一次画进 DOM。 */
+/** 默认每页 20 张；接口读取整条队列，页面按所选数量挂载候选表单。 */
 export const REVIEW_PAGE_SIZE = 20;
 
-export interface CatalogEvidence { display_value?: string; warnings?: string[] }
+/** 来源顺带交回的一项旁证：`display_value`、`warnings` 是 zh-CN 原句，旁边的 code 与参数给当前语言。 */
+export interface CatalogEvidence {
+  display_value?: string; display_value_code?: string; display_value_params?: Record<string, unknown>;
+  warnings?: string[]; warning_codes?: (string | null)[]; warning_params?: (Record<string, unknown> | null)[];
+}
 
 /** 一个来源给出的候选值。选中它就是把 `display_value` 写进数据库。 */
 export interface ReviewCandidate {
@@ -64,6 +70,8 @@ export interface ReviewCandidate {
   provider_id?: string;
   display_value?: string;
   warnings?: string[];
+  warning_codes?: (string | null)[];
+  warning_params?: (Record<string, unknown> | null)[];
   /** 同一来源顺带交回来的其它字段，只作判断依据。 */
   catalog_evidence?: Record<string, CatalogEvidence>;
   /** 静态词表还没收录的 genre。 */
@@ -83,11 +91,14 @@ export interface ReviewAsset {
  *  形状，用不上的项缺席。 */
 export interface ReviewRow {
   item_key: string;
+  queue_order?: number;
   decision?: string;
   status?: string;
   candidates?: ReviewCandidate[];
   field?: string;
   field_label?: string;
+  current_value?: string;
+  current_owner?: string;
   query?: string;
   code?: string;
   creator?: string;
@@ -101,6 +112,8 @@ export interface ReviewRow {
   /** 竖线分隔的候选标签。 */
   tags?: string;
   reason?: string;
+  /** 服务端拼的证据句（`reason`）按段的 code；`text` 是来源原文。 */
+  reason_parts?: TextPart[];
   evidence?: string;
   note?: string;
   decision_note?: string;
@@ -133,15 +146,40 @@ export interface ReviewMirror {
   origin?: string | null;
   fetched_at?: string | null;
   error?: string | null;
+  error_code?: string | null;
+  error_params?: Record<string, unknown> | null;
   read_only?: boolean;
 }
 
-export interface ReviewData {
+export const REVIEW_QUEUES = ['pending', 'later', 'ignored'] as const;
+export type ReviewQueue = typeof REVIEW_QUEUES[number];
+export const REVIEW_QUEUE_LABELS: Record<ReviewQueue, string> = {
+  pending: t('manage:reviewQueue.pending'), later: t('manage:reviewQueue.later'), ignored: t('manage:reviewQueue.ignored'),
+};
+export const REVIEW_DECISION_LABELS: Record<string, string> = {
+  approved: t('manage:reviewQueue.approved'), rejected: t('manage:reviewQueue.ignored'), skipped: t('manage:reviewQueue.decisionLater'),
+};
+export const reviewQueueOf = (value: unknown): ReviewQueue =>
+  value === 'later' || value === 'ignored' ? value : 'pending';
+
+export interface ReviewQueueData {
   sections: Partial<Record<ReviewCategory, ReviewRow[]>>;
   counts: Partial<Record<ReviewCategory, number>>;
+}
+
+export interface ReviewData extends ReviewQueueData {
+  queues: Record<Exclude<ReviewQueue, 'pending'>, ReviewQueueData>;
   /** 收录 genre 时的候选词表：静态表已经投影到的那批内容标签。 */
   genre_tags?: string[];
   mirror?: ReviewMirror | null;
+}
+
+export const reviewQueueData = (data: ReviewData, queue: ReviewQueue): ReviewQueueData =>
+  queue === 'pending' ? { sections: data.sections, counts: data.counts } : data.queues[queue];
+
+function mapReviewQueues(data: ReviewData, transform: (snapshot: ReviewQueueData) => ReviewQueueData): ReviewData {
+  return { ...data, ...transform(reviewQueueData(data, 'pending')),
+    queues: { later: transform(data.queues.later), ignored: transform(data.queues.ignored) } };
 }
 
 /* ── 分组、筛选、分页 ── */
@@ -153,12 +191,12 @@ export interface ReviewGroup { key: string; title: string; rows: ReviewRow[] }
 /** 这一批队列能按什么分组。按来源、按字段两档要队列里真有那一项才出现。 */
 export function reviewGroupingOptions(rows: ReviewRow[], metadata: boolean): [ReviewGrouping, string][] {
   const options: [ReviewGrouping, string][] = [
-    ['candidates', metadata ? '按来源数量' : '全部待复核'],
+    ['candidates', metadata ? t('manage:reviewQueue.bySourceCount') : t('manage:reviewQueue.noGrouping')],
   ];
   if (rows.some((row) => row.source || row.candidates?.some((candidate) => candidate.source))) {
-    options.push(['source', '按来源']);
+    options.push(['source', t('manage:reviewQueue.bySource')]);
   }
-  if (rows.some((row) => row.field)) options.push(['field', '按字段']);
+  if (rows.some((row) => row.field)) options.push(['field', t('manage:reviewQueue.byField')]);
   return options;
 }
 
@@ -170,15 +208,15 @@ export function groupReviewRows(rows: ReviewRow[], by: ReviewGrouping): ReviewGr
     let title: string;
     if (by === 'field') {
       key = row.field || '__unspecified_field';
-      title = row.field_label || row.field || '未标注字段';
+      title = fieldName(row) || t('manage:reviewQueue.unspecifiedField');
     } else if (by === 'source') {
       const sources = [...new Set((row.candidates?.map((candidate) => candidate.source || '')
         || [row.source || '']).filter(Boolean))].sort();
       key = JSON.stringify(sources);
-      title = sources.join(' / ') || '未标注来源';
+      title = sources.join(' / ') || t('manage:reviewQueue.unspecifiedSource');
     } else {
       key = row.candidates ? (row.candidates.length === 1 ? 'single' : 'multiple') : 'pending';
-      title = key === 'single' ? '单一来源' : key === 'multiple' ? '需选择来源' : '待复核';
+      title = key === 'single' ? t('manage:reviewQueue.singleSource') : key === 'multiple' ? t('manage:reviewQueue.chooseSource') : t('manage:scanFetch.slowWhatMetadata');
     }
     if (!groups.has(key)) groups.set(key, { key, title, rows: [] });
     groups.get(key)!.rows.push(row);
@@ -196,14 +234,14 @@ export function filterReviewRows(
 
 export interface ReviewWindow { page: number; pages: number; rows: ReviewRow[] }
 
-/** 当前这一页是哪二十行。页码越界时收回到最后一页，不画空列表。 */
-export function reviewWindow(rows: ReviewRow[], page: number): ReviewWindow {
-  const pages = pageCount(rows.length, REVIEW_PAGE_SIZE);
+/** 按每页数量切片，页码越界时收回到最后一页。 */
+export function reviewWindow(rows: ReviewRow[], page: number, pageSize = REVIEW_PAGE_SIZE): ReviewWindow {
+  const pages = pageCount(rows.length, pageSize);
   const current = clampPage(page, pages);
   return {
     page: current,
     pages,
-    rows: rows.slice((current - 1) * REVIEW_PAGE_SIZE, current * REVIEW_PAGE_SIZE),
+    rows: rows.slice((current - 1) * pageSize, current * pageSize),
   };
 }
 
@@ -239,8 +277,23 @@ export function rowSubject(category: ReviewCategory, row: ReviewRow): string {
   return String(row.creator || row.studio || row.current_name || row.name || row.item_key);
 }
 
+/** 候选表 `field` 列的字段 id 到显示名的 code（`server.json`，与自动写入页同一份）。 */
+const FIELD_NAME_CODES: Readonly<Record<string, string>> = {
+  title: 'labels.webAutoLandings.fieldTitle', original_title: 'labels.webAutoLandings.fieldOriginalTitle',
+  performers: 'labels.webAutoLandings.fieldPerformers', studio: 'labels.webAutoLandings.fieldStudio',
+  series: 'labels.webAutoLandings.fieldSeries', release_date: 'labels.webAutoLandings.fieldReleaseDate',
+  tags: 'labels.webAutoLandings.fieldTags',
+};
+
+/** 字段名按当前语言取；候选表里登记之外的字段照原样显示脚本写的 `field_label`。 */
+export function fieldName(row: ReviewRow): string {
+  const field = row.field || '';
+  const original = String(row.field_label || field).trim();
+  return Object.hasOwn(FIELD_NAME_CODES, field) ? serverLabel(FIELD_NAME_CODES[field]!, original) : original;
+}
+
 export const rowFieldName = (category: ReviewCategory, row: ReviewRow): string =>
-  (category === 'metadata_fields' ? String(row.field_label || row.field || '').trim() : '');
+  (category === 'metadata_fields' ? fieldName(row) : '');
 
 export function rowTitle(category: ReviewCategory, row: ReviewRow): string {
   const subject = rowSubject(category, row);
@@ -248,8 +301,9 @@ export function rowTitle(category: ReviewCategory, row: ReviewRow): string {
   return field ? `${subject} · ${field}` : subject;
 }
 
+/** 证据句逐段取译文（`partsLabel`）：缺一段译文就整句用服务端原文。 */
 export const rowEvidence = (row: ReviewRow): string =>
-  row.reason || row.evidence || row.note || row.decision_note || '';
+  partsLabel(row.reason_parts, row.reason || '') || row.evidence || row.note || row.decision_note || '';
 
 export const rowTags = (row: ReviewRow): string[] =>
   String(row.tags || '').split('|').filter(Boolean);
@@ -270,7 +324,7 @@ export function defaultChoice(row: ReviewRow): RowChoice {
   };
 }
 
-export type DecisionStatus = 'approved' | 'rejected' | 'skipped';
+export type DecisionStatus = 'approved' | 'rejected' | 'skipped' | 'restore';
 
 /** 交给 `/api/review/decision` 的那一份。
  *
@@ -295,12 +349,21 @@ export function decisionPayload(
   };
 }
 
-export const decisionReceipt = (status: DecisionStatus): string =>
-  (status === 'approved' ? '已通过资料' : status === 'rejected' ? '已拒绝资料' : '已跳过资料');
+export const decisionReceipt = (status: DecisionStatus): string => ({
+  approved: t('manage:reviewQueue.receiptApproved'), rejected: t('manage:reviewQueue.receiptIgnored'), skipped: t('manage:reviewQueue.receiptLater'), restore: t('manage:reviewQueue.receiptPending'),
+})[status];
 
 /* ── 取数与写操作 ── */
 
-export const fetchReview = (signal?: AbortSignal) => apiGet<ReviewData>(REVIEW_URL, signal);
+export async function fetchReview(signal?: AbortSignal): Promise<ReviewData> {
+  const data = await apiGet<ReviewData>(REVIEW_URL, signal);
+  for (const key of ['later', 'ignored'] as const) {
+    if (!data.queues?.[key]?.sections || !data.queues[key].counts) {
+      throw new Error(t(key === 'later' ? 'manage:reviewQueue.laterStatusNotFound' : 'manage:reviewQueue.ignoredStatusNotFound'));
+    }
+  }
+  return data;
+}
 
 export interface DecisionResult {
   ok: boolean;
@@ -312,25 +375,26 @@ export async function submitDecision(payload: Record<string, unknown>): Promise<
   const result = await apiSend<DecisionResult>(REVIEW_DECISION_URL, payload);
   if (result.ok && result.asset_revisions) {
     const revisions = result.asset_revisions;
-    queryClient.setQueryData<ReviewData>(REVIEW_KEY, (data) => data && ({
-      ...data,
+    queryClient.setQueryData<ReviewData>(REVIEW_KEY, (data) => data && mapReviewQueues(data, snapshot => ({
+      ...snapshot,
       sections: {
-        ...data.sections,
-        metadata_fields: data.sections.metadata_fields?.map((row) => {
+        ...snapshot.sections,
+        metadata_fields: snapshot.sections.metadata_fields?.map((row) => {
           const change = revisions[String(row.asset_id)];
           return row.asset_path && change && row.asset_mutation_revision === change.before
             ? { ...row, asset_mutation_revision: change.after } : row;
         }),
       },
-    }));
+    })));
   }
   return result;
 }
 
 /** 批量队列保留行身份；并发凭据来自共享缓存里的最新回执。 */
 export function currentReviewRow(category: ReviewCategory, row: ReviewRow): ReviewRow {
-  return queryClient.getQueryData<ReviewData>(REVIEW_KEY)?.sections[category]
-    ?.find((item) => item.item_key === row.item_key) || row;
+  const data = queryClient.getQueryData<ReviewData>(REVIEW_KEY);
+  return data ? REVIEW_QUEUES.flatMap(key => reviewQueueData(data, key).sections[category] || [])
+    .find(item => item.item_key === row.item_key) || row : row;
 }
 
 /** 收录一个 genre（给中文名）或把它判成非内容（`tag` 留空）。 */
@@ -346,18 +410,29 @@ export async function prefetchReview(signal: AbortSignal): Promise<void> {
  *
  *  失败的那几条不动：它们还要留在屏幕上供重试。 */
 export function dropReviewRows(category: ReviewCategory, keys: string[]): void {
+  settleReviewRows(category, keys, 'approved');
+}
+
+/** 一份响应内移动状态，三个队列的行与计数同时更新；失败的行保持原位。 */
+export function settleReviewRows(category: ReviewCategory, keys: string[], status: DecisionStatus): void {
   const gone = new Set(keys);
   if (!gone.size) return;
   queryClient.setQueryData<ReviewData>(REVIEW_KEY, (data) => {
     if (!data) return data;
-    const rows = data.sections[category] || [];
-    const kept = rows.filter((row) => !gone.has(String(row.item_key)));
-    if (kept.length === rows.length) return data;
-    return {
-      ...data,
-      sections: { ...data.sections, [category]: kept },
-      counts: { ...data.counts, [category]: Math.max(0, (data.counts[category] ?? rows.length) - (rows.length - kept.length)) },
-    };
+    const moved = REVIEW_QUEUES.flatMap(key => reviewQueueData(data, key).sections[category] || [])
+      .filter(row => gone.has(row.item_key));
+    if (!moved.length) return data;
+    const target = { skipped: 'later', rejected: 'ignored', restore: 'pending', approved: null }[status];
+    const snapshots = Object.fromEntries(REVIEW_QUEUES.map(key => {
+      const snapshot = reviewQueueData(data, key);
+      const kept = (snapshot.sections[category] || []).filter(row => !gone.has(row.item_key));
+      const rows = target === key ? [...kept, ...moved.map(row => ({ ...row,
+        decision: status === 'restore' ? 'pending' : status, decision_note: '' }))] : kept;
+      rows.sort((a, b) => (a.queue_order ?? 0) - (b.queue_order ?? 0));
+      return [key, { ...snapshot, sections: { ...snapshot.sections, [category]: rows },
+        counts: { ...snapshot.counts, [category]: rows.length } }];
+    })) as Record<ReviewQueue, ReviewQueueData>;
+    return { ...data, ...snapshots.pending, queues: { later: snapshots.later, ignored: snapshots.ignored } };
   });
 }
 
@@ -371,7 +446,7 @@ export const reloadReview = (): Promise<void> =>
 export function mirrorText(
   mirror: ReviewMirror | null | undefined, readOnlyMessage: string,
 ): string {
-  if (mirror?.state === 'live') return '正在显示写入端的实时复核队列';
-  if (mirror?.state === 'cached') return `写入端暂时不可达，显示 ${localTime(mirror.fetched_at)} 的缓存`;
-  return mirror?.error || readOnlyMessage;
+  if (mirror?.state === 'live') return t('manage:reviewQueue.mirrorLive');
+  if (mirror?.state === 'cached') return t('manage:reviewQueue.mirrorCached', { time: localTime(mirror.fetched_at) });
+  return (mirror?.error ? codedText(mirror, 'error') : '') || readOnlyMessage;
 }

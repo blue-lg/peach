@@ -1,7 +1,7 @@
 """把数据库中的媒体路径转换为当前系统可以读取的文件路径。
 
-账本里的 `asset.path` 一律是 Windows 形态的绝对路径：`R:\\media\\...`（本地硬盘）、
-`A:\\...`（PikPak）、`B:\\...`（115）。这是不变量，不随平台改写。
+账本里的 `asset.path` 一律是 Windows 形态的绝对路径，前缀取自媒体目录配置。
+来源由配置声明，与具体盘符无关；读取时按本机挂载目录转换。
 
 `asset.location` 保存媒体来源的键，例如 local、115、pikpak（见 `media_sources.SOURCE_REGISTRY`）。
 `[media.locations]` 保存每个来源在数据库中的目录前缀；`[media.mounts]` 保存本机实际目录。
@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
 from . import settings_file
+from .user_messages import UserOSError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,18 +50,36 @@ def _parse_override(raw: str) -> tuple[tuple[str, str], ...]:
 Roots = Mapping[str, Sequence[str]]
 
 
-def location_mounts() -> dict[str, tuple[Path, ...]]:
-    """读取各媒体来源的本机实际目录，与 [media.locations] 中的目录前缀按顺序对应。
+def location_mount_values() -> dict[str, tuple[str, ...]]:
+    """各媒体来源的挂载值原文，与 [media.locations] 中的目录前缀按顺序对应。
 
     基础映射来自设置文件的 [media.mounts]，默认没有条目。Linux 和 macOS 缺少条目时无法
     读取该来源的媒体文件；Windows 直接使用数据库路径，不需要本表。MOUNTS_ENV 每次现读——测试和临时诊断
     会在运行期改它，缓存住就看不到变化；覆盖值只给一个目录，对应该来源的第一个数据库目录前缀。
+
+    `smb://` 地址原样保留：扫描与推送发现按这个前缀走 SMB 读取，包成 `Path` 会把它改写成
+    `smb:\\…`（Windows）或 `smb:/…`（POSIX），扫描随之落到一个不存在的本机目录（#693）。
     """
     merged: dict[str, tuple[str, ...]] = dict(settings_file.active().mounts)
     for location, mount in _parse_override(os.environ.get(MOUNTS_ENV, "")):
         merged[location] = (mount,) if mount else ()
-    return {location: tuple(Path(mount) for mount in mounts)
-            for location, mounts in merged.items() if mounts}
+    declared = settings_file.active().locations
+    return {location: tuple(str(mount) if mount else str(
+                Path(declared[location][index]) if os.name == "nt" and index < len(declared.get(location, ()))
+                else UNMAPPED_ROOT / location / str(index))
+            for index, mount in enumerate(mounts)) for location, mounts in merged.items() if mounts}
+
+
+def location_mounts() -> dict[str, tuple[Path, ...]]:
+    """各媒体来源的本机实际目录（`location_mount_values` 的本机路径形态）。
+
+    SMB 地址在本机没有目录，记成 `UNMAPPED_ROOT` 下的占位，文件授权与存在性检查都拒绝它；
+    要按 SMB 读取的调用方用 `location_mount_values`。
+    """
+    from .smb_media import is_address
+    return {location: tuple(UNMAPPED_ROOT / location / str(index) if is_address(mount) else Path(mount)
+                            for index, mount in enumerate(mounts))
+            for location, mounts in location_mount_values().items()}
 
 
 def location_roots() -> dict[str, tuple[str, ...]]:
@@ -107,18 +127,40 @@ def resolve_location(
     return location, tail
 
 
+#: 设备未就绪与网络路径断开的 Win32 错误码。Python 把 21 映射成 `PermissionError`、
+#: 53/67 映射成 `FileNotFoundError`，只看异常类型会把掉线挂载报成没权限或目录不存在。
+_UNREACHABLE_WINERRORS = frozenset({
+    21,    # ERROR_NOT_READY
+    51,    # ERROR_REM_NOT_LIST
+    53,    # ERROR_BAD_NETPATH
+    55,    # ERROR_DEV_NOT_EXIST
+    59,    # ERROR_UNEXP_NET_ERR
+    64,    # ERROR_NETNAME_DELETED
+    67,    # ERROR_BAD_NET_NAME
+    1167,  # ERROR_DEVICE_NOT_CONNECTED
+    1222,  # ERROR_NO_NETWORK
+    1231,  # ERROR_NETWORK_UNREACHABLE
+})
+
+
 def root_status(root: Path) -> str:
     """以目录首条读取判断挂载状态；空目录可读也算在线。"""
     try:
+        from .smb_media import SmbResource
+        if isinstance(root, SmbResource):
+            root.scandir()
+            return 'ok'
         with os.scandir(root) as entries:
             next(iter(entries), None)
-    except PermissionError:
-        return "permission_denied"
-    except FileNotFoundError:
-        return "missing"
-    except NotADirectoryError:
-        return "not_directory"
-    except OSError:
+    except OSError as error:
+        if getattr(error, "winerror", None) in _UNREACHABLE_WINERRORS:
+            return "unavailable"
+        if isinstance(error, PermissionError):
+            return "permission_denied"
+        if isinstance(error, FileNotFoundError):
+            return "missing"
+        if isinstance(error, NotADirectoryError):
+            return "not_directory"
         return "unavailable"
     return "ok"
 
@@ -131,28 +173,45 @@ def root_online(root: Path) -> bool:
 
 
 def within_root(path: Path, root: Path) -> bool:
-    """路径是否落在授权根内。
+    """路径是否落在授权根内。只比较路径文字，不碰盘。
 
-    字面比较先走一遍；不匹配时用 inode 比较兜底，因为账本里是 `R:\\Media`
-    而授权根是 `/Volumes/Media/media`，exFAT/NTFS 大小写不敏感、pathlib 不是。
+    账本里是 `R:/Media`、授权根是 `.../media` 这类只差大小写的情形，在大小写不敏感的平台上
+    按不分大小写的文字比较放行：Windows（NTFS 与网盘盘符）与 macOS（APFS、exFAT 默认不分）。
+    Linux 上的文件系统分大小写，只认原样。
+
+    不用 `samefile` 比文件身份：每个媒体请求都走到这里，stat 网盘上的授权根会让请求跟着挂死的
+    挂载一起挂住。盘符映射与软链由两边同样经 `normalized_path` 对齐，文字比较就够了。
     """
+    from .smb_media import SmbResource
+    if isinstance(path, SmbResource) or isinstance(root, SmbResource):
+        if not isinstance(path, SmbResource) or not isinstance(root, SmbResource):
+            return False
+        return (path.root_id == root.root_id and path.relative[:len(root.relative)] == root.relative)
     if path == root or root in path.parents:
         return True
-    depth = len(root.parts)
-    if len(path.parts) < depth:
-        return False
-    try:
-        return Path(*path.parts[:depth]).samefile(root)
-    except OSError:
-        return False
+    if os.name == "nt":
+        folded, base = os.path.normcase(path), os.path.normcase(root)
+        return folded == base or folded.startswith(base.rstrip("\\") + "\\")
+    if sys.platform == "darwin":
+        depth = len(root.parts)
+        return (len(path.parts) >= depth
+                and [part.casefold() for part in path.parts[:depth]] == [part.casefold() for part in root.parts])
+    return False
 
 
 def system_volume() -> Path:
     """磁盘闸门看的那块盘。
 
-    CloudDrive 会把下载块缓存到系统盘：Windows 是 `C:`，macOS 是根卷。
+    Windows 读取系统目录所在卷，其他平台使用根卷。
     """
-    return Path("C:/") if os.name == "nt" else Path("/")
+    if os.name != "nt":
+        return Path("/")
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetWindowsDirectoryW(buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        raise UserOSError("errors.platform.windowsDirectoryUnavailable")
+    return Path(PureWindowsPath(buffer.value).anchor)
 
 
 def is_windows_path(raw: str | os.PathLike[str]) -> bool:
@@ -167,13 +226,18 @@ def is_unmapped(path: Path) -> bool:
 def translate_ledger_path(raw: str | os.PathLike[str]) -> Path:
     """把账本里的 Windows 路径翻译成本机路径；非 Windows 形态原样返回。"""
     text = os.fspath(raw)
-    if os.name == "nt" or not is_windows_path(text):
+    from .smb_media import resolve
+    if resolve(text) is not None:
+        return UNMAPPED_ROOT / 'smb'
+    if not is_windows_path(text):
         return Path(text)
     location, index, tail = resolve_root(text)
     if location is not None:
         mounts = location_mounts().get(location, ())
-        if index < len(mounts):
+        if index < len(mounts) and str(mounts[index]) not in ("", "."):
             return mounts[index].joinpath(*tail)
+    if os.name == "nt":
+        return Path(text)
     # 未配置的路径前缀或未挂载的来源转换到 UNMAPPED_ROOT，供读取端识别并拒绝访问。
     # 保留盘符和其余层级，方便日志中定位原路径。
     parts = PureWindowsPath(text).parts
@@ -182,5 +246,6 @@ def translate_ledger_path(raw: str | os.PathLike[str]) -> Path:
 
 def translate_roots(roots) -> tuple[Path, ...]:
     """翻译一组授权根，丢掉本机没有挂载的来源。"""
-    translated = [translate_ledger_path(root) for root in roots]
+    from .smb_media import resolve
+    translated = [resolve(root) or translate_ledger_path(root) for root in roots]
     return tuple(path for path in translated if not is_unmapped(path))

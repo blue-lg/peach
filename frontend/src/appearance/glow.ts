@@ -17,6 +17,7 @@ import {
 
 import type { SettingsStore } from '../settings-store';
 import { appSettingsStore } from './settings';
+import { t } from '../i18n';
 
 /** 这一层读写的那两项；store 上还有别的字段。 */
 export interface GlowSettings { homeGlow: HomeGlow; accent: string }
@@ -38,6 +39,27 @@ export function applyGlassFaces(store: GlowStore = appSettingsStore()): void {
   paintGlassFaces(document.documentElement, store.value.homeGlow);
 }
 
+/** 首页静置后停在当前光斑位置，滚动或操作时从原位置继续。 */
+export function wireHomeGlowIdle(isHome: () => boolean, signal: AbortSignal): () => void {
+  const root = document.documentElement;
+  const idleAttribute = 'data-home-glow-idle';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const resume = () => {
+    clearTimeout(timer);
+    root.removeAttribute(idleAttribute);
+    if (isHome()) timer = setTimeout(() => root.setAttribute(idleAttribute, ''), 6000);
+  };
+  for (const event of ['pointerdown', 'keydown', 'wheel', 'touchmove']) {
+    document.addEventListener(event, resume, { capture: true, passive: true, signal });
+  }
+  signal.addEventListener('abort', () => {
+    clearTimeout(timer);
+    root.removeAttribute(idleAttribute);
+  }, { once: true });
+  resume();
+  return resume;
+}
+
 export function applyAccent(store: GlowStore = appSettingsStore()): void {
   document.documentElement.dataset.accent = store.value.accent;
 }
@@ -53,7 +75,7 @@ const chip = (key: string, label: string, colors: readonly string[]): GlowChip =
    什么也不会变，读起来却像还有一档没试过。 */
 export function glowChips(glow: HomeGlow): GlowChip[] {
   const chips = HOME_GLOW_PRESETS.map(([key, label, palette]) => chip(key, label, HOME_GLOW_SPOTS.map((spot) => palette[spot].color)));
-  if (glow.preset === 'custom') chips.push(chip('custom', '自定义', HOME_GLOW_SPOTS.map((spot) => glow[spot].color)));
+  if (glow.preset === 'custom') chips.push(chip('custom', t('settings:shared.custom'), HOME_GLOW_SPOTS.map((spot) => glow[spot].color)));
   return chips;
 }
 

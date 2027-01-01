@@ -3,8 +3,7 @@
  * 四个端点在 `frontend/src` 里都只在这里声明一次（`tests/test_frontend_build.py` 盯着）。
  *
  * 键带着分析范围：`['taste', window]`。同一台机器的七天和全部时间是两份真相，合成一个键
- * 的话切范围就是把上一份直接覆盖掉，切回来还得再问一遍。范围切换时用
- * `keepPreviousData` 留住上一份，不退回骨架——这一屏的结构不变，只有数在变。
+ * 的话切范围就是把上一份直接覆盖掉。换范围时保留控件，按新范围展示读数。
  * 不给 `staleTime`：服务端已经按 `taste:{window}` 缓存过一层，前端再压一层就会出现
  * 「刚导入完，页面还是导入前那一份」。
  *
@@ -12,11 +11,14 @@
 import { sankey, sankeyLinkHorizontal } from 'd3-sankey';
 import { clipGraphemes } from '@peach/legacy/core';
 
-import { apiGet, apiSend, ApiError } from '../../api';
+import { apiGet, apiSend, apiSendBytes, type UploadObserver } from '../../api';
+import { BACKOFF_MAX_MS, backoffMs, failureStreak } from '../../polling';
 import type { BarRow } from '../charts/bar-card';
 import type { ActivityCounts } from '../charts/heat';
 import { queryClient } from '../query';
 import { playedFor } from '../stats/stats';
+import { interfaceLanguage, t } from '../../i18n';
+import { codedText } from '../../core/server-text';
 
 export const TASTE_URL = '/api/taste';
 export const TASTE_REFRESH_URL = '/api/taste/refresh';
@@ -30,8 +32,8 @@ export const TASTE_REFRESH_KEY = ['taste', 'refresh'] as const;
 
 /** 分析范围。值就是 `/api/taste?window=` 收的那几个。 */
 export const TASTE_WINDOWS = [
-  ['7d', '最近 7 天'], ['30d', '最近 30 天'], ['90d', '最近 90 天'],
-  ['365d', '最近一年'], ['all', '全部时间'],
+  ['7d', t('manage:taste.last7Days')], ['30d', t('manage:taste.last30Days')], ['90d', t('manage:taste.last90Days')],
+  ['365d', t('manage:taste.lastYear')], ['all', t('manage:taste.allTime')],
 ] as const;
 
 export const DEFAULT_WINDOW = 'all';
@@ -39,6 +41,8 @@ export const DEFAULT_WINDOW = 'all';
 /** 排行里的一行。`entity_id` 与 `has_avatar` 决定画哪一级图，`peach_items` 决定点不点得动。 */
 export interface RankRow {
   name: string;
+  /** 口味维度的显示名 code（`name` 是服务端按中文渲染好的原文）；标签、创作者这类内容没有。 */
+  name_code?: string;
   score?: number;
   visits?: number;
   web_visits?: number;
@@ -90,15 +94,19 @@ export interface TasteSource {
   source_key: string; browser: string; profile: string; host: string; visits?: number; bookmarks?: number;
 }
 
+/** 口味总结。每个显示字段都配 `<字段>_code` 与 `<字段>_params`，由 `codedText` 取当前语言的文字。 */
 export interface TasteAnalysis {
   headline?: string;
   confidence?: { level?: string; label?: string };
-  points?: { label: string; text: string }[];
+  /** `items` 只有「Peach 偏好」那条带：标签名与 Peach 里看过或评过的作品数，页面画成可点的标签；
+   *  旧快照没有它时照读拼好的 `text`。 */
+  points?: { label: string; text: string; items?: { name: string; count: number }[] }[];
   explore?: { tag: string; title: string; detail: string }[];
   next_steps?: { route: string; title: string; detail: string }[];
 }
 
-export interface CreatorFlow { source: string; target: string; value: number }
+/** 来源网站 → 创作者的一条流。并成「其他」的那一端带 `source_code`／`target_code`。 */
+export interface CreatorFlow { source: string; target: string; value: number; source_code?: string; target_code?: string }
 
 /** `/api/taste` 的响应。字段与 `web_stats.q_taste` 对齐。 */
 export interface TasteData {
@@ -114,10 +122,49 @@ export interface TasteData {
   storage?: { exports?: number; bytes?: number };
   window?: string;
   updated_at?: string | null;
+  /** 这一份看板算出的时刻。 */
+  computed_at?: string | null;
+  /** 服务端正在后台重算，这一份是上一次的结果。 */
+  stale?: boolean;
+  /** 和 `stale` 同时出现：这一次重算失败了，服务端暂不再算，等「立即重试」。 */
+  error?: string;
+  /** 失败原因带 code 时配上（同接口报错的 `message_code`）。 */
+  message_code?: string;
+  message_params?: Record<string, unknown>;
 }
+
+/** 看板在后台重算时第一次隔这么久再问，算完换上新结果。 */
+export const STALE_POLL_MS = 2_000;
+
+/* 每个查询这一段「还是旧的」从第几次取数开始：连着读到旧的几次，间隔就翻几番。 */
+const staleSince = new WeakMap<object, number>();
+
+/** `stale` 时的轮询间隔：只在服务端说「这是旧的」时才问，2、4、8、16 秒地拉长，封顶 30 秒；
+ *  读失败另按失败次数退避。算完或算失败就停。 */
+export function tasteRefetchInterval(query: {
+  state: { data?: TasteData | undefined; status?: string; dataUpdateCount?: number; errorUpdateCount?: number };
+}): number | false {
+  const data = query.state.data;
+  if (!data?.stale || data.error) {
+    staleSince.delete(query);
+    return false;
+  }
+  const failures = failureStreak(query);
+  if (failures) return backoffMs(failures);
+  const count = query.state.dataUpdateCount ?? 0;
+  if (!staleSince.has(query)) staleSince.set(query, count);
+  return Math.min(STALE_POLL_MS * 2 ** (count - (staleSince.get(query) ?? count)), BACKOFF_MAX_MS);
+}
+
+/** 快照时刻，精确到分钟：重算通常几秒内完成，只写日期看不出是哪一份。 */
+export const tasteTime = (value: string | null | undefined): string =>
+  (value ? new Date(value).toLocaleString(interfaceLanguage, {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  }) : '—');
 
 export interface BrowserSource {
   id: string;
+  automatic?: boolean;
   name: string;
   path: string;
   enabled: boolean;
@@ -138,11 +185,15 @@ export interface TasteJob {
   checked?: number;
   total?: number | null;
   error?: string;
+  /** 没读成的来源，每个一句；`warning_codes`、`warning_params` 与它一一对应。 */
   warnings?: string[];
+  warning_codes?: string[];
+  warning_params?: Record<string, unknown>[];
 }
 
-export const fetchTaste = (window: string, signal?: AbortSignal) =>
-  apiGet<TasteData>(`${TASTE_URL}?window=${window}`, signal);
+/** `retry` 让服务端跳过失败后的等待，立刻重算一次。 */
+export const fetchTaste = (window: string, signal?: AbortSignal, retry = false) =>
+  apiGet<TasteData>(`${TASTE_URL}?window=${window}${retry ? '&retry=1' : ''}`, signal);
 
 export const fetchTasteJob = (signal?: AbortSignal) =>
   apiGet<TasteJob>(TASTE_REFRESH_URL, signal);
@@ -167,49 +218,36 @@ export const removeTasteSource = (sourceKey: string, window: string) =>
  *
  * 文件原样当请求体发，文件名走 `X-Peach-Filename`：走 multipart 就要在服务端多接一个
  * 解析器，而这里只有一个文件、一个名字。服务端回的是「全部时间」那一份 dashboard。 */
-export async function importTasteExport(file: File): Promise<{ dashboard: TasteData }> {
-  const response = await fetch(TASTE_IMPORT_URL, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Peach-Filename': encodeURIComponent(file.name),
-    },
-    body: file,
+export function importTasteExport(file: File, observe?: UploadObserver) {
+  return apiSendBytes<{ dashboard: TasteData }>(TASTE_IMPORT_URL, file, undefined, observe, {
+    'Content-Type': 'application/octet-stream', 'X-Peach-Filename': encodeURIComponent(file.name),
   });
-  let payload: unknown = null;
-  try {
-    payload = await response.json();
-  } catch { /* 失败响应不一定是 JSON，下面按状态码兜底 */ }
-  if (!response.ok) {
-    const reason = (payload as { error?: string } | null)?.error;
-    throw new ApiError(reason || `导入失败（${response.status}）`, response.status, payload);
-  }
-  return payload as { dashboard: TasteData };
 }
 
-/** 读取闲着时十秒问一次——这一趟可以从别的页面或上一次会话里起来。 */
-export const IDLE_POLL_MS = 10_000;
+/** 读取浏览记录那一趟在任务中心登记的 `task_key`：它可以从别的页面或上一次会话里起来，
+ *  页面闲着不问，由全站那一处读到的 `running_tasks` 带来。 */
+export const TASTE_REFRESH_TASK = 'taste-refresh';
 
 export const tasteDate = (value: string | null | undefined): string =>
-  (value ? new Date(value).toLocaleDateString('zh-CN') : '—');
+  (value ? new Date(value).toLocaleDateString(interfaceLanguage) : '—');
 
 /** 浏览记录那张读数卡的脚注：几个数据源，加上记录覆盖的日期范围；两头都没有日期时不写范围。 */
 export function historySpan(summary: TasteSummary): string {
-  const sources = `${Number(summary.history_sources || 0).toLocaleString()} 个数据源`;
+  const sources = t('manage:taste.sourceCount', { count: Number(summary.history_sources || 0) });
   if (!summary.range_start && !summary.range_end) return sources;
   const sameYear = summary.range_start?.slice(0, 4) === summary.range_end?.slice(0, 4);
   const date = (value: string | null | undefined) => value && sameYear
-    ? new Date(value).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) : tasteDate(value);
+    ? new Date(value).toLocaleDateString(interfaceLanguage, { month: 'numeric', day: 'numeric' }) : tasteDate(value);
   return `${sources} · ${date(summary.range_start)}–${date(summary.range_end)}`;
 }
 
 /** 累计时长。与统计页同一套口径。 */
 export const tasteHours = playedFor;
 
-/** 「口味维度」读数：分数为正的维度才算，和雷达、排行条画出来的是同一批。 */
+/** 「口味维度」读数：分数为正的维度才算，和雷达、排行条画出来的是同一批。名字换成当前语言。 */
 export const tasteDimensions = (rows: RankRow[]): RankRow[] =>
   rows.filter((row) => Number.isFinite(Number(row.score)) && Number(row.score) > 0)
+    .map((row) => ({ ...row, name: codedText(row, 'name') }))
     .sort((a, b) => Number(b.score) - Number(a.score));
 
 /** 一行在这一榜里的强度。浏览侧按访问次数，Peach 侧按分数，都退化到条目数。 */
@@ -222,8 +260,8 @@ export function rankDetail(row: RankRow): string {
   const parts: string[] = [];
   const bookmarks = Number(row.web_bookmarks || 0);
   const visits = Number(row.web_visits ?? row.visits ?? 0) - bookmarks;
-  if (visits > 0) parts.push(`浏览 ${visits.toLocaleString()}`);
-  if (bookmarks) parts.push(`书签 ${bookmarks.toLocaleString()}`);
+  if (visits > 0) parts.push(t('manage:taste.visitCount', { count: visits }));
+  if (bookmarks) parts.push(t('manage:taste.bookmarkCount', { count: bookmarks }));
   if (row.peach_items) parts.push(`Peach ${Number(row.peach_items).toLocaleString()}`);
   return parts.join(' · ');
 }
@@ -295,10 +333,11 @@ function foldSide(flows: CreatorFlow[], side: 'source' | 'target', rest: (count:
 /** 来源网站 → 创作者的流向布局。值为 0 或缺一端的流先滤掉，全空时返回 `null`。 */
 export function flowGraph(rows: CreatorFlow[] = []): FlowGraph | null {
   const valid = rows.filter((row) =>
-    row.source && row.target && Number.isFinite(row.value) && row.value > 0);
+    row.source && row.target && Number.isFinite(row.value) && row.value > 0)
+    .map((row) => ({ source: codedText(row, 'source'), target: codedText(row, 'target'), value: row.value }));
   if (!valid.length) return null;
-  const sourceOf = foldSide(valid, 'source', (count) => `其余 ${count.toLocaleString()} 个网站`);
-  const targetOf = foldSide(valid, 'target', (count) => `其余 ${count.toLocaleString()} 位创作者`);
+  const sourceOf = foldSide(valid, 'source', (count) => t('manage:taste.otherSites', { count: count }));
+  const targetOf = foldSide(valid, 'target', (count) => t('manage:taste.otherCreators', { count: count }));
   const folded = new Map<string, CreatorFlow>();
   for (const row of valid) {
     const source = sourceOf(row.source);

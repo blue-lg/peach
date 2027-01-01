@@ -1,8 +1,10 @@
+import { Button } from '@/components/base/buttons/button';
 import { RiArrowDownSLine } from '@remixicon/react';
 import {
   Children, cloneElement, isValidElement, useId, useLayoutEffect, useRef, useState,
   type ReactElement, type ReactNode,
 } from 'react';
+import { t } from '../../i18n';
 
 interface ExpandableRankingProps {
   children: ReactNode;
@@ -52,11 +54,9 @@ export function ExpandableRanking(
         {visibleRows}
       </ol>
       {expandable ? (
-        <button type="button" data-ranking-toggle aria-controls={listId} aria-expanded={expanded}
-          aria-label={expanded ? '收起排名' : '展开更多排名'}
-          onClick={() => { setAnimating(true); setExpanded((current) => !current) }}>
-          <RiArrowDownSLine aria-hidden />
-        </button>
+        <Button type="button" variant="secondary" size="small" iconOnly leadingIcon={RiArrowDownSLine} data-ranking-toggle aria-controls={listId} aria-expanded={expanded}
+          aria-label={expanded ? t('shell:expandableRanking.collapse') : t('shell:expandableRanking.expand')}
+          onClick={() => { setAnimating(true); setExpanded((current) => !current) }} />
       ) : null}
     </div>
   );

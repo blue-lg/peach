@@ -1,34 +1,41 @@
-/* 「应用与维护」中的开机自启、桌面快捷方式与版本更新。 */
+/* 「应用与维护」中的开机自启与桌面快捷方式。 */
 import { useState, type FormEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 
 import { SettingsRow } from '@/components/application/settings/settings-rows';
 import { Button } from '@/components/base/buttons/button';
 import { Switch } from '@/components/base/switch/switch';
 
-import { apiSend } from '../../api';
-import type { ConfigurationGroupProps, StartupState } from '../bundle';
-import { groupRoot } from './configuration-panel';
-import { AutomaticUpdates } from './maintenance-settings';
-import { ReleaseUpdates } from './release-updates';
-import { RemoteReportingSettings } from './remote-reporting-settings';
-import { LibrarySharingSettings } from './library-sharing-settings';
+import { apiGet, apiSend, errorMessage } from '../../api';
+import { codedText } from '../../core/server-text';
+import type { StartupState } from '../bundle';
+import { Note } from '../components/note';
 import { ErrorText, Footer, Help, Rows, Section, Stack } from './section';
 import { busyProps, useAction } from './use-action';
+import { t } from '../../i18n';
 
-export function GeneralSettings({ data, receipt, panel }: ConfigurationGroupProps) {
-  return (
-    <div {...groupRoot(panel)}>
-      {data.remote_reporting || data.library_sharing ? <Section title="数据上传">
-        {data.remote_reporting ? <RemoteReportingSettings initial={data.remote_reporting} receipt={receipt} /> : null}
-        {data.library_sharing ? <div className="border-t border-separator-border">
-          <LibrarySharingSettings initial={data.library_sharing} receipt={receipt} />
-        </div> : null}
-      </Section> : null}
-      {data.startup ? <StartupSettings startup={data.startup} receipt={receipt} /> : null}
-      {data.automatic_updates ? <AutomaticUpdates initial={data.automatic_updates} receipt={receipt} /> : null}
-      {data.updates ? <ReleaseUpdates initial={data.updates} initialJob={data.update_job} /> : null}
-    </div>
-  );
+const STARTUP_URL = '/api/configuration/startup';
+
+export function StartupSettingsSection({ active, initial, receipt }: {
+  active: boolean; initial?: StartupState; receipt(message: string): void;
+}) {
+  const query = useQuery({
+    queryKey: ['configuration', 'startup'],
+    queryFn: ({ signal }) => apiGet<StartupState>(STARTUP_URL, signal),
+    enabled: active,
+    initialData: initial,
+  });
+  if (query.data) return <StartupSettings startup={query.data} receipt={receipt} />;
+  if (!active) return null;
+  return <Section guide="startup" title={t('settings:startup.title')}>
+    {query.isError ? <Note tone="error" action={
+      <Button variant="secondary" size="small" {...busyProps(query.isFetching)} onClick={() => void query.refetch()}>
+        {t('settings:shared.reload')}
+      </Button>
+    }>{errorMessage(query.error)}</Note> : <div role="status" aria-busy="true" className="px-4 py-3">
+      <span className="block h-4 w-36 rounded-md bg-background-tertiary-default" />
+    </div>}
+  </Section>;
 }
 
 export function StartupSettings({ startup, receipt }: { startup: StartupState; receipt(message: string): void }) {
@@ -36,38 +43,39 @@ export function StartupSettings({ startup, receipt }: { startup: StartupState; r
   const [silent, setSilent] = useState(startup.silent);
   const [desktop, setDesktop] = useState(startup.desktop);
   const action = useAction();
-  // 桌面快捷方式只有 Windows 有，桌面上已经摆着另一份安装的图标时也不给动；两种情况后端
-  // 都在 desktop_message 里说了原因，所以按它有没有内容判禁用，不在前端判平台。
   const desktopReady = startup.available && !startup.desktop_message;
+  const desktopMessage = codedText(startup, 'desktop_message');
+  const message = codedText(startup, 'message');
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!startup.available) return;
-    void action.run('save', (signal) => apiSend('/api/configuration/startup', { enabled, silent, desktop }, 'POST', signal),
-      () => receipt('已保存配置'));
+    void action.run('save', (signal) => apiSend(STARTUP_URL, { enabled, silent, desktop }, 'POST', signal),
+      () => receipt(t('settings:shared.settingsSaved')));
   };
 
+  if (!startup.available) return <Section guide="startup" title={t('settings:startup.title')}><Stack><Help>{message}</Help></Stack></Section>;
   return (
-    <Section title="开机自启" onSubmit={submit}>
+    <Section guide="startup" title={t('settings:startup.title')} onSubmit={submit}>
       <Rows>
-        <SettingsRow label="开机后启动 Peach">
-          <Switch aria-label="开机后启动 Peach" isSelected={enabled} isDisabled={!startup.available} onChange={setEnabled} />
+        <SettingsRow label={t('settings:startup.launchAtStartup')} description={t('settings:startup.launchAtStartupHelp')}>
+          <Switch aria-label={t('settings:startup.launchAtStartup')} isSelected={enabled} isDisabled={!startup.available} onChange={setEnabled} />
         </SettingsRow>
-        <SettingsRow label="只启动托盘，不打开网页">
-          <Switch aria-label="只启动托盘，不打开网页" isSelected={silent} isDisabled={!startup.available || !enabled} onChange={setSilent} />
+        <SettingsRow label={t('settings:startup.trayOnly')} description={t('settings:startup.trayOnlyHelp')}>
+          <Switch aria-label={t('settings:startup.trayOnly')} isSelected={silent} isDisabled={!startup.available || !enabled} onChange={setSilent} />
         </SettingsRow>
-        <SettingsRow label="在桌面创建快捷方式" description={startup.desktop_message || undefined}>
-          <Switch aria-label="在桌面创建快捷方式" isSelected={desktop} isDisabled={!desktopReady} onChange={setDesktop} />
-        </SettingsRow>
+        {startup.desktop_message_code !== 'labels.desktopStartup.noDesktop' ? <SettingsRow label={t('settings:startup.desktopShortcut')} description={desktopMessage || undefined}>
+          <Switch aria-label={t('settings:startup.desktopShortcut')} isSelected={desktop} isDisabled={!desktopReady} onChange={setDesktop} />
+        </SettingsRow> : null}
       </Rows>
-      {startup.message || action.error ? (
+      {message || action.error ? (
         <Stack divided>
-          {startup.message ? <Help>{startup.message}</Help> : null}
+          {message ? <Help>{message}</Help> : null}
           {action.error ? <ErrorText>{action.error}</ErrorText> : null}
         </Stack>
       ) : null}
       <Footer>
-        <Button type="submit" disabled={!startup.available} {...busyProps(action.busy === 'save')}>保存配置</Button>
+        <Button type="submit" disabled={!startup.available} {...busyProps(action.busy === 'save')}>{t('settings:shared.saveSettings')}</Button>
       </Footer>
     </Section>
   );

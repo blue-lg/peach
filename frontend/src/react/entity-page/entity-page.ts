@@ -7,11 +7,12 @@
  * 地址栏是筛选与视图的唯一真相源、归壳写——页面改筛选只调 `actions.route`，壳写好地址再经
  * `updateManagedRoute` 把新的 `filters`／`media` 推回来，页面按新键重取。
  *
- * 首屏仍由壳铺骨架（深链冷启动时 React 包还没到，骨架只能由壳画），`prefetch` 把四样取齐再画，
- * 骨架与整页一次换掉；页内换筛选时作品区的骨架归正文那一格自己（`useSkeletonReveal`）。 */
+ * 首屏由壳铺骨架，身份资料就绪后挂载页面；作品、照片与新作各自替换对应区域的骨架。 */
 import { api } from '@peach/legacy/core';
+import { appSettingsStore } from '@peach/appearance';
+import { errorMessage } from '../../api';
 
-import type { CatalogGridProps, MediaPage } from '../catalog-grid/types';
+import type { CatalogGridProps, MediaPage, MediaPageOptions } from '../catalog-grid/types';
 import type { EntityBodyActions, EntityBodyHelpers, EntityCodeSet, EntityLocalPhoto, PhotoLayout, PhotoSize } from '../entity-body/entity-body';
 import type { EntityComboItem, EntitySortKey, EntityView, SegmentOption } from '../entity-filter/entity-filter';
 import type { FollowFeedActions, FollowFeedHelpers } from '../follow-feed/follow-feed';
@@ -19,9 +20,11 @@ import type { EntityHeroData, HeroCostar } from '../entity-hero/entity-hero';
 import { feedNewKey, feedNewOptions, type FeedRowHtml } from '../feed-new/feed-new';
 import type { IndexPerson, PeopleLayout } from '../index/index-data';
 import { queryClient } from '../query';
+import { pendingRefetch } from '../components/pending-work';
 
-/** 地址栏上这一页的筛选，键同壳的 `ENTITY_FILTER_KEYS`。 */
-export const ENTITY_FILTER_KEYS = ['loc', 'creator', 'tag', 'state', 'dur_min', 'dur_max', 'orient', 'sort', 'dir'] as const;
+/** 地址栏上这一页的筛选，键同壳的 `ENTITY_FILTER_KEYS`。`q` 是作品视图那枚查找框的词，随作品请求交给
+ *  `/api/items`，口径同首页搜索。 */
+export const ENTITY_FILTER_KEYS = ['loc', 'creator', 'tag', 'state', 'dur_min', 'dur_max', 'orient', 'year', 'q', 'sort', 'dir', 'browse', 'folder', 'folder_recursive'] as const;
 export type EntityFilters = Readonly<Record<string, string>>;
 
 /** 地址栏上的媒体视图：`media=photos`、`media=online` 与目录图集 `set=<id>`。名册不进地址栏，见 `rosterView`。 */
@@ -36,6 +39,8 @@ export interface EntityPageData extends EntityHeroData {
   related_performers?: (HeroCostar & IndexPerson)[];
   labels?: IndexPerson[];
   has_image?: boolean;
+  user_image?: boolean;
+  representative_cover?: import('@peach/card-art').CoverItem;
   image_version?: string;
   has_avatar?: boolean;
   avatar_stand_in?: boolean;
@@ -45,11 +50,32 @@ export interface EntityPageData extends EntityHeroData {
   mark_link_id?: number | null;
 }
 
+/** 合并的双方：名字与直接作品数。`/api/entity-merge` 直接读，添加别名撞名时也随结果回来。 */
+export interface EntityMergePair {
+  kind: string;
+  alias: string;
+  current: { id: number; canonical_name: string; works: number };
+  other: { id: number; canonical_name: string; works: number };
+}
+
+/** 保留作品多的一侧；作品数相同保留当前页，一次点击不先替用户决定旧 ID 指向哪边。 */
+export function mergeSides(pair: EntityMergePair) {
+  const keepCurrent = pair.current.works >= pair.other.works;
+  return keepCurrent ? { keep: pair.current, absorb: pair.other } : { keep: pair.other, absorb: pair.current };
+}
+
+export interface EntityMergeResult {
+  target: { id: number; canonical_name: string };
+  source: { id: number; canonical_name: string };
+}
+
 /** `/api/photos`、`/api/photo-set` 的一页。`sets` 里 `kind` 为 `code` 的是名下作品的官方样张。 */
 export interface PhotoPage {
   error?: string;
   id?: number | string;
+  /** 图集标题是目录名；取不到目录名时是固定说法，旁边带 `title_code`。 */
   title?: string;
+  title_code?: string;
   total?: number;
   sample_total?: number;
   sets?: (EntityCodeSet & { kind?: string })[];
@@ -67,7 +93,7 @@ export interface EntityPageActions {
   clearFilter(key: string): void;
   clearAll(): void;
   /** 排序键：点未选中项换列，点选中项翻方向，判据同首页那一排。 */
-  setSort(key: string): void;
+  setSort(key: string, dir: 'asc' | 'desc'): void;
   /** 作品视图的换一批：种子是全站那一粒（`state.seed`），壳换好、写好地址再推回来；回的是新种子，
    *  页面据此先把那一页取到手，键上的转圈等的就是这一趟。 */
   reshuffleVideos(): string;
@@ -75,6 +101,8 @@ export interface EntityPageActions {
   setPhotoLayout(layout: string): void;
   /** 站内跳转，走遗留路由的同一个入口。 */
   openEntity(kind: string, name: string, replace?: boolean): void;
+  /** 删除当前档案后返回同类名册。 */
+  openIndex(): void;
   /** 这一页是不是 JAV 语境（按第一页作品的 `is_jav` 推）：壳的排序项、侧栏取数与卡片版式都读它。 */
   javContext(on: boolean): void;
   /** 换了视图或换了一批内容：壳重算吸顶，顶栏的大小图键按是不是照片墙（`wall`：照片视图，或在线
@@ -104,8 +132,6 @@ export interface EntityPageHelpers {
   receipt(message: string, options?: { undo?: () => Promise<void> }): void;
   /** 失败回执（`actionFailure`）。 */
   failure(label: string, error: unknown): void;
-  /** 「添加别名」弹层：表单与回执在壳里，写回交给 `write`（页面的 mutation，成功后重取资料与作品）。 */
-  aliasForm(mine: string[], write: (payload: { alias: string; remove?: boolean }) => Promise<{ added?: boolean; alias?: string }>): Promise<void>;
   /** 图集那两枚源文件键；`done` 在对账改动了这一组之后重取它。 */
   sourceToolsHtml(setId: number): string;
   wireSourceTools(root: Element, done: () => void): void;
@@ -127,6 +153,7 @@ export interface EntityPageHosts { filter: Element; feed: HTMLElement; body: Ele
 export interface EntityPageProps extends SharedGridProps {
   kind: string;
   resolvedEntity?: EntityPageData;
+  restoreNavigation?: boolean;
   /** 路由通过实体 ID 取得的规范名。 */
   name: string;
   filters: EntityFilters;
@@ -154,9 +181,11 @@ export interface EntityPageProps extends SharedGridProps {
   hosts: EntityPageHosts;
   /** 卡片上的助手与动作就是目录那一份；照片墙多一枚定位源文件。 */
   card: { helpers: EntityBodyHelpers; actions: Omit<EntityBodyActions, 'loadMorePhotos'> };
-  /** 在线视图里的关注卡：骨架、拖动与进度同关注页那一份；动作是资料页语境的一份，换筛选、侧栏、
-   *  多选与图片偏好都不接（这一页不画关注页的侧栏，多选认的是本地作品）。 */
+  /** 在线视图里的关注卡：骨架、拖动与进度同关注页那一份；动作是资料页语境的一份，换筛选、侧栏与
+   *  图片偏好都不接（这一页不画关注页的侧栏）。多选认关注条目，选择集是 `followSelected`。 */
   follow: { helpers: FollowFeedHelpers; actions: FollowFeedActions };
+  /** 在线视图里选中的关注条目，和作品区的 `selected` 分开。 */
+  followSelected?: ReadonlySet<number>;
   helpers: EntityPageHelpers;
   actions: EntityPageActions;
 }
@@ -195,13 +224,20 @@ export function itemsParams(kind: string, name: string, filters: EntityFilters, 
 }
 
 export async function fetchItems(kind: string, name: string, filters: EntityFilters, opts: { jav: boolean; seed: string },
-  offset: number, signal?: AbortSignal, options?: { limit: number; sort?: string; dir?: string }): Promise<MediaPage> {
+  offset: number, signal?: AbortSignal, options?: MediaPageOptions): Promise<MediaPage> {
   const params = itemsParams(kind, name, filters, opts, offset);
   if (options) {
-    params.set('limit', String(options.limit));
-    params.delete('count');
+    if (options.limit !== undefined) {
+      params.set('limit', String(options.limit));
+      params.delete('count');
+    }
     if (options.sort) params.set('sort', options.sort);
     if (options.dir) params.set('dir', options.dir);
+    if (options.filters && Object.keys(options.filters).length) {
+      params.set('scope_kind', kind);
+      params.set('scope_name', name);
+      for (const [key, value] of Object.entries(options.filters)) params.set(key, value);
+    }
   }
   return await api(`/api/items?${params}`, signal ? { signal } : {}) as MediaPage;
 }
@@ -223,6 +259,7 @@ export const entityOptions = (kind: string, name: string) => ({
   queryFn: ({ signal }: { signal: AbortSignal }) =>
     api(`/api/entity?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(name)}`, { signal }) as Promise<EntityPageData>,
   staleTime: Infinity,
+  refetchInterval: pendingRefetch,
 });
 
 /** 照片一页的地址。整组照片第一页沿用壳里的口径（不带 limit，换一批才带种子）；图集与续页每页 120。 */
@@ -247,7 +284,7 @@ export const photosOptions = (kind: string, name: string, set: number, seed: str
     const page = await (api(photoUrl(kind, name, set, seed, pageParam?.offset || 0, pageParam?.seed || '')) as Promise<PhotoPage>)
       .catch((error: unknown) => {
         if (pageParam) throw error;
-        return { error: String(error) } as PhotoPage;
+        return { error: errorMessage(error) } as PhotoPage;
       });
     if (pageParam && page.error) throw new Error(page.error);
     return page;
@@ -262,23 +299,22 @@ export const photosOptions = (kind: string, name: string, set: number, seed: str
 export const codeSetsOf = (page: PhotoPage | null | undefined): EntityCodeSet[] =>
   page && !page.error ? (page.sets || []).filter((set) => set.kind === 'code') : [];
 
-/** 每次进这一页都是新的一趟：先清掉这一位名下的缓存，再把资料（连同新作）、作品第一页与照片
- *  并行取齐，深链落在一个图集上时连那一组一起取。四样齐了路由树（`openManagedRoute`）一次换掉骨架。 */
+/** 身份资料就绪后显示页头，作品、照片与新作独立预取；历史返回复用原查询。 */
 export async function prefetchEntityPage(props: EntityPageProps): Promise<void> {
   const { kind, name } = props;
-  for (const head of ['entity', 'entity-items', 'entity-photos'] as const) {
+  if (!props.restoreNavigation) for (const head of ['entity', 'entity-items', 'entity-photos'] as const) {
     queryClient.removeQueries({ queryKey: [head, kind, name] });
   }
   if (props.resolvedEntity?.id) queryClient.setQueryData(entityKey(kind, name), props.resolvedEntity);
-  await Promise.all([
-    queryClient.fetchQuery(entityOptions(kind, name)).then((entity) => {
-      if (!entity || entity.error || !entity.id) return null;
-      queryClient.removeQueries({ queryKey: feedNewKey(Number(entity.id)) });
-      return queryClient.fetchQuery(feedNewOptions(Number(entity.id), props.helpers.feedRowHtml, true));
-    }),
-    queryClient.fetchQuery(itemsOptions(props)),
-    queryClient.fetchInfiniteQuery(photosOptions(kind, name, 0, '')),
-    props.media.media === 'photos' && props.media.set
-      ? queryClient.fetchInfiniteQuery(photosOptions(kind, name, props.media.set, '')) : null,
-  ]);
+  void queryClient.prefetchQuery(itemsOptions(props));
+  void queryClient.prefetchInfiniteQuery(photosOptions(kind, name, 0, ''));
+  if (props.media.media === 'photos' && props.media.set) {
+    void queryClient.prefetchInfiniteQuery(photosOptions(kind, name, props.media.set, ''));
+  }
+  const entity = await queryClient.fetchQuery(entityOptions(kind, name));
+  if (!entity || entity.error || !entity.id) return;
+  if (!props.restoreNavigation) queryClient.removeQueries({ queryKey: feedNewKey(Number(entity.id)) });
+  /* 设置关掉了新作行就不预取。 */
+  if (appSettingsStore().value.feedNewRows === false) return;
+  void queryClient.prefetchQuery(feedNewOptions(Number(entity.id), props.helpers.feedRowHtml));
 }

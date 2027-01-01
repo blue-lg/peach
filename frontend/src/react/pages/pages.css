@@ -10,13 +10,27 @@
 @import "../boardui/styles/typography.css";
 @import "../components/surface-motion.css";
 @import "../base.css";
+@import "../../ui-kit/overlay-scrollbar.css";
+@import "../components/selection-dock.css";
+@import "../batch-dock/batch-dock.css";
+@import "./copy-editor-page.css";
+@import "../accent-palette.css";
+@import "./setup/setup.css";
 
 @source "./";
 @source "../settings/folder-rows.tsx";
 @source "../settings/password-pair.tsx";
 @source "../settings/section.tsx";
 @source "../components/note.tsx";
+@source "../components/code-block.tsx";
+@source "../components/card.tsx";
 @source "../components/segmented.tsx";
+@source "../components/configuration-fields.tsx";
+@source "../components/modal-frame.tsx";
+@source "../feedback/feedback.tsx";
+@source "../components/attachment-thumb.tsx";
+@source "../settings/library-icon-picker.tsx";
+@source "../settings/library-policy-settings.tsx";
 @source "../boardui/components/base/";
 @source "../boardui/components/application/settings/settings-rows.tsx";
 
@@ -25,6 +39,17 @@
 body.peach-react {
   min-height: 100dvh;
   background-color: var(--color-background-full);
+}
+
+/* 灯箱在独立页面也使用主界面的滑轨、圆角和字号。 */
+body.peach-react [data-photo-lightbox] {
+  --inset: var(--color-background-tertiary-default);
+  --pill-radius: 999px;
+  --surface-radius: var(--radius-lg);
+  --floating-radius: var(--radius-2-5xl);
+  --fs-xs: var(--text-caption-1-regular);
+  --fs-sm: 0.8125rem;
+  --fs-md: var(--text-body-regular);
 }
 
 /* 共用 Collapse（`src/ui-kit/collapse.ts`）的高度过渡，同 `src/ui-kit/collapse.css`。 */

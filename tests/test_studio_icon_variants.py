@@ -1063,15 +1063,19 @@ class HarvestTests(unittest.TestCase):
     def test_only_small_icons_is_its_own_verdict(self):
         """FC2 全站只有 16×16。那不是「只有字标」，下一步是找更大的资产。
         两者混成一个结论，就再没人会去找了。"""
-        rows = self.harvest_with_reasons(["只有 16x16"])
+        rows = self.harvest_with_reasons(images=[block_png((16, 16), inset=1)])
         self.assertEqual(rows[0]["verdict"], MODULE.TOOSMALL)
+        self.assertIn("只有 16x16", rows[0]["evidence"])
 
-    def harvest_with_reasons(self, reasons):
+    def harvest_with_reasons(self, reasons=(), images=()):
+        """站点声明的图标一枚都不合格：`reasons` 直接记成退回理由，`images` 交给闸门自己判。"""
         original = MODULE.site_icons.best_mark
 
         def stub(url, fetcher, policy, fallback=None, accept=None):
             fetcher(url)
             policy.reasons.extend(reasons)
+            for data in images:
+                policy(data)
             return None
 
         MODULE.site_icons.best_mark = stub
@@ -1109,7 +1113,7 @@ class HarvestTests(unittest.TestCase):
         self.assertGreater(float(row["content_aspect"]),
                            MODULE.link_marks.MAX_CONTENT_ASPECT,
                            "内容比照记：那个数就是「这枚其实是字标」的提示")
-        self.assertIn("方形标识未取得，装的是字标", row["evidence"])
+        self.assertIn("没有可用的方形标识", row["evidence"])
 
     def run_wordmark_harvest(self, targets=None, links=None, fetch=None):
         original = MODULE.site_icons.best_mark
@@ -1449,10 +1453,10 @@ class RunTests(unittest.TestCase):
              (4, "studio", "Hon Naka"), (5, "agency", "T-POWERS")])
         connection.executemany(
             "INSERT INTO entity_link(entity_id, link_kind, label, url) VALUES(?,?,?,?)",
-            [(1, "official", "官方网站", "https://fitch-av.com/"),
-             (2, "official", "官方网站", "https://www.heyzo.com/"),
+            [(1, "official", "official-site", "https://fitch-av.com/"),
+             (2, "official", "official-site", "https://www.heyzo.com/"),
              # 有链接、一张图都没有：账本里 Hon Naka 就是这一例。
-             (4, "official", "官方网站", "https://honnaka.jp/"),
+             (4, "official", "official-site", "https://honnaka.jp/"),
              (5, "official", "T-POWERS", "https://t-powers.co.jp/")])
         connection.commit()
         connection.close()
@@ -1463,7 +1467,7 @@ class RunTests(unittest.TestCase):
         MODULE.WORDMARK_SOURCES_BY_SAFE.clear()
         # `run` 自己造 Fetcher，替身挡不到它：站点自己那两条后手会真的去敲 fitch-av.com。
         self.assets = MODULE.site_assets
-        MODULE.site_assets = lambda url, fetch: ([], [])
+        MODULE.site_assets = lambda url, fetch, **kwargs: ([], [])
 
     def tearDown(self):
         MODULE.LOGO_SOURCES_BY_SAFE.clear()
@@ -1546,7 +1550,7 @@ class RunTests(unittest.TestCase):
 
     def test_a_studio_with_no_link_is_counted_separately(self):
         stats = self.invoke()
-        self.assertEqual((stats["ok"], stats["无官网链接"]), (1, 1))
+        self.assertEqual((stats[MODULE.OK], stats[MODULE.SKIP]), (1, 1))
 
     def test_reporting_never_touches_the_installed_directory(self):
         """默认只出复核件。装图必须是显式的第二步。"""
@@ -1717,9 +1721,9 @@ class StudioLinkTests(unittest.TestCase):
              (4, "studio", "FC2-PPV"), (5, "studio", "EST")])
         self.connection.executemany(
             "INSERT INTO entity_link(entity_id, link_kind, label, url) VALUES(?,?,?,?)",
-            [(1, "official", "官方网站", "https://ideapocket.com/"),
+            [(1, "official", "official-site", "https://ideapocket.com/"),
              (1, "social", "X", "https://x.com/ideapocket"),
-             (3, "official", "官方网站", "https://example.com/"),
+             (3, "official", "official-site", "https://example.com/"),
              (4, "catalog", "FC2-PPV", "https://adult.contents.fc2.com/"),
              (5, "social", "X", "https://x.com/EST_prod")])
 
@@ -1759,7 +1763,7 @@ class StudioLinkTests(unittest.TestCase):
         self.assertEqual(MODULE.studio_links(self.connection)["Fitch"], [])
 
     def test_a_platform_keeps_its_catalog_link_as_an_icon_source(self):
-        """发行平台按 `docs/SOURCING.md` 不登记 official——它不是厂牌，没有厂牌官网。
+        """发行平台按 `docs/zh-CN/dev/IDENTITY.md`「谁算创作者」不登记 official——它不是厂牌，没有厂牌官网。
 
         可它照样占着筛选片和卡片徽标那几个位置。只认 official 的话，FC2-PPV 会在复核件上
         记成「无官网链接」，看起来像漏采，其实是查都没查。
@@ -1835,6 +1839,22 @@ class SiteOwnAssetTests(unittest.TestCase):
         self.assertEqual(icon["verdict"], MODULE.OK)
         self.assertEqual(icon["url"], self.AVATAR)
         self.assertIn("的头像", icon["evidence"])
+
+    def test_a_shared_maker_page_selects_its_named_mark_without_following_other_accounts(self):
+        url = self.HOME + 'makers/bambi/'
+        own = self.HOME + 'images/bambi-logo.png'
+        other = self.HOME + 'images/other-logo.png'
+        self.links['Bambi_Promotion'][0]['url'] = url
+        html = (f'<img src="{other}" alt="Other Company">'
+                f'<img src="{own}" alt="Bambi Promotion">'
+                f'<a href="{self.PROFILE}">Other Company X</a>')
+        fetch = Fetch({url: html.encode(), own: block_png((256, 256)),
+                       other: block_png((512, 512)), self.PROFILE: b''})
+        icon = self.harvest(fetch=fetch)[0]
+        self.assertEqual(icon['url'], own)
+        self.assertEqual(icon['verdict'], MODULE.OK)
+        self.assertNotIn(other, fetch.asked)
+        self.assertNotIn(self.PROFILE, fetch.asked)
 
     def test_the_site_mark_is_preferred_over_the_avatar(self):
         """站点自己那张更正式。同样合格时用它，头像只是后手。"""
@@ -2131,7 +2151,7 @@ class FaceGateTests(unittest.TestCase):
 
         def refuse():
             calls.append(1)
-            raise MODULE.face_detect.FaceModelUnavailable("缺少人脸模型：yunet.onnx")
+            raise MODULE.face_detect.FaceModelUnavailable("errors.faceDetect.faceModelMissing", {"path": "yunet.onnx"})
 
         MODULE.face_detect.FaceDetector = refuse
         gate = MODULE.FaceGate()

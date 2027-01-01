@@ -12,6 +12,7 @@ import {
 } from '../follow-feed/follow-feed';
 import type { LightboxSlide } from '../photo-lightbox/photo-lightbox';
 import { queryClient } from '../query';
+import { t } from '../../i18n';
 
 /* ── 接口形状（`src/peach/web_follow.py`） ── */
 
@@ -37,6 +38,8 @@ export interface FollowDetailItem extends FollowItem {
   resource_urls?: string[];
   hidden_media?: FollowDetailMedia[];
   detail_tags?: string[];
+  custom_tags?: string[];
+  blocked_tags?: string[];
   variant_kind?: string;
   variant_label?: string;
   has_media?: boolean;
@@ -61,7 +64,7 @@ export const FOLLOW_MEDIA_HIDE_URL = '/api/follow/media/hide';
 
 /** 条目已不存在：重试也取不回来，详情给的是「回到关注」而不是重试。 */
 export class FollowItemGone extends Error {
-  constructor() { super('这条关注内容已不存在') }
+  constructor() { super(t('follow:followDetail.itemGoneError')) }
 }
 
 /** 单条取：响应只含这一条所在的组。条目已不存在时服务端回空组，这里报成 `FollowItemGone`。 */
@@ -119,6 +122,8 @@ export interface FollowDetailActions {
   /** 操作回执；给了 `undo` 就带一颗撤销键。失败走 `failure`。 */
   toast(message: string, options?: { undo?: () => Promise<void> }): void;
   failure(action: string, error: unknown): void;
+  /** 接着看里的一叠能不能悬停翻卡：和关注列表同一个判据（多选、遮挡、减少动效、滚动中都回 false）。 */
+  canFlip(): boolean;
 }
 
 export interface FollowDetailProps {
@@ -195,13 +200,13 @@ export function resourceLabel(url: string): string {
     const host = new URL(url).hostname.replace(/^www\./, '');
     return RESOURCE_HOSTS[host] || host;
   } catch {
-    return '外部文件页';
+    return t('follow:followDetail.externalFilePage');
   }
 }
 
 /** 灯箱角上那一行出处：网盘分组的媒体写网盘，其余写来源站。 */
 export function mediaSourceLabel(media: FollowDetailMedia | null | undefined, item: FollowDetailItem): string {
-  return RESOURCE_PROVIDERS[media?.resource_provider || ''] || item.provider_label || item.provider || '在线图片';
+  return RESOURCE_PROVIDERS[media?.resource_provider || ''] || item.provider_label || item.provider || t('follow:followDetail.onlineImage');
 }
 
 /** 合集队列一行的行首标记与正文。线程标题不能冒充每条回复的正文，行首说明它与主条目的关系；
@@ -209,9 +214,9 @@ export function mediaSourceLabel(media: FollowDetailMedia | null | undefined, it
 export function collectionCopy(group: FollowGroup, item: FollowDetailItem, mark = ''): { label: string; title: string } {
   let label = mark;
   if (!label && group.is_release) label = item.variant_label || item.variant_kind || '';
-  if (!label) label = item.variant_kind === 'wip' ? 'WIP' : (item.variant_label || item.variant_kind || '视频');
-  const body = group.is_release ? (item.summary || (item.has_media ? '（仅附件）' : '（无正文）')) : item.title;
-  return { label, title: group.is_release && item.author ? `${item.author}：${body}` : body };
+  if (!label) label = item.variant_kind === 'wip' ? 'WIP' : (item.variant_label || item.variant_kind || t('follow:shared.video'));
+  const body = group.is_release ? (item.summary || (item.has_media ? t('follow:followDetail.attachmentsOnly') : t('follow:followDetail.noText'))) : item.title;
+  return { label, title: group.is_release && item.author ? t('follow:shared.labeled', { label: item.author, value: body }) : body };
 }
 
 /** 多媒体队列一行的名字：关注媒体不是 JAV，只去掉首尾空白（同遗留层 `javDisplayName` 的非 JAV 分支）。 */
@@ -272,10 +277,10 @@ export function detailSlides(item: FollowDetailItem, media: DetailMedia): Lightb
       ...sized(selected) }];
   }
   return item.thumb_url ? [{ src: item.thumb_url, thumb: item.thumb_url, name: item.title,
-    source: item.provider_label || item.provider || '在线图片' }] : [];
+    source: item.provider_label || item.provider || t('follow:followDetail.onlineImage') }] : [];
 }
 
 /* ── 写完之后 ── */
 
 /** 状态回执的说法与撤销：保存进数据库的不给撤销，那是另一件事。 */
-export const statusReceipt = (to: string) => (to === 'seen' ? '已标记看过' : '已更新关注状态');
+export const statusReceipt = (to: string) => (to === 'seen' ? t('follow:followDetail.markedSeen') : t('follow:followDetail.statusUpdated'));

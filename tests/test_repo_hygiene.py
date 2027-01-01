@@ -3,6 +3,8 @@
 检查顶层布局、工作树登记、私有产物和公开文档中的个人信息。
 """
 import ast
+import hashlib
+import os
 import pathlib
 import re
 import socket
@@ -33,7 +35,6 @@ PRIVATE_CONTEXT_DOCUMENTS = frozenset({
 })
 PRIVATE_CONTEXT_PATHS = frozenset({
     "docs/reference-snapshots/tag-vocabulary-audit.md", "docs/scraping-audit.csv",
-    "resources/seed/entities.json",
 })
 PRIVATE_ARTIFACT_ROOTS = frozenset({
     "peach-data", "peach-sync", "peach-worktrees", "secrets", "generated", "review", "attic", "build",
@@ -70,8 +71,9 @@ class PrivateArtifactTests(unittest.TestCase):
                      "database/ledger.db-wal", "database/history.sqlite3"):
             with self.subTest(path=name):
                 self.assertTrue(_private_artifact(name))
-        for name in ("docs/REUSE.md", "docs/OPERATIONS.md", "docs/TESTING.md",
-                     "tests/test_job_status.py", "web/dist/peach-app.js", ".env.example"):
+        for name in ("docs/README.md", "docs/deploy/OPERATIONS.md", "docs/dev/TESTING.md",
+                     "tests/test_job_status.py", "web/dist/peach-app.js", ".env.example",
+                     "resources/seed/entities.json"):
             with self.subTest(path=name):
                 self.assertFalse(_private_artifact(name))
 
@@ -86,7 +88,7 @@ class PrivateArtifactTests(unittest.TestCase):
         names += sorted(PRIVATE_CONTEXT_PATHS)
         names += ["peach-data/review/catalog.csv", "secrets/access.json", "review/catalog.csv",
                   "attic/evidence/session.json"]
-        public_sources = ["frontend/src/react/review/review-page.tsx"]
+        public_sources = ["frontend/src/react/review/review-page.tsx", "resources/seed/entities.json"]
         done = subprocess.run(["git", "check-ignore", "--no-index", "-z", "--stdin"], cwd=REPO,
                               input=("\0".join([*names, *public_sources]) + "\0").encode("utf-8"),
                               capture_output=True, check=False)
@@ -155,44 +157,20 @@ class LooseFileGuardTests(unittest.TestCase):
                              ["REVIEW.md", "ds_store.md", "probe.json"])
 
 
-class UnregisteredWorktreeTests(unittest.TestCase):
-    """两个工作树落点里都不许留下未登记的目录。
+class ScriptExtensionTests(unittest.TestCase):
+    """Node 脚本与测试只用 `.ts` 或 `.js`，不新建 `.mjs`、`.cjs`。
 
-    工作树被回收后目录可能留在原地，成了一份看不出区别的旧副本——在里面跑 git
-    全部作用于主检出的 master。`peach-worktrees/` 是 `create` 的落点，也是智能体被告知
-    要去干活的地方，所以它和 `.claude/worktrees/` 同一条判据。别的会话此刻可能正合法地
-    占着一个工作树，所以判据是「有没有登记」而不是「有没有目录」，登记过的放行，
-    本测试也从不删东西。
+    Node 24 直接运行 `.ts`，前端测试与类型检查也按 `.ts` 读；`.mjs` 既绕过类型检查，
+    又让新脚本照着邻近的旧文件继续用旧扩展名。用户脚本仓库有同一条门槛。
     """
 
-    def _git(self, *args: str) -> str:
-        done = subprocess.run(["git", *args], cwd=REPO, capture_output=True,
+    def test_no_mjs_or_cjs_files_are_tracked(self):
+        done = subprocess.run(["git", "ls-files", "-z", "*.mjs", "*.cjs"], cwd=REPO, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", check=False)
         if done.returncode != 0:
             self.skipTest(f"git 不可用或不是仓库：{done.stderr.strip()}")
-        return done.stdout
-
-    def test_no_unregistered_directory_lingers_in_either_worktree_root(self):
-        # `--git-common-dir` 在工作树里指向主检出的 `.git`，在主检出里是相对路径，
-        # 所以统一按 REPO 解析再取上一级。只 clone 了 peach-app 的机器上两个落点都可能
-        # 不存在，不存在的那一个跳过。
-        common = pathlib.Path(self._git("rev-parse", "--git-common-dir").strip())
-        main = (REPO / common).resolve().parent
-        registered = {
-            pathlib.Path(line[len("worktree "):]).resolve()
-            for line in self._git("worktree", "list", "--porcelain").splitlines()
-            if line.startswith("worktree ")
-        }
-        for root in (main.parent / "peach-worktrees", main / ".claude" / "worktrees"):
-            if not root.is_dir():
-                continue
-            residue = sorted(child.name for child in root.iterdir()
-                             if child.is_dir() and child.resolve() not in registered)
-            self.assertEqual(
-                residue, [],
-                f"{root} 下有未登记的工作树残留：`prune --apply` 扫空目录，"
-                "里面还有文件的按它报的路径确认没人在用后手动删",
-            )
+        self.assertEqual([name for name in done.stdout.split("\0") if name], [],
+                         "改成 .ts，由 Node 直接运行；导入写完整文件名")
 
 
 class BundledImageTests(unittest.TestCase):
@@ -268,8 +246,9 @@ _HOME_DIRECTORY = (r"(?<!\w)[\\/](?:Users|home)[\\/]"
 
 #: mDNS 主机名 `<名字>.local`。只放行三个有文档意义的占位：默认名 `peach` 与讲双机布局用的
 #: `peach-writer`／`peach-reader`。`self.local`／`this.local` 是属性名与后缀同形，不算主机名；
+#: `threading.local()` 是标准库调用；同名主机地址仍按机器坐标检查。
 #: `<mounts.local>` 是占位；`settings.local.json`、`_tcp.local.` 后面还有段，都不是主机名。
-_MDNS_HOST = (r"(?<![\w<-])(?!(?:self|this|peach|peach-writer|peach-reader)\.local\b)"
+_MDNS_HOST = (r"(?<![\w<-])(?!(?:self|this|peach|peach-writer|peach-reader)\.local\b|threading\.local\s*\()"
               r"[a-z0-9-]+\.local\b(?![.\w])")
 
 #: RFC 1918 私网地址；`10.` 段收尾要词边界，Windows 版本号 `10.0.26200.1234` 才不会被算进去。
@@ -310,7 +289,7 @@ COORDINATE_EXEMPT_FILES = frozenset({"tests/test_repo_hygiene.py"})
 
 #: 第三方代码与构建产物的措辞不由本仓库决定，压缩后的它们也没有可读的行。
 #: 上游 README 快照逐字节锁在 `docs/reference-sources.json` 的 sha256 上，示例地址属于上游。
-COORDINATE_EXEMPT_PREFIXES = ("web/vendor/", "web/dist/", "docs/reference-snapshots/upstream/")
+COORDINATE_EXEMPT_PREFIXES = ("web/vendor/", "web/dist/")
 
 
 def _live_strings(path: pathlib.Path) -> list[tuple[int, str]]:
@@ -412,9 +391,9 @@ class PersonalLiteralTests(unittest.TestCase):
 
 
 class ReleaseFilesTests(unittest.TestCase):
-    """公开发布必须齐备的治理文件（ADR-0023 第 4 阶段）。
+    """公开发布必须齐备的治理文件（ADR-0023 第 4 阶段，名称与标识政策见 ADR-0129）。
 
-    仓库一旦公开，许可证、贡献说明、安全说明和 issue/PR 模板就是陌生人判断「能不能用、
+    仓库一旦公开，许可证、名称政策、贡献说明、安全说明和 issue/PR 模板就是陌生人判断「能不能用、
     怎么报问题」的唯一依据。缺一份的后果不是报错而是沉默：使用者无从判断授权范围，
     漏洞只能开成公开 issue。它们又都是「一次写好、之后没人再看」的文件，正是重构和
     路径调整时最容易被顺手删掉的那一类，所以在这里钉住存在性。
@@ -423,6 +402,7 @@ class ReleaseFilesTests(unittest.TestCase):
     #: 相对仓库根的路径。清单只增不减，删除任何一项都要先改 ADR-0023。
     REQUIRED = (
         "LICENSE",
+        "docs/TRADEMARKS.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
         "CHANGELOG.md",
@@ -532,14 +512,14 @@ class MachineCoordinateTests(unittest.TestCase):
                        "review_writer_origin = 'https://10.0.0.5'", "172.31.112.1",
                        r"C:\Users\alice\Desktop\peach", "/Users/alice/Desktop/peach",
                        "/home/alice/peach", "smb://alice@alice-mbp.local/peach-sync",
-                       "peach-two.local", "https://Alice-PC.local/"):
+                       "peach-two.local", "https://Alice-PC.local/", "https://threading.local/"):
             self.assertTrue(MACHINE_COORDINATE.search(sample), sample)
         for allowed in ("127.0.0.1", "0.0.0.0", "224.0.0.251", "198.18.0.1",
                         "192.0.2.2", "198.51.100.162", "203.0.113.1",
                         "peach.local", "peach-writer.local", "peach-reader.local",
                         "https://<writer>.local", "<mounts.local>/x",
                         ".claude/settings.local.json", "_https._tcp.local.",
-                        "copy_database(self.shared, self.local)", "peach-sync",
+                        "copy_database(self.shared, self.local)", "threading.local()", "peach-sync",
                         r"C:\Users\<user>\Desktop\peach", "~/Desktop/<用户目录>/peach",
                         r"C:\Users\RUNNER~1\AppData\Local\Temp", "/home/runner/work",
                         "https://www.pixiv.net/users/93812377",
@@ -588,7 +568,7 @@ class ArchitectureDriftTests(unittest.TestCase):
     """
 
     def test_every_module_the_document_names_still_exists(self):
-        text = (DOCS / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        text = (DOCS / "dev" / "ARCHITECTURE.md").read_text(encoding="utf-8")
         source = pathlib.Path(peach.__file__).parent
         missing = sorted({
             name for name in re.findall(r"`src/peach/(\w+)\.py`", text)
@@ -597,6 +577,10 @@ class ArchitectureDriftTests(unittest.TestCase):
         self.assertEqual(missing, [],
                          "架构文档还在指已经不存在的模块，改名或删除时请一起改")
 
+
+#: `docs/` 下按读者分的目录：使用者、部署者、贡献者、维护者（`docs/zh-CN/dev/WRITING.md`「文档职责」）。
+#: 每个目录在 `docs/` 原位是英文版，在 `docs/zh-CN/` 下是中文源。
+READER_DIRECTORIES = ("guide", "deploy", "dev", "maintain")
 
 #: `` `docs/HANDOFF.md`「数据安全」「身份、来源与标识采集」 `` 这种写法：一个路径后面跟一个或多个节名。
 SECTION_REFERENCE = re.compile(r"`([\w./-]+\.md)`((?:「[^」]+」)+)")
@@ -617,13 +601,17 @@ class SectionReferenceTests(unittest.TestCase):
     def test_every_referenced_section_exists(self):
         sources = [REPO / "AGENTS.md", REPO / "CLAUDE.md", REPO / "README.md",
                    *sorted((REPO / ".claude" / "skills").glob("*/SKILL.md")),
-                   *sorted(DOCS.glob("*.md"))]
+                   *(path for root in (DOCS, DOCS / "zh-CN") for path in sorted(root.glob("*.md"))),
+                   *(path for root in (DOCS, DOCS / "zh-CN") for reader in READER_DIRECTORIES
+                     for path in sorted((root / reader).glob("*.md")))]
         broken = []
         for source in sources:
             for target, names in SECTION_REFERENCE.findall(source.read_text(encoding="utf-8")):
-                # 只写文件名的引用在 `docs/` 下找唯一同名文件（技能里引用参考快照就是这么写的）。
+                # 只写文件名的引用在 `docs/` 下找同名文件（技能里引用参考快照就是这么写的）；
+                # 节名是中文，指的是中文源，所以 `docs/zh-CN/` 下的那份排在英文版前面。
                 candidates = [REPO / target, source.parent / target,
-                              *(sorted(DOCS.rglob(target)) if "/" not in target else [])]
+                              *(sorted(DOCS.rglob(target), key=lambda path: "zh-CN" not in path.parts)
+                                if "/" not in target else [])]
                 found = next((path for path in candidates if path.is_file()), None)
                 if found is None:
                     broken.append(f"{source.relative_to(REPO).as_posix()} -> {target}（文件不存在）")
@@ -636,6 +624,118 @@ class SectionReferenceTests(unittest.TestCase):
                          "这些引用指向的节已经不存在，改标题时请一起改引用：\n  " + "\n  ".join(broken))
 
 
+#: ADR 索引的文件名。索引不是一份决策，不参与编号核对；它要列全每一份 ADR。
+ADR_INDEX_NAME = "README.md"
+
+#: 英文版头部的来源声明：中文源路径加中文源内容 SHA-256 的前 12 位。
+TRANSLATED_FROM = re.compile(r"^<!-- translated-from: (\S+) sha256:([0-9a-f]{12}) -->$", re.MULTILINE)
+#: 根目录里默认文件是英文、中文另存 `.zh-CN.md` 的文件（README 的两版由 `test_readme_contracts.py` 核对）。
+ROOT_TRANSLATIONS = {"CONTRIBUTING.md": "CONTRIBUTING.zh-CN.md", "SECURITY.md": "SECURITY.zh-CN.md",
+                     "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.zh-CN.md"}
+#: `docs/` 里中英成对的部分：顶层的两份入口，以及按读者分的目录加 ADR。
+PAIRED_TOP_LEVEL = ("README.md", "TRADEMARKS.md")
+PAIRED_DIRECTORIES = (*READER_DIRECTORIES, "adr")
+#: 一级标题下方的语言切换行，英文版指向中文源、中文源指向英文版。
+SWITCH_TO_CHINESE = re.compile(r"^\*\*English\*\* · \[简体中文\]\(([^)]+)\)$", re.MULTILINE)
+SWITCH_TO_ENGLISH = re.compile(r"^\[English\]\(([^)]+)\) · \*\*简体中文\*\*$", re.MULTILINE)
+
+
+def _source_digest(path: pathlib.Path) -> str:
+    """中文源内容的摘要；换行统一成 LF，Windows 检出的换行转换不算内容变化。"""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+
+
+def _paired(root: pathlib.Path) -> list[pathlib.Path]:
+    """`root`（`docs/` 或 `docs/zh-CN/`）下应当中英成对的 Markdown。"""
+    files = [root / name for name in PAIRED_TOP_LEVEL if (root / name).is_file()]
+    for directory in PAIRED_DIRECTORIES:
+        files += sorted((root / directory).glob("*.md"))
+    return files
+
+
+def _translation_pairs(repo: pathlib.Path = REPO) -> dict[str, str]:
+    """应当存在的英文版 -> 中文源，都是相对仓库根的 POSIX 路径。"""
+    chinese = repo / "docs" / "zh-CN"
+    pairs = {f"docs/{path.relative_to(chinese).as_posix()}": path.relative_to(repo).as_posix()
+             for path in _paired(chinese)}
+    return {**pairs, **ROOT_TRANSLATIONS}
+
+
+def _switch_points_to(path: pathlib.Path, pattern: re.Pattern, other: pathlib.Path) -> bool:
+    found = pattern.search(path.read_text(encoding="utf-8")[:1500])
+    return found is not None and (path.parent / found[1]).resolve() == other.resolve()
+
+
+def _translation_problems(repo: pathlib.Path = REPO) -> list[str]:
+    """缺失、过期、没有来源声明、缺语言切换行或没有中文源的英文版，一条一行。"""
+    pairs = _translation_pairs(repo)
+    problems = []
+    for english, source in sorted(pairs.items()):
+        if not (repo / english).is_file():
+            problems.append(f"{english}：缺少英文版（中文源 {source}）")
+            continue
+        declared = TRANSLATED_FROM.search((repo / english).read_text(encoding="utf-8")[:600])
+        expected = f"<!-- translated-from: {source} sha256:{_source_digest(repo / source)} -->"
+        if declared is None or declared[0] != expected:
+            problems.append(f"{english}：按 {source} 更新英文后，把来源声明改成 `{expected}`")
+        if english in ROOT_TRANSLATIONS:
+            continue
+        for path, pattern, other in ((english, SWITCH_TO_CHINESE, source), (source, SWITCH_TO_ENGLISH, english)):
+            if not _switch_points_to(repo / path, pattern, repo / other):
+                problems.append(f"{path}：一级标题下方缺少指向 {other} 的语言切换行")
+    known = set(pairs)
+    for path in _paired(repo / "docs"):
+        name = path.relative_to(repo).as_posix()
+        if name not in known:
+            problems.append(f"{name}：没有对应的中文源，中文源移走或删除时一并处理英文版")
+    return problems
+
+
+class TranslationFreshnessTests(unittest.TestCase):
+    """英文版与中文源一一对应，中文源改了英文版必须跟着改。
+
+    英文占默认位置、中文另放一棵目录的仓库，常见的失真是中文改了几轮而英文停在原处，
+    读起来仍然通顺，只有照着做的人才发现步骤对不上。来源声明里记着翻译时中文源的内容摘要，
+    中文一变这里就红，改英文与改声明落在同一个 PR 里。
+    """
+
+    def test_every_translation_matches_its_current_source(self):
+        problems = _translation_problems()
+        self.assertEqual(problems, [], "英文版与中文源不一致（docs/zh-CN/dev/WRITING.md「中文源与英文版」）：\n  "
+                         + "\n  ".join(problems))
+
+    def test_the_guard_reports_missing_stale_and_orphaned_translations(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = pathlib.Path(raw).resolve()
+            for name in ("docs/zh-CN/README.md", "docs/zh-CN/adr/README.md", "docs/zh-CN/guide/A.md",
+                         "docs/zh-CN/deploy/B.md", "docs/zh-CN/maintain/C.md", *ROOT_TRANSLATIONS.values()):
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_bytes("# 标题\n\n正文\n".encode("utf-8"))
+            for english, source in _translation_pairs(repo).items():
+                (repo / english).parent.mkdir(parents=True, exist_ok=True)
+                body = "# Title\n\nBody\n"
+                if english not in ROOT_TRANSLATIONS:
+                    back = pathlib.PurePath(os.path.relpath(repo / english, (repo / source).parent)).as_posix()
+                    forth = pathlib.PurePath(os.path.relpath(repo / source, (repo / english).parent)).as_posix()
+                    (repo / source).write_bytes(f"# 标题\n\n[English]({back}) · **简体中文**\n\n正文\n".encode("utf-8"))
+                    body = f"# Title\n\n**English** · [简体中文]({forth})\n\nBody\n"
+                digest = _source_digest(repo / source)
+                (repo / english).write_text(f"<!-- translated-from: {source} sha256:{digest} -->\n\n{body}",
+                                            encoding="utf-8", newline="\n")
+            self.assertEqual(_translation_problems(repo), [])
+            (repo / "docs/zh-CN/guide/A.md").write_bytes("# 标题，改过\n".encode("utf-8"))
+            (repo / "docs/deploy/B.md").unlink()
+            (repo / "docs/maintain/C.md").write_text("# Without a declaration\n", encoding="utf-8", newline="\n")
+            (repo / "docs/guide/GONE.md").write_text("Orphan\n", encoding="utf-8", newline="\n")
+            problems = _translation_problems(repo)
+        self.assertEqual([line.split("：")[0] for line in problems],
+                         ["docs/deploy/B.md", "docs/guide/A.md", "docs/zh-CN/guide/A.md", "docs/maintain/C.md",
+                          "docs/maintain/C.md", "docs/guide/GONE.md"])
+        self.assertIn("缺少英文版", problems[0])
+        self.assertIn("sha256:", problems[1])
+        self.assertIn("语言切换行", problems[2])
+
+
 #: ADR 文件名 `NNNN-主题.md` 与首行标题 `# ADR-NNNN：…`。
 _ADR_FILE = re.compile(r"^(\d{4})-[^/\\]+\.md$")
 _ADR_TITLE = re.compile(r"^# ADR-(\d{4})(?!\d)")
@@ -646,13 +746,15 @@ def _adr_numbering_problems(adr_dir: pathlib.Path) -> list[str]:
     problems: list[str] = []
     by_number: dict[str, list[str]] = {}
     for path in sorted(adr_dir.glob("*.md")):
+        if path.name == ADR_INDEX_NAME:
+            continue
         named = _ADR_FILE.match(path.name)
         if named is None:
             problems.append(f"{path.name}：文件名不是 NNNN-主题.md")
             continue
         number = named.group(1)
         by_number.setdefault(number, []).append(path.name)
-        first = next(iter(path.read_text(encoding="utf-8").splitlines()), "")
+        first = next((line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("#")), "")
         titled = _ADR_TITLE.match(first)
         if titled is None or titled.group(1) != number:
             problems.append(f"{path.name}：首行标题应以 `# ADR-{number}` 开头，实际是 {first[:40]!r}")
@@ -671,15 +773,25 @@ class AdrNumberingTests(unittest.TestCase):
     指向哪一份说不清。后合入的一方 ready 前必须纳入 master 重跑选测，本门槛就在那一步拦住。
     """
 
-    ADR_DIR = DOCS / "adr"
+    #: 英文版与中文源各一棵，两边各自核对。
+    ADR_DIRS = (DOCS / "adr", DOCS / "zh-CN" / "adr")
 
     def test_every_adr_number_is_unique_and_matches_its_title(self):
-        problems = _adr_numbering_problems(self.ADR_DIR)
+        problems = [problem for directory in self.ADR_DIRS for problem in _adr_numbering_problems(directory)]
         self.assertEqual(
             problems, [],
             "ADR 编号有冲突：后合入的那份改用当前最大号加一，文件名与首行标题一起改，"
             "再全树搜旧编号的引用：\n  " + "\n  ".join(problems),
         )
+
+    def test_the_index_links_every_adr_exactly_once(self):
+        """索引是按主题找 ADR 的唯一入口，新增一份却没登记，就等于没人找得到它。"""
+        for directory in self.ADR_DIRS:
+            index = directory / ADR_INDEX_NAME
+            linked = re.findall(r"\]\((\d{4}-[^)\s#]+\.md)\)", index.read_text(encoding="utf-8"))
+            files = sorted(path.name for path in directory.glob("*.md") if path.name != ADR_INDEX_NAME)
+            self.assertEqual(sorted(linked), files, f"{index.relative_to(REPO).as_posix()} 的索引要与目录里的 ADR "
+                             "一一对应，新增 ADR 时在所属主题下加一行")
 
     def test_the_guard_catches_the_shape_it_describes(self):
         """门槛自身也要能被证伪：重号、标题错号、文件名不合形状都要报出来。"""

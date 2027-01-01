@@ -27,17 +27,24 @@ SOURCES = {
     "jav-title.js": ROOT / "frontend" / "src" / "core" / "jav-title.ts",
     "filter-scroll.js": ROOT / "frontend" / "src" / "application" / "filter-scroll.js",
     "search-morph.js": ROOT / "frontend" / "src" / "application" / "search-morph.js",
+    "i18n.js": ROOT / "frontend" / "src" / "i18n" / "index.ts",
 }
 NODE = shutil.which("node")
 
 # Node 那边的入口。模块按绝对 file:// URL 引入，所以驱动脚本放临时目录也能找到它们；
 # 用例从 argv 进来，期望值全留在 Python 这边，避免同一张表在两种语言里各写一份。
 # TS 源码靠 Node 自带的类型剥离直接跑；源码里不带扩展名的相对 import 按 Vite 的口径补 `.ts` 或 `/index.ts`。
+# 界面语言默认跟系统语言走（ADR-0156），Node 的 `navigator.language` 取自运行机器：期望值写的是源语言 zh-CN，
+# 所以在引入任何模块前把它固定住，和 vitest 的 `frontend/test/setup-language.ts` 同一个口径，不随 CI 或开发者的系统语言变。
 DRIVER = """
 import { existsSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { extname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+Object.defineProperty(globalThis.navigator, 'languages', { value: ['zh-CN', 'zh'], configurable: true });
+Object.defineProperty(globalThis.navigator, 'language', { value: 'zh-CN', configurable: true });
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -76,6 +83,10 @@ process.stdout.write(JSON.stringify(results));
 
 @unittest.skipUnless(NODE, "没装 Node，纯模块的行为验收跳过")
 class WebJsBehaviourTests(unittest.TestCase):
+    def test_the_driver_runs_in_the_source_language_on_any_machine(self):
+        # 期望值是 zh-CN 源文；英文系统的 CI 上界面语言一旦跟着系统走，这里先红，不必等到格式化用例逐条对不上。
+        self.assertJsResults([("i18n.js", "storedInterfaceLanguage", [], "zh-CN")])
+
     def test_mobile_filter_scroll_has_direction_hysteresis_and_visible_resets(self):
         down = dict(y=120, origin=100, direction=1, free=True)
         jitter = dict(y=117, origin=120, direction=-1, free=True)
@@ -233,15 +244,15 @@ class WebJsBehaviourTests(unittest.TestCase):
         ])
 
     def test_only_the_three_edition_badges_survive(self):
-        # 版本徽章是白名单：其它 edition_badges（画质、分卷之类）不进标题行。
+        # 版本徽章是白名单：其它 edition_badges（画质、分卷之类）不进标题行；徽章按版次 id 给，显示名随界面语言。
         self.assertJsResults([
             ("jav-title.js", "javTitleParts",
              [{"is_jav": True, "code": "ABC-123", "name": "ABC-123 标题",
-               "edition_badges": ["中字", "4K", "无码破解"]}],
-             {"code": "ABC-123", "title": "标题", "badges": ["中字", "无码破解"]}),
+               "edition_badges": ["chinese-subtitles", "4K", "uncensored-crack"]}],
+             {"code": "ABC-123", "title": "标题", "badges": ["chinese-subtitles", "uncensored-crack"]}),
             ("jav-title.js", "javDisplayName",
              [{"is_jav": True, "code": "ABC-123", "name": "ABC-123 标题",
-               "edition_badges": ["中字"]}],
+               "edition_badges": ["chinese-subtitles"]}],
              "ABC-123 中字 标题"),
             # 没标题就只剩番号，不留下尾随空格。
             ("jav-title.js", "javDisplayName",
@@ -260,24 +271,25 @@ class WebJsBehaviourTests(unittest.TestCase):
              [{"is_jav": True, "code": "ABC-123", "display_title": "<b>x</b>",
                "name": "ABC-123"}],
              '<span class="ui-javidentity"><strong class="ui-javcode">ABC-123</strong>'
-             '</span> <span class="ui-javtitle">&lt;b&gt;x&lt;/b&gt;</span>'),
+             '</span> <span class="ui-javtitle" lang="en">&lt;b&gt;x&lt;/b&gt;</span>'),
             ("jav-title.js", "javTitleHtml",
              [{"is_jav": True, "code": "ABC-123", "display_title": "",
-               "name": "ABC-123", "edition_badges": ["无码"]}],
+               "name": "ABC-123", "edition_badges": ["uncensored"]}],
              '<span class="ui-javidentity"><strong class="ui-javcode">ABC-123</strong>'
              '<small class="javedition uncensored">无码</small></span>'),
         ])
 
     # ── 标签显示名 ──────────────────────────────────────────────────────────
 
-    def test_tag_labels_only_rename_and_never_invent(self):
-        # 映射只做「显示名」，不做同义词归并：账本里的标签名是真相。查不到就原样
-        # 返回，绝不能顺手补一个机翻后缀（`深喉` 曾被显示成 `深喉咙`）。
+    def test_tag_labels_keep_the_current_server_names(self):
+        # 浏览、收藏与编辑使用服务端当前名称，大小写与词形由同一个身份提供。
         self.assertJsResults([
             # `足交` 是通行写法，不改成 `脚交`。
             ("tags.js", "tagLabel", ["足交"], "足交"),
             ("tags.js", "tagLabel", ["美腿"], "美腿"),
-            ("tags.js", "tagLabel", ["1080P"], "1080p"),
+            ("tags.js", "tagLabel", ["1080P"], "1080P"),
+            ("tags.js", "tagLabel", ["眼镜"], "眼镜"),
+            ("tags.js", "tagLabel", ["AI去码"], "AI去码"),
             ("tags.js", "tagLabel", ["OL制服"], "OL制服"),
             ("tags.js", "tagLabel", ["JK制服"], "JK制服"),
             ("tags.js", "tagLabel", ["秘书OL"], "秘书OL"),

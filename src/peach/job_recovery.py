@@ -7,6 +7,7 @@ import os
 from contextvars import ContextVar
 from pathlib import Path
 
+from . import interface_text
 from .fsutil import atomic_write_text
 from .update_tasks import admission, state_for, UpdateBusy, _mutex
 
@@ -17,8 +18,22 @@ current_job_id = ContextVar('peach_resuming_job_id', default=None)
 
 def _path(db: Path, key: str) -> Path:
     if not key or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in key):
-        raise ValueError("任务恢复标识无效")
+        raise ValueError("invalid job recovery key")
     return state_for(db).parent / "job-recovery" / (key + ".json")
+
+
+def _worker_alive(db: Path, data: dict) -> bool:
+    from .jobs import process_alive, process_matches
+    pid = data.get('pid')
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    run_id = data.get('run_id')
+    if isinstance(run_id, int):
+        from .task_runs import TaskRunStore
+        run = TaskRunStore(db).get(run_id)
+        if run is not None and (run.pid == pid or (run.pid == 0 and run.status == 'pending')):
+            return process_matches(pid, run.heartbeat_at or run.started_at)
+    return process_alive(pid)
 
 
 def read(db: Path, key: str) -> dict:
@@ -28,7 +43,14 @@ def read(db: Path, key: str) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
-        return {'status': 'blocked', 'error': '任务恢复记录无法读取，请重新发起任务。'}
+        return {'status': 'blocked', 'error': interface_text.text('server:errors.jobRecovery.unreadable'),
+                'error_code': 'errors.jobRecovery.unreadable'}
+
+
+def _stopped() -> dict:
+    """用户停止的那一轮写进任务行的原因（与 `processing_control` 的停止信号同一句）。"""
+    return {'error': interface_text.text('server:errors.processingControl.userStopped'),
+            'error_code': 'errors.processingControl.userStopped'}
 
 
 def save(db: Path, key: str, job_id: str, request: dict, *, run_id=None, waiting=False) -> None:
@@ -54,6 +76,9 @@ def finish(db: Path, key: str, job_id: str, status: str) -> None:
         data = read(db, key)
         if data.get("job_id") == job_id:
             data["status"] = status
+            if isinstance(data.get('checkpoint'), dict) and data['checkpoint']:
+                # 下次启动按进度快照恢复页面状态，快照的状态要与记录一起落到终态。
+                data['checkpoint']['status'] = status
             atomic_write_text(_path(db, key), json.dumps(data, ensure_ascii=False))
 
 
@@ -62,7 +87,7 @@ def cancel(db: Path, key: str) -> None:
         data = read(db, key)
         if data.get('run_id') is not None:
             from .task_runs import TaskRunStore
-            TaskRunStore(db).finish(data['run_id'], 'cancelled', error='用户停止任务')
+            TaskRunStore(db).finish(data['run_id'], 'cancelled', **_stopped())
         _path(db, key).unlink(missing_ok=True)
 
 
@@ -84,37 +109,68 @@ def request_pause(db: Path) -> None:
 
 
 def reconcile_paused(db: Path) -> None:
-    from .jobs import process_alive
     from .task_runs import TaskRunStore
     with _mutex(state_for(db)):
         for path in (state_for(db).parent / 'job-recovery').glob('*.json'):
             data = read(db, path.stem)
-            pid = data.get('pid')
             if (data.get('status') == 'active' and data.get('pause_requested')
-                    and isinstance(pid, int) and not process_alive(pid)):
+                    and not _worker_alive(db, data)):
                 if data.get('run_id') is not None:
                     TaskRunStore(db).suspend(data['run_id'])
                 waiting(db, path.stem, data['job_id'])
 
 
+def _maybe_active(db: Path, key: str) -> bool:
+    """无锁先看一眼：没有记录或记录已结束就不必取闸门锁。读不出来（替换瞬间的共享冲突）
+    不算结束，交给持锁的那次重读。"""
+    try:
+        data = json.loads(_path(db, key).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(data, dict) or data.get('status') == 'active'
+
+
+def library_action(db: Path, data: dict, command: str | None = None) -> str:
+    """同一轮馆藏任务的控制意图，兼容独立保存的旧暂停和取消标记。"""
+    from .processing_control import user_cancelled, user_paused
+    from .task_control import requested
+
+    if command is None:
+        command = requested(db, data.get('run_id'))
+    job_id = data.get('job_id')
+    if command == 'cancel' or user_cancelled(db, job_id):
+        return 'cancel'
+    if command == 'pause' or user_paused(db, job_id):
+        return 'pause'
+    return 'resume'
+
+
 def resume(db: Path, handlers: dict) -> list[str]:
     """领取与起跑在同一把锁内；失败保留参数但不循环重试。"""
-    from .jobs import process_alive
     resumed = []
     for key, handler in handlers.items():
+        if not _maybe_active(db, key):
+            continue
         try:
             with admission(db):
                 data = read(db, key)
                 pid = data.get("pid")
-                if key == 'library-processing':
-                    from .processing_control import user_paused
-                    if user_paused(db, data.get('job_id')):
-                        continue
                 if (data.get("status") != "active" or not isinstance(data.get("request"), dict)
-                        or (isinstance(pid, int) and pid != os.getpid() and process_alive(pid))):
+                        or _worker_alive(db, data)):
                     continue
                 # 当前进程自己的新任务不属于启动恢复。
-                if pid == os.getpid():
+                if pid == os.getpid() and not isinstance(data.get('run_id'), int):
+                    continue
+                action = library_action(db, data) if key == 'library-processing' else 'resume'
+                if action == 'pause':
+                    continue
+                if action == 'cancel':
+                    if data.get('run_id') is not None:
+                        from .task_runs import TaskRunStore
+                        TaskRunStore(db).finish(data['run_id'], 'cancelled', **_stopped())
+                    finish(db, key, data['job_id'], 'cancelled')
                     continue
                 try:
                     context = current_run.set(data.get('run_id'))
@@ -135,7 +191,7 @@ def resume(db: Path, handlers: dict) -> list[str]:
                         TaskRunStore(db).finish(data['run_id'], 'failed', error=str(exc))
                     data.update(status="blocked", error=str(exc))
                     atomic_write_text(_path(db, key), json.dumps(data, ensure_ascii=False))
-                    LOGGER.warning("任务 %s 未能恢复：%s", key, exc)
+                    LOGGER.warning("Task %s could not be resumed: %s", key, exc)
                 else:
                     resumed.append(key)
         except UpdateBusy:
@@ -172,7 +228,11 @@ def import_legacy_library(db: Path, previous: dict) -> None:
     if run_id is not None:
         store.suspend(run_id)
     request = {'stage': previous.get('requested_stage') or 'all'}
-    if previous.get('asset_ids'):
+    if previous.get('library_id'):
+        request['library_id'] = previous['library_id']
+    if previous.get('directory'):
+        request['directory'] = previous['directory']
+    elif previous.get('asset_ids'):
         request['asset_ids'] = previous['asset_ids']
     save(db, 'library-processing', previous.get('job_id') or 'library-processing',
          request, run_id=run_id, waiting=True)

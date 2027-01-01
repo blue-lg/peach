@@ -16,7 +16,7 @@ import { FollowFeedPage } from '../../src/react/follow-feed/follow-feed-page';
 import { FollowCard } from '../../src/react/follow-feed/follow-card';
 import { learnFollowDims } from '../../src/react/follow-feed/follow-marks';
 import { queryClient } from '../../src/react/query';
-import { click, mount, mountRoot, settle } from './render';
+import { chooseFilter, click, mount, mountRoot, pending, settle } from './render';
 
 /* 回写尺寸那一批由 `follow-marks.test.ts` 量；这里只看卡片在什么时候报。 */
 vi.mock(import('../../src/react/follow-feed/follow-marks'), async (importOriginal) => ({
@@ -27,7 +27,7 @@ afterEach(() => { queryClient.clear() });
 notifyManager.setScheduler((notify) => notify());
 
 const VIEW: FollowView = {
-  status: '', media: 'videos', author: '', provider: '', work: '', tags: [], durMin: 0, durMax: 0, sort: 'new', dir: 'desc', seed: 7,
+  status: '', media: 'videos', author: '', provider: '', work: '', tags: [], durMin: 0, durMax: 0, q: '', sort: 'new', dir: 'desc', seed: 7,
 };
 const view = (patch: Partial<FollowView> = {}): FollowView => ({ ...VIEW, ...patch });
 
@@ -40,6 +40,21 @@ const group = (primary: FollowItem, extra: Partial<FollowGroup> = {}): FollowGro
   ({ primary, variants: [], duplicates: [], stack: null, ...extra });
 const source = (id: number, author: string, extra: Partial<FollowSource> = {}): FollowSource => ({
   id, provider: 'kemono', provider_label: 'Kemono', author_key: `name:${author}`, last_status: 'ok', ...extra,
+});
+
+it('关注作品右键显示状态对应操作，打开菜单不打开详情', async () => {
+  const openDetail = vi.fn();
+  const onStatus = vi.fn();
+  const host = await mount(<FollowCard group={group(item(21, { status: 'ignored' }))} authorSources={[]} media="videos"
+    context={{ sources: [], aliases: [], credentials: new Set<string>() }} selected={false} selectMode={false} busy="" failure=""
+    actions={{ openDetail, openAuthor: vi.fn(), canFlip: () => false }} onStatus={onStatus} onSave={vi.fn()} />);
+  await act(async () => { host.querySelector('[data-follow-item]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })) });
+  const menu = document.querySelector('[role="menu"]')!;
+  expect(menu.textContent).toContain('保存到数据库');
+  expect(menu.textContent).toContain('恢复未看');
+  expect(openDetail).not.toHaveBeenCalled();
+  const ignored = [...menu.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === '忽略');
+  expect(ignored?.getAttribute('aria-disabled')).toBe('true');
 });
 
 it('失败封面随数据刷新重试，可用图片保持同一节点', async () => {
@@ -78,6 +93,13 @@ describe('请求地址', () => {
     expect(params({ durMin: 600, durMax: 1800 })).toMatchObject({ dur_min: '600', dur_max: '1800' });
     expect(params({ durMin: 600 })).not.toHaveProperty('dur_max');
     expect(params({ durMax: 1800 })).not.toHaveProperty('dur_min');
+  });
+
+  it('查找词交给服务端，空词不写', () => {
+    const params = (patch: Partial<FollowView>) =>
+      Object.fromEntries(new URL(followPageUrl(view(patch), 0), 'http://peach.test').searchParams);
+    expect(params({ q: '泳装 4k' })).toMatchObject({ q: '泳装 4k' });
+    expect(params({ q: '' })).not.toHaveProperty('q');
   });
 });
 
@@ -196,7 +218,7 @@ describe('底栏与排序', () => {
   it('组合条按维度撤条件，同一个字符串在两个维度里各算各的', () => {
     const current = view({ author: 'loop', tags: ['loop', 'solo'] });
     const rows = followConditions(current, { authors: new Map([['loop', 'Loop 本人']]), providers: new Map(), works: new Map() });
-    expect(rows.map((row) => `${row.kind}:${row.label}`)).toEqual(['创作者:Loop 本人', '标签:loop', '标签:solo']);
+    expect(rows.map((row) => `${row.kind}:${row.label}`)).toEqual(['creator:Loop 本人', 'tag:loop', 'tag:solo']);
     expect(dropCondition(current, rows[1]!)).toEqual({ ...current, tags: ['solo'] });
     expect(dropCondition(current, rows[0]!)).toEqual({ ...current, author: '' });
   });
@@ -235,7 +257,7 @@ function helpers(): FollowFeedHelpers {
 
 function actions(): FollowFeedActions {
   return {
-    route: vi.fn(), shuffle: vi.fn(), loaded: vi.fn(), openDetail: vi.fn(), openAuthor: vi.fn(), openManage: vi.fn(), toggleSelection: vi.fn(),
+    route: vi.fn(), shuffle: vi.fn(), loaded: vi.fn(), openDetail: vi.fn(), openAuthor: vi.fn(), toggleSelection: vi.fn(),
     setImagesOnly: vi.fn(), setPhotoLayout: vi.fn(), canFlip: () => false, toast: vi.fn(), failure: vi.fn(), checkReport: vi.fn(),
   };
 }
@@ -319,13 +341,13 @@ describe('页面', () => {
     const route = given.actions.route as ReturnType<typeof vi.fn>;
     await click(host.querySelector('button[data-follow-author="name:mira"]'));
     expect(route).toHaveBeenLastCalledWith({ ...given.view, author: 'name:mira' });
-    await click(host.querySelector('button[data-follow-tag="3d"]'));
+    await click(host.querySelector('button[data-filter-tag="3d"]'));
     expect(route).toHaveBeenLastCalledWith({ ...given.view, tags: ['loop', '3d'] });
-    await click(host.querySelector('button[data-follow-tag="loop"]'));
+    await click(host.querySelector('button[data-filter-tag="loop"]'));
     expect(route).toHaveBeenLastCalledWith({ ...given.view, tags: [] });
     await click(host.querySelector('[data-follow-filter="saved"]'));
     expect(route).toHaveBeenLastCalledWith({ ...given.view, status: 'saved' });
-    await click(host.querySelector('[data-follow-sort="new"]'));
+    await chooseFilter(host.querySelector('[data-follow-sort="new"]'), 'asc');
     expect(route).toHaveBeenLastCalledWith({ ...given.view, dir: 'asc' });
     await click(host.querySelector('[data-media-view="images"]'));
     expect(route).toHaveBeenLastCalledWith({ ...given.view, media: 'images' });
@@ -358,9 +380,10 @@ describe('页面', () => {
     const given = props();
     const host = await open(given);
     expect(host.querySelector('[data-follow-title]')?.textContent).toBe('关注');
-    await click(host.querySelector('[data-follow-manage]'));
-    expect(given.actions.openManage).toHaveBeenCalled();
-    expect(host.querySelector('[data-media-error] [data-note-action]')?.textContent).toBe('重试');
+    const manage = host.querySelector('[data-follow-manage]');
+    expect(manage?.tagName).toBe('A');
+    expect(manage?.getAttribute('href')).toBe('/subscriptions');
+    expect(host.querySelector('[data-media-error] [data-note-action]')?.textContent).toBe('立即重试');
   });
 
   it('有来源、一条更新都还没有：没设筛选时说还没有更新，设了筛选才叫人换筛选', async () => {
@@ -370,8 +393,13 @@ describe('页面', () => {
     expect(bare.querySelector('[data-follow-empty]')?.textContent).not.toContain('筛选');
     queryClient.clear();
     serve(feed([]));
-    const filtered = await open(props({ view: view({ status: 'saved' }), revision: 2 }));
-    expect(filtered.querySelector('[data-follow-empty]')?.textContent).toContain('切换状态或来源筛选后再试');
+    const given = props({ view: view({ status: 'saved' }), revision: 2 });
+    const filtered = await open(given);
+    const empty = filtered.querySelector('[data-follow-empty]');
+    expect(empty?.querySelector('h3')?.textContent).toBe('当前筛选下没有更新');
+    expect(empty?.querySelector('button')?.textContent).toBe('清除筛选');
+    await click(empty?.querySelector('button') ?? null);
+    expect(given.actions.route).toHaveBeenLastCalledWith(view());
   });
 
   it('全部创作者可从同一横滚行访问', async () => {
@@ -381,7 +409,7 @@ describe('页面', () => {
     const host = await open(props());
     expect(authorOrder(host)).toHaveLength(many.length);
     expect(authorOrder(host)).toContain('name:a29');
-    expect(host.querySelector('input[type="search"]')).toBeNull();
+    expect(host.querySelector('[data-follow-authors-bar] input[type="search"]')).toBeNull();
   });
 
   it(`摆满 ${FOLLOW_AUTO_LOAD_LIMIT} 组以后「加载更多」要点一下才接下一页`, async () => {
@@ -423,6 +451,29 @@ describe('页面', () => {
     await act(async () => { await toast.mock.calls[0]![1].undo() });
     const undo = fetcher.mock.calls.filter(([url]) => url === '/api/follow/status').at(-1);
     expect(JSON.parse(String(undo?.[1]?.body))).toEqual({ item: 1, to: 'new' });
+  });
+
+  it('同一条目的等待态只提交一次，其他条目仍可操作', async () => {
+    const reply = pending<void>();
+    const server = serve(feed([group(item(1)), group(item(2))]));
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/follow/status' && JSON.parse(String(init?.body)).item === 1) await reply.answer;
+      return server(url, init);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const host = await open(props());
+    const first = host.querySelector<HTMLButtonElement>('[data-follow-status="1"][data-to="seen"]')!;
+    first.focus();
+    await click(first);
+    expect(first.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(first);
+    await click(first);
+    await click(host.querySelector('[data-follow-status="1"][data-to="ignored"]'));
+    await click(host.querySelector('[data-follow-status="2"][data-to="seen"]'));
+    expect(fetcher.mock.calls.filter(([url]) => url === '/api/follow/status').map(([, init]) => JSON.parse(String(init?.body)).item))
+      .toEqual([1, 2]);
+    await reply.release(undefined);
+    await settle();
   });
 
   it('保存到数据库不给撤销；只读端写入回 409 时原因留在卡上', async () => {

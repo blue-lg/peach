@@ -1,5 +1,5 @@
 {
-  "version": "9.0.2",
+  "version": "9.1",
   "license": "GPL-3.0-or-later",
   "sources": [
     {
@@ -11,10 +11,10 @@
     },
     {
       "name": "ffmpeg",
-      "revision": "n9.0.2",
-      "url": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
-      "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
-      "archive": "ffmpeg-9.0.2.tar.xz"
+      "revision": "n9.1",
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+      "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+      "archive": "ffmpeg-9.1.tar.xz"
     },
     {
       "name": "x264",
@@ -29,6 +29,20 @@
       "url": "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n13.1.15.0.tar.gz",
       "sha256": "2255bc74d038b95aa4be30f5f66322c2176acbdb90ada1851db6993536fbeaf7",
       "archive": "nv-codec-headers-n13.1.15.0.tar.gz"
+    },
+    {
+      "name": "amf-headers",
+      "revision": "v1.5.3",
+      "url": "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz",
+      "sha256": "0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be",
+      "archive": "AMF-headers-v1.5.3.tar.gz"
+    },
+    {
+      "name": "libvpl",
+      "revision": "v2.17.0",
+      "url": "https://github.com/intel/libvpl/archive/refs/tags/v2.17.0.tar.gz",
+      "sha256": "4de3e2faf1e8307fb282e4a43f443191810f6a6b0a484fffa7995ba1c814c6ec",
+      "archive": "libvpl-v2.17.0.tar.gz"
     }
   ]
 }

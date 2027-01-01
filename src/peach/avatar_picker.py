@@ -20,13 +20,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import threading
+import time
 import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import gfriends, images, jav_poster_crop
+from . import gfriends, images, interface_text, jav_poster_crop
 from .avatar_cover_face import WHOLE_COVER_PROVIDERS, face_square
 from .avatar_face import read_sidecar
 from .catalog_rules import normalise_code_key
@@ -34,11 +37,13 @@ from .entities import is_short_single_name
 from .entity_classification import work_portrait_predicate
 from .western_artwork import artwork_cast_size, artwork_key
 from .kanji import fold_glyphs
+from .social_links import is_lit_share_image
 from .avatar_provider import (
-    AvatarCandidateCache, InspectedAvatar, POLICY_VERSION, inspect_avatar,
+    AvatarCandidateCache, AvatarImageError, InspectedAvatar, POLICY_VERSION, inspect_avatar, prepare_avatar,
     install_entity_avatar, provenance_now,
 )
 from .http import HttpRequest, HttpTransport, public_https_url, resolves_publicly
+from .user_messages import UserFacingError
 
 #: 一次最多给页面列这么多张。同名候选最多的人有十几张，再多就不是选图而是翻图册了。
 MAX_CHOICES = 40
@@ -52,25 +57,28 @@ MAX_IMAGE_BYTES = 16 * 1024 * 1024
 FETCH_TIMEOUT = 30
 #: 证据里的 `provider` 是采集路线的代号，摆到格子底下要换成来源本身的名字：
 #: `jae:actress.html#joyu117` 这种串回答的是「批处理怎么再找到它」，不是「这张图哪来的」。
-#: 表里没有的按代号原样显示——新来源接进来时先露一个代号，好过盖成一个含混的
-#: 「其他」：看到代号的人才知道该来这里补一行。
+#: 值是来源名的 code（`labels.avatarPicker.source.<id>`，ADR-0159）；品牌名本身不译，在 `BRAND_SOURCES`。
+#: 两张表里都没有的显示「来源未记录」。
 SOURCE_NAMES = {
-    "gfriends": "图库",
-    "jae": "展会名录",
-    "social-web": "社交主页",
-    "follow-content": "在线作品",
-    "cover": "作品封面",
-    "cover-fallback": "作品封面",
-    "cover-face": "封面人脸",
-    "babepedia": "Babepedia",
-    "kmib": "官网",
-    "picker": "自己挑的",
-    "history": "取过的图",
-    "asset": "作品画面",
-    "code-cover": "番号封面",
-    "url": "地址",
-    "upload": "本机",
+    "gfriends": "labels.avatarPicker.source.gallery",
+    "jae": "labels.avatarPicker.source.expoDirectory",
+    "social-web": "labels.avatarPicker.source.socialProfile",
+    "follow-content": "labels.avatarPicker.source.onlineVideo",
+    "cover": "labels.avatarPicker.source.videoCover",
+    "cover-fallback": "labels.avatarPicker.source.videoCover",
+    "cover-face": "labels.avatarPicker.source.coverFace",
+    "kmib": "labels.avatarPicker.source.officialSite",
+    "picker": "labels.avatarPicker.source.picked",
+    "history": "labels.avatarPicker.source.fetched",
+    "asset": "labels.avatarPicker.source.videoStill",
+    "code-cover": "labels.avatarPicker.source.codeCover",
+    "url": "labels.avatarPicker.source.address",
+    "upload": "labels.avatarPicker.source.thisDevice",
 }
+BRAND_SOURCES = {"babepedia": "Babepedia"}
+#: 证据没说清来源时的来源名；品牌名与账号名（`X @…`、`lit.link @…`）原样填进 `NAMED_SOURCE`。
+UNKNOWN_SOURCE = "labels.avatarPicker.sourceUnknown"
+NAMED_SOURCE = "labels.avatarPicker.named"
 #: 按番号取来的封面放在这个来源目录里。它不属于任何人，所以只存对象、不写证据：
 #: 证据按 `performer-<id>-*` 存，写了就会冒充成某个人「取过的图」。
 CODE_COVER_CACHE = "code-cover"
@@ -82,12 +90,105 @@ SHEET_CELLS = 9
 #: 手填地址取来的图放在这个来源目录里，按地址存。框选、确认都从这里读，不再出网；
 #: 装上去时来源记录的 `provider` 也是它，整张装的那一份和取来的落在同一条记录上。
 ADDRESS_CACHE = "url"
-#: 发布账号没有本人身份依据时，作品画面格子上的说明。
-STAND_IN_NOTE = "代表作画面，非本人"
+#: 发布账号没有本人身份依据时，作品画面格子上的说明；有片名时接在说明后面。
+STAND_IN_NOTE = "labels.avatarPicker.standIn"
+STAND_IN_NOTE_WITH_TITLE = "labels.avatarPicker.standInWithTitle"
 
 
-class PickerError(RuntimeError):
-    """这一次换不成，原因可以直接给用户看。"""
+#: 图库索引取失败后，隔这么久才再试。头像框一天能开几十次，离线时每开一次就出网
+#: 一回只会白等超时；失败只记一行日志，不进任务中心——下次过期照样会再排。
+INDEX_RETRY_SECONDS = 15 * 60
+
+LOGGER = logging.getLogger(__name__)
+
+
+class PickerError(UserFacingError, RuntimeError):
+    """这一次换不成，原因可以直接给用户看：写成 code 与参数，换头像端点用 `error_fields` 带给页面。"""
+
+
+class IndexRefresher:
+    """图库索引缺失或过期时，在后台补一份。
+
+    `request` 只排一轮、立刻返回，页面照旧读本地缓存（`gfriends.load_index`）；
+    页面按刷新状态读取新候选。同一时刻最多一轮在跑。`transport` 每轮新建、
+    用完关掉：一天取一次，用不着常驻连接池。
+    """
+
+    def __init__(self, cache_dir: Path, transport: Callable[[], HttpTransport]):
+        self.cache_dir = Path(cache_dir)
+        self._transport = transport
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._failed_at: float | None = None
+        self._fetch_lock = threading.Lock()
+        self.error = ""
+
+    @property
+    def refreshing(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def ensure(self) -> bool:
+        """自动任务等待索引就绪；与页面共用单次下载和失败退避。"""
+        with self._fetch_lock:
+            if not gfriends.index_stale(self.cache_dir):
+                return True
+            with self._lock:
+                if (self._failed_at is not None
+                        and time.monotonic() - self._failed_at < INDEX_RETRY_SECONDS):
+                    return False
+            return self.refresh()
+
+    def request(self) -> bool:
+        """需要的话在后台排一轮，返回是否排上了。"""
+        with self._lock:
+            if not gfriends.index_stale(self.cache_dir):
+                return False
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            if (self._failed_at is not None
+                    and time.monotonic() - self._failed_at < INDEX_RETRY_SECONDS):
+                return False
+            self._thread = threading.Thread(target=self.ensure, daemon=True,
+                                            name="PeachGfriendsIndex")
+            self._thread.start()
+            return True
+
+    def refresh(self) -> bool:
+        """在当前线程里取一次。失败不抛，旧缓存原样留着。"""
+        try:
+            transport = self._transport()
+            try:
+                gfriends.fetch_index(transport, self.cache_dir)
+            finally:
+                close = getattr(transport, "close", None)
+                if close is not None:
+                    close()
+        except Exception as error:
+            LOGGER.warning("Gallery index unavailable: %s", error)
+            with self._lock:
+                self._failed_at = time.monotonic()
+                self.error = str(error)
+            return False
+        with self._lock:
+            self._failed_at = None
+            self.error = ""
+        return True
+
+
+_INDEX_LOCK = threading.Lock()
+
+
+def index_refresher(contract) -> IndexRefresher:
+    """应用的自动头像任务与换头像接口共用同一份索引状态。"""
+    with _INDEX_LOCK:
+        refresher = getattr(contract, "gfriends_index", None)
+        if refresher is None:
+            from .scraping_access import SourceTransport
+            refresher = IndexRefresher(
+                contract.candidate_root / "provider-cache" / "performer-avatars" / GFRIENDS_CACHE,
+                lambda: SourceTransport(contract.follow_secrets_root))
+            contract.gfriends_index = refresher
+        return refresher
 
 
 @dataclass(frozen=True)
@@ -117,6 +218,16 @@ class Choice:
     #: 预览地址带上它才不会显示旧图，交框时回递它，服务端才认得出框是在哪一张上画的。
     #: 图库与历史按内容寻址，九宫格从视频抽帧，都不会原地变，是空串。
     version: str = ""
+    user_cropped: bool = False
+    #: `label` 的来源名部分的 code 与参数（ADR-0159），页面按它取译文，再按 `user_cropped` 与 `cover_code`
+    #: 接上「已裁剪」与番号；空串表示 `label` 本身是内容（图库分类、番号、片名），原样显示。
+    label_code: str = ""
+    label_params: tuple[tuple[str, object], ...] = ()
+    #: 整张作品封面那一格的番号，`label` 末尾那一段。
+    cover_code: str = ""
+    #: `detail` 的 code 与参数；空串表示 `detail` 是内容（文件名、地址、片名）。
+    detail_code: str = ""
+    detail_params: tuple[tuple[str, object], ...] = ()
 
     def as_dict(self) -> dict:
         focus = (dict(zip(("x0", "y0", "x1", "y1"), self.focus))
@@ -126,7 +237,10 @@ class Choice:
                 "detail": self.detail, "found_by": self.found_by,
                 "current": self.current, "crop": self.crop,
                 "bases": list(self.bases), "focus": focus, "cast": self.cast,
-                "version": self.version}
+                "version": self.version, "user_cropped": self.user_cropped,
+                "label_code": self.label_code, "label_params": dict(self.label_params),
+                "cover_code": self.cover_code,
+                "detail_code": self.detail_code, "detail_params": dict(self.detail_params)}
 
 
 def cover_version(cover: Path | None) -> str:
@@ -142,7 +256,7 @@ def cover_version(cover: Path | None) -> str:
 def _check_version(cover: Path | None, version: str | None) -> None:
     """框是在 `version` 那一张封面上画的；封面此后被换过，同一组坐标就落在别的地方。"""
     if version is not None and cover_version(cover) != version:
-        raise PickerError("这张封面刚换过，返回备选图片重新框一次")
+        raise PickerError("errors.avatarPicker.coverChanged")
 
 
 def name_chain(connection: sqlite3.Connection, entity_id: int) -> list[str]:
@@ -212,9 +326,103 @@ def _focus_face(face: dict | None, cast: int) -> dict | None:
     return face if cast <= 1 else None
 
 
+def merged_entity_ids(connection: sqlite3.Connection, entity_id: int) -> tuple[int, ...]:
+    """合并进这个人的旧条目（`entity_redirect`）。合并时墓碑一并改指，链不会断在半路。"""
+    return tuple(int(row[0]) for row in connection.execute(
+        "SELECT old_id FROM entity_redirect WHERE target_id=? ORDER BY old_id", (int(entity_id),)))
+
+
+def _history_records(providers_root: Path, entity_id: int,
+                     merged: tuple[int, ...] = ()) -> dict[str, list[dict]]:
+    """按当前实体与完整内容哈希收齐来源证据。
+
+    `merged` 是合并进来的旧条目（`merged_entity_ids`，#565）：它们装过、取过的图也是这个人的，
+    列成可选候选；保留人物现在装着的那张不动，旧条目的证据文件也原样留着。
+    """
+    records: dict[str, list[dict]] = {}
+    owners = {int(entity_id), *(int(old) for old in merged)}
+    paths = sorted(path for owner in sorted(owners)
+                   for path in providers_root.glob(f"*/evidence/performer-{owner}-*.json"))
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if record.get("entity_id") not in owners:
+            continue
+        if (record.get("provider") == "social-web"
+                and is_lit_share_image(str(record.get("upstream_url") or ""))):
+            continue
+        digest = str(record.get("sha256") or "")
+        if digest:
+            records.setdefault(digest, []).append(record)
+    return records
+
+
+def _history_source_label(record: dict) -> tuple[str, dict]:
+    """来源名的 code 与参数。标签只使用证据明确给出的站点、账号或图库分类。"""
+    provider = str(record.get("provider") or "")
+    external_id = str(record.get("external_id") or "")
+    url = str(record.get("upstream_url") or "")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if provider == "social-web":
+        if host == "pbs.twimg.com":
+            return NAMED_SOURCE, {"name": f"X @{external_id[2:]}" if external_id.startswith("x:") else "X"}
+        page = urllib.parse.urlsplit(external_id)
+        if page.hostname == "lit.link" and page.path.strip("/"):
+            return NAMED_SOURCE, {"name": f"lit.link @{page.path.strip('/')}"}
+        if host in ("prd.storage.lit.link", "prd.resource-api.lit.link"):
+            return NAMED_SOURCE, {"name": "lit.link"}
+        return UNKNOWN_SOURCE, {}
+    if provider == "gfriends":
+        category, _, _ = external_id.partition("/")
+        if category:
+            return "labels.avatarPicker.galleryCategory", {"category": gfriends.category_label(category)}
+        return SOURCE_NAMES["gfriends"], {}
+    if provider in ("history", "picker", ""):
+        return UNKNOWN_SOURCE, {}
+    if provider == "url":
+        return ("labels.avatarPicker.imageAddress", {"host": host}) if host else (UNKNOWN_SOURCE, {})
+    if provider in BRAND_SOURCES:
+        return NAMED_SOURCE, {"name": BRAND_SOURCES[provider]}
+    return SOURCE_NAMES.get(provider, UNKNOWN_SOURCE), {}
+
+
+def _history_source(records: dict[str, list[dict]], digest: str) -> dict:
+    """旧裁片的短哈希只有在当前实体内唯一指向原图时才继承来源。"""
+    visited: set[str] = set()
+    record: dict = {}
+    while digest in records and digest not in visited:
+        visited.add(digest)
+        record = min(records[digest], key=lambda row: (
+            _history_source_label(row)[0] == UNKNOWN_SOURCE,
+            row.get("provider") in ("history", "picker")))
+        if record.get("provider") != "history":
+            return record
+        original = str(record.get("external_id") or "")
+        if len(original) not in (12, 64) or any(c not in "0123456789abcdef" for c in original):
+            return record
+        matches = [key for key in records if key.startswith(original) and key not in visited]
+        if len(matches) != 1:
+            return record
+        digest = matches[0]
+    return record
+
+
+def _same_picture(path: Path | None, digest: str) -> bool:
+    """本机这个文件还是不是那张图（内容哈希相同）。读不到算不是。"""
+    if path is None:
+        return False
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest
+    except OSError:
+        return False
+
+
 def _history(providers_root: Path, entity_id: int, current: str,
              cover_root: Path | None = None,
-             casts: dict[str, int] | None = None) -> list[Choice]:
+             casts: dict[str, int] | None = None,
+             merged: tuple[int, ...] = ()) -> list[Choice]:
     """这个人取过的图。证据文件按 `performer-<id>-<sha>.json` 存，天然是一份历史。
 
     这里给的是「换回去不用重下」的那一批：装过又被顶掉的、批处理下过但没装的，
@@ -228,40 +436,43 @@ def _history(providers_root: Path, entity_id: int, current: str,
     整张装进圆框只剩一块背景。它们同样先框再装，按证据里的番号在封面边车上取景。
     """
     out: list[Choice] = []
-    seen: set[str] = set()
-    for path in sorted(providers_root.glob(
-            f"*/evidence/performer-{int(entity_id)}-*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        digest = str(record.get("sha256") or "")
-        # 同一张图可能在几个来源目录里各留了一份证据——摆出来是两个一模一样的格子。
-        if not digest or digest in seen:
-            continue
-        seen.add(digest)
+    records = _history_records(providers_root, entity_id, merged)
+    for digest, evidence in records.items():
         body = _object_bytes(providers_root, digest)
         if body is None or images.is_flat(body):
             continue
-        provider = str(record.get("provider") or "")
-        label = SOURCE_NAMES.get(provider, provider or "取过的图")
+        record = evidence[0]
+        source = _history_source(records, digest)
+        provider = str(source.get("provider") or "")
+        label_code, label_params = _history_source_label(source)
+        label = interface_text.text(f"server:{label_code}", label_params)
+        cropped = any(row.get("source_kind") == "user_cropped" for row in evidence)
+        if cropped:
+            label = interface_text.text("server:labels.avatarPicker.cropped", {"label": label})
         width, height = int(record.get("width") or 0), int(record.get("height") or 0)
-        whole = provider in WHOLE_COVER_PROVIDERS
-        focus, cast = None, 0
+        whole = provider in WHOLE_COVER_PROVIDERS and not cropped
+        focus, cast, key = None, 0, ""
         if whole:
-            key = normalise_code_key(record.get("external_id"))
+            key = normalise_code_key(source.get("external_id"))
             label = f"{label} {key}".strip()
             cast = (casts or {}).get(key, 0)
             cover = Path(cover_root) / f"{key}.jpg" if cover_root is not None and key else None
+            if not _same_picture(cover, digest):
+                # 封面后来换过：本机边车里的脸框与正封框量的是新图，套到这张旧图上会裁偏（#565）。
+                # 不用它们，按这张图自己的版式重新落框，交人在弹层里确认。
+                cover = None
             if width and height:
                 focus = cover_focus(key, cover,
                                     _focus_face(read_sidecar(cover) if cover else None, cast),
                                     width, height)
+        source_url = str(source.get("upstream_url") or "")
         out.append(Choice(
             ref=f"sha256:{digest}", source="history", label=label,
+            label_code=label_code, label_params=tuple(label_params.items()), cover_code=key,
             width=width, height=height,
-            detail=str(record.get("upstream_url") or ""),
-            current=digest == current, crop=whole, focus=focus, cast=cast))
+            detail=source_url if source_url.startswith(("https://", "http://")) else "",
+            current=digest == current, crop=whole, focus=focus, cast=cast,
+            user_cropped=cropped))
     return out
 
 
@@ -320,11 +531,18 @@ def asset_artwork(connection: sqlite3.Connection, cover_root: Path,
             "SELECT count(DISTINCT entity_id) FROM asset_entity WHERE asset_id=? AND role='performer'",
             (int(asset_id),)).fetchone()[0]
         cast = artwork_cast_size(cover, cast)
+        title = str(title or "")
+        label_code = "" if code or title else "labels.avatarPicker.assetFallback"
+        label_params = (("id", int(asset_id)),) if label_code else ()
+        detail_code = (STAND_IN_NOTE_WITH_TITLE if title else STAND_IN_NOTE) if stand_in else ""
+        detail_params = (("title", title),) if detail_code and title else ()
         found.append((width * height, order, Choice(
             ref=bases[0], source="asset",
-            label=str(code or title or f"作品 {asset_id}"),
+            label=str(code or title or interface_text.text(f"server:{label_code}", dict(label_params))),
+            label_code=label_code, label_params=label_params,
             width=width, height=height,
-            detail=" · ".join(filter(None, (STAND_IN_NOTE if stand_in else "", str(title or "")))),
+            detail=interface_text.text(f"server:{detail_code}", dict(detail_params)) if detail_code else title,
+            detail_code=detail_code, detail_params=detail_params,
             crop=True, bases=tuple(bases),
             focus=cover_focus(key, cover, _focus_face(read_sidecar(cover), cast), width, height)
             if size else None, cast=cast, version=cover_version(cover) if size else "")))
@@ -383,7 +601,7 @@ def code_cover(code: str, cover_root: Path | None, providers_root: Path,
     """
     key = normalise_code_key(code)
     if not key:
-        raise PickerError("认不出这个番号")
+        raise PickerError("errors.avatarPicker.codeUnrecognized")
     body, cover = _code_cover_bytes(key, cover_root, providers_root)
     if body is None:
         body = fetch(key)
@@ -391,7 +609,7 @@ def code_cover(code: str, cover_root: Path | None, providers_root: Path,
             _code_cover_url(key), body, accept_image(body))
     size = images.measure_image_size(body)
     if size is None:
-        raise PickerError("这个番号的封面不是一张能识别的图片")
+        raise PickerError("errors.avatarPicker.codeCoverUnrecognized")
     face = read_sidecar(cover) if cover is not None else None
     if face_square(face, *size) is None:
         face = probe(body)
@@ -409,11 +627,11 @@ def framed(ref: str, body: bytes, probe: Callable[[bytes], dict | None], *,
     默认框和批处理从封面截头像是同一块（`face_square`）；检不出脸时 `focus` 是 None，
     页面居中落框。`crop` 保持 False：这几路的图整张装也成立，框选是可选的那一步。
     """
-    accept_image(body)
+    body = prepare_image(body)
     body = images.upright(body)
     size = images.measure_image_size(body)
     if size is None:
-        raise PickerError("这不是一张能识别的图片")
+        raise PickerError("api.media.unrecognizedImage")
     return Choice(ref=ref, source=source, label=label, width=size[0], height=size[1],
                   bases=(ref,) if ref else (), focus=face_square(probe(body), *size))
 
@@ -425,19 +643,31 @@ def typed_address(url: str, providers_root: Path, fetch: Callable[[str], bytes],
     地址必须已经过 `allowed_source`。取到的字节按地址存：框选时页面看的预览、探针检的
     脸和确认时切的都是这一份，不会因为两次取图之间站点换了图而对不上。
     """
-    body = fetch(url)
+    try:
+        body = prepare_image(fetch(url))
+    except PickerError as error:
+        raise PickerError("errors.avatarPicker.addressUnusable", {"reason": error.message}) from error
     AvatarCandidateCache(providers_root / ADDRESS_CACHE).store(url, body, accept_image(body))
     host = urllib.parse.urlsplit(url).hostname or url
     return framed(f"url:{url}", body, probe, source="url", label=host)
 
 
+def uploaded(body: bytes, providers_root: Path, probe: Callable[[bytes], dict | None], *, label: str) -> Choice:
+    """本机图片转换后留作预览候选；安装头像由用户确认触发。"""
+    body = prepare_image(body)
+    inspected = accept_image(body)
+    AvatarCandidateCache(providers_root / "upload").store(f"peach:upload/{inspected.sha256}", body, inspected)
+    return framed(f"sha256:{inspected.sha256}", body, probe, source="upload", label=label)
+
+
 def choices(connection: sqlite3.Connection, providers_root: Path,
             avatar_root: Path, kind: str, entity_id: int,
-            cover_root: Path | None = None, *, deduplicate: bool = True) -> dict:
+            cover_root: Path | None = None, *, deduplicate: bool = True,
+            online: list[Choice] | None = None) -> dict:
     """页面要展示的一切：图库同名候选、取过的历史、当前装着的是哪一张。
 
-    索引只读本地缓存。联网补索引是批处理的事——为一次点击同步拉 6 MB，页面会卡在
-    那里，而卡住的理由用户完全看不见。
+    索引只读本地缓存，过期了由 `IndexRefresher` 在后台补——为一次点击同步拉 6 MB，
+    页面会卡在那里，而卡住的理由用户完全看不见。
     """
     index_dir = providers_root / GFRIENDS_CACHE
     names = name_chain(connection, entity_id)
@@ -466,7 +696,7 @@ def choices(connection: sqlite3.Connection, providers_root: Path,
             width=int(shot.get("width") or 0), height=int(shot.get("height") or 0),
             current=bool(digest) and digest == current))
     for choice in _history(providers_root, entity_id, current, cover_root,
-                           cast_sizes(connection, entity_id)):
+                           cast_sizes(connection, entity_id), merged_entity_ids(connection, entity_id)):
         if choice.ref.split(":", 1)[1] not in taken:
             items.append(choice)
     # 在用的那张排第一。它是这一屏唯一的参照物——别的候选好不好，是跟它比出来的；
@@ -477,6 +707,7 @@ def choices(connection: sqlite3.Connection, providers_root: Path,
     listed = items[:MAX_CHOICES]
     if cover_root is not None:
         listed += asset_artwork(connection, cover_root, entity_id)
+    listed += online or []
     if deduplicate:
         listed = _distinct_choices(listed, providers_root, cover_root)
     age = gfriends.index_age(index_dir)
@@ -485,7 +716,7 @@ def choices(connection: sqlite3.Connection, providers_root: Path,
         "names": names, "matched_names": list(match.names),
         "choices": [choice.as_dict() for choice in listed],
         "index_age_hours": round(age / 3600, 1) if age is not None else None,
-        "index_stale": age is None or age > gfriends.INDEX_MAX_AGE_SECONDS,
+        "index_stale": gfriends.index_stale(index_dir),
     }
 
 
@@ -497,14 +728,14 @@ def _distinct_choices(items: list[Choice], providers_root: Path,
     图库的整图框选会重编 JPEG，所以它与来源原图的字节哈希可以不同。
     """
     groups: list[tuple[Choice, set[str]]] = []
-    rank = {"asset": 0, "gfriends": 1, "history": 2}
+    rank = {"asset": 0, "gfriends": 1, "social": 2, "history": 3}
     for choice in items:
         body = None
         if choice.source == "gfriends":
             category, _, filename = choice.ref.partition(":")[2].partition("/")
             body = AvatarCandidateCache(providers_root / GFRIENDS_CACHE).lookup(
                 gfriends.image_url(category, filename))
-        elif choice.source == "history":
+        elif choice.ref.startswith("sha256:"):
             body = _object_bytes(providers_root, choice.ref.partition(":")[2])
         elif choice.source == "asset" and cover_root is not None and choice.ref.endswith(":cover"):
             # 作品组已核对归属；文件名取列表中真实番号，不从客户端 ref 推断路径。
@@ -564,7 +795,7 @@ def _cached_object(providers_root: Path, digest: str) -> bytes:
     """按内容哈希取那张图。路径可能过期，内容不会。"""
     body = _object_bytes(providers_root, digest)
     if body is None:
-        raise PickerError("这张图不在本机缓存里了")
+        raise PickerError("errors.avatarPicker.notCached")
     return body
 
 
@@ -575,10 +806,11 @@ def fetch_image(transport: HttpTransport, url: str) -> bytes:
             HttpRequest("GET", url, {"Accept": "image/*"}),
             FETCH_TIMEOUT, MAX_IMAGE_BYTES)
     except Exception as error:  # noqa: BLE001 — 网络层什么都可能抛
-        raise PickerError(f"取不到这张图：{error}") from error
-    if response is None or response.status != 200:
-        status = "无响应" if response is None else f"HTTP {response.status}"
-        raise PickerError(f"取不到这张图：{status}")
+        raise PickerError("errors.avatarPicker.fetchFailed", {"error": str(error)}) from error
+    if response is None:
+        raise PickerError("errors.avatarPicker.fetchNoResponse")
+    if response.status != 200:
+        raise PickerError("errors.avatarPicker.fetchHttpStatus", {"status": response.status})
     return response.body
 
 
@@ -596,13 +828,26 @@ def allowed_source(url: str) -> bool:
     return resolves_publicly(urllib.parse.urlsplit(url).hostname or "")
 
 
+def prepare_image(body: bytes) -> bytes:
+    """对头像各入口执行相同的格式转换与大小检查。"""
+    if len(body) > MAX_IMAGE_BYTES:
+        raise PickerError("errors.avatarPicker.imageOver16Mib")
+    try:
+        prepared = prepare_avatar(body)
+    except AvatarImageError as error:
+        raise PickerError(error.code, error.params) from error
+    if len(prepared) > MAX_IMAGE_BYTES:
+        raise PickerError("errors.avatarPicker.convertedOver16Mib")
+    return prepared
+
+
 def accept_image(body: bytes) -> InspectedAvatar:
     """确认这堆字节真是一张能用的图。格式由解码结果定，不看扩展名也不信响应头。"""
     if len(body) > MAX_IMAGE_BYTES:
-        raise PickerError("图太大了")
+        raise PickerError("errors.avatarPicker.imageTooLarge")
     inspected = inspect_avatar(body)
     if inspected is None:
-        raise PickerError("这不是一张能识别的 JPEG 或 PNG 图片")
+        raise PickerError("errors.avatarPicker.imageIncomplete")
     return inspected
 
 
@@ -625,41 +870,43 @@ def _asset_image(ref: str, connection: sqlite3.Connection, entity_id: int,
     读出来，而资料页本来看不到那部作品。
     """
     if artwork is None:
-        raise PickerError("这一次取不到作品画面")
+        raise PickerError("errors.avatarPicker.artworkUnavailable")
     _, _, rest = ref.partition(":")
     raw_id, _, what = rest.partition(":")
     try:
         asset_id = int(raw_id)
     except ValueError as error:
-        raise PickerError("无法识别这张备选图片") from error
+        raise PickerError("errors.avatarPicker.choiceUnrecognized") from error
     row = connection.execute(
         "SELECT a.code FROM asset_entity ae JOIN asset a ON a.id=ae.asset_id "
         "WHERE ae.entity_id=? AND ae.asset_id=?",
         (int(entity_id), asset_id)).fetchone()
     if row is None:
-        raise PickerError("这部作品不在这个人名下")
+        raise PickerError("errors.avatarPicker.assetNotOwned")
     if what == "cover":
         key = artwork_key(asset_id, row[0])
         path = (Path(artwork.cover_root) / f"{key}.jpg") if key else None
-        label = "封面"
+        missing, unreadable, params = ("errors.avatarPicker.assetCoverNotLocal",
+                                       "errors.avatarPicker.assetCoverUnreadable", {})
         _check_version(path, version)
     elif what.startswith("cell"):
         try:
             cell = int(what[len("cell"):])
         except ValueError as error:
-            raise PickerError("无法识别这张备选图片") from error
+            raise PickerError("errors.avatarPicker.choiceUnrecognized") from error
         if not 0 <= cell < SHEET_CELLS:
-            raise PickerError("无法识别这张备选图片")
+            raise PickerError("errors.avatarPicker.choiceUnrecognized")
         path = artwork.frame(asset_id, cell)
-        label = f"第 {cell + 1} 格"
+        missing, unreadable, params = ("errors.avatarPicker.assetCellNotLocal",
+                                       "errors.avatarPicker.assetCellUnreadable", {"cell": cell + 1})
     else:
-        raise PickerError("无法识别这张备选图片")
+        raise PickerError("errors.avatarPicker.choiceUnrecognized")
     if path is None or not Path(path).is_file():
-        raise PickerError(f"这部作品的{label}还没有落在本机")
+        raise PickerError(missing, params)
     try:
         body = Path(path).read_bytes()
     except OSError as error:
-        raise PickerError(f"读不出这部作品的{label}") from error
+        raise PickerError(unreadable, params) from error
     return body, {"source": "avatar picker", "provider": "asset",
                   "external_id": f"{asset_id}:{what}",
                   "asset_id": asset_id, "asset_code": str(row[0] or ""),
@@ -682,13 +929,20 @@ def resolve(ref: str, connection: sqlite3.Connection, providers_root: Path,
     """
     if ref.startswith(("follow:", "follow-avatar:", "follow-link:")):
         if online is None:
-            raise PickerError("未取得在线备选头像")
+            raise PickerError("errors.avatarPicker.onlineUnavailable")
         return online(ref)
     if ref.startswith("sha256:"):
         digest = ref.split(":", 1)[1].strip().lower()
         body = _cached_object(providers_root, digest)
-        return body, {"source": "avatar picker", "provider": "history",
-                      "external_id": digest[:12]}
+        records = _history_records(providers_root, entity_id, merged_entity_ids(connection, entity_id))
+        source = _history_source(records, digest)
+        origin = {"source": "avatar picker", "provider": "history", "external_id": digest}
+        if _history_source_label(source)[0] != UNKNOWN_SOURCE:
+            origin.update({key: source[key] for key in (
+                "provider", "external_id", "upstream_url", "matched_name", "name_source") if key in source})
+        if any(row.get("source_kind") == "user_cropped" for row in records.get(digest, ())):
+            origin["source_kind"] = "user_cropped"
+        return body, origin
     if ref.startswith("asset:"):
         return _asset_image(ref, connection, entity_id, artwork, version)
     if ref.startswith("cover:"):
@@ -698,7 +952,7 @@ def resolve(ref: str, connection: sqlite3.Connection, providers_root: Path,
         body, path = _code_cover_bytes(
             key, artwork.cover_root if artwork else None, providers_root) if key else (None, None)
         if body is None:
-            raise PickerError("这个番号的封面还没有取过")
+            raise PickerError("errors.avatarPicker.codeCoverNotFetched")
         _check_version(path, version)
         return body, {"source": "avatar picker", "provider": "code-cover",
                       "external_id": key, "asset_code": key}
@@ -707,16 +961,16 @@ def resolve(ref: str, connection: sqlite3.Connection, providers_root: Path,
         url = ref.split(":", 1)[1]
         body = AvatarCandidateCache(providers_root / ADDRESS_CACHE).lookup(url)
         if body is None:
-            raise PickerError("这个地址的图还没有取过")
+            raise PickerError("errors.avatarPicker.addressNotFetched")
         return body, {"source": "avatar picker", "provider": ADDRESS_CACHE,
                       "external_id": "", "upstream_url": url}
     if not ref.startswith("gfriends:"):
-        raise PickerError("无法识别这张备选图片")
+        raise PickerError("errors.avatarPicker.choiceUnrecognized")
     category, _, filename = ref.split(":", 1)[1].partition("/")
     index = gfriends.load_index(providers_root / GFRIENDS_CACHE)
     match = gfriends.candidates(index, name_chain(connection, entity_id))
     if (category, filename) not in match.finder:
-        raise PickerError("当前索引中没有这张备选图片")
+        raise PickerError("errors.avatarPicker.notInIndex")
     # 证据里记的是找到这一张的那个名字，不是整条链：事后要答的是「这张图凭什么算他」。
     matched = match.finder[(category, filename)]
     url = gfriends.image_url(category, filename)
@@ -724,7 +978,7 @@ def resolve(ref: str, connection: sqlite3.Connection, providers_root: Path,
     body = cache.lookup(url)
     if body is None:
         if transport is None:
-            raise PickerError("这张图还没下载过，而这一次不允许联网")
+            raise PickerError("errors.avatarPicker.offlineNotDownloaded")
         body = fetch_image(transport, url)
     return body, {"source": "avatar picker", "provider": "gfriends",
                   "gfriends_category": category, "gfriends_file": filename,
@@ -739,20 +993,22 @@ def crop(body: bytes, box: object) -> tuple[bytes, dict]:
     原处。装上去之后这份新字节自己进候选缓存，所以同一个框换回来不必再切一次。
     框是在浏览器里转正之后的图上画的，所以先按 EXIF 方向转正再量、再切。
     """
+    source = hashlib.sha256(body).hexdigest()
     body = images.upright(body)
     size = images.measure_image_size(body)
     if size is None:
-        raise PickerError("这不是一张能识别的图片")
+        raise PickerError("api.media.unrecognizedImage")
     edges = images.clamp_box(box, size[0], size[1])
     if edges is None:
-        raise PickerError("框选的区域不成立")
+        raise PickerError("errors.avatarPicker.invalidCropBox")
     cropped = images.crop_to_box(
         body, (edges["x0"], edges["y0"], edges["x1"], edges["y1"]))
     if cropped is None:
-        raise PickerError("这一块裁不出来")
+        raise PickerError("errors.avatarPicker.cropFailed")
+    # 框只对被框的那张图成立：记下源图本身的内容哈希，不拿切出来的头像哈希代替（#565）。
     return cropped, {"source_kind": "user_cropped",
                      "crop_box": [edges["x0"], edges["y0"], edges["x1"], edges["y1"]],
-                     "crop_source_px": [size[0], size[1]]}
+                     "crop_source_px": [size[0], size[1]], "crop_source_sha256": source}
 
 
 def keep(providers_root: Path, entity_id: int, body: bytes, origin: dict) -> InspectedAvatar:

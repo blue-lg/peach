@@ -1,6 +1,6 @@
 # Fluid Functionalism 交互参考
 
-2026-09-29 读取 <https://www.fluidfunctionalism.com/docs> 与公开 Registry。本文是人工取证笔记，不登记为可变上游快照；原文在 `upstream/fluid-springs.json`、`upstream/fluid-tabs.json`，URL 与 SHA-256 由 `docs/reference-sources.json` 锁定。浏览器控制返回 `nodeRepl.fetch request failed`，参考站实时手感未取得，不作为视觉复刻证据。
+2026-09-29 读取 <https://www.fluidfunctionalism.com/docs> 与公开 Registry。本文是人工取证笔记，不登记为可变上游快照；上游 Registry 登记为 `fluid-springs`、`fluid-tabs`，URL 与 SHA-256 由 `docs/reference-sources.json` 锁定。浏览器控制返回 `nodeRepl.fetch request failed`，参考站实时手感未取得，不作为视觉复刻证据。
 
 ## 采用的行为
 

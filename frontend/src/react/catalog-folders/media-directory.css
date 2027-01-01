@@ -1,0 +1,63 @@
+/* 文件浏览固定外框，只滚动目录；不参与馆藏页面的宽度与导航。 */
+[data-media-directory-dialog] { display: flex; flex-direction: column; min-height: 0; height: min(640px, calc(100dvh - 32px)); overflow: hidden; }
+[data-media-directory-dialog][data-directory-fullscreen] { height: 100dvh; }
+[data-directory-actions] { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 0 24px 12px; }
+[data-directory-actions] > [data-toolbar-actions] { margin-inline-start: auto; }
+[data-directory-feedback] { flex: none; max-height: 96px; overflow: auto; padding: 0 24px 8px; white-space: pre-line; }
+[data-media-directory-dialog] [data-inline-selection-dock] {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 0 24px 16px;
+}
+[data-media-directory-toolbar] { display: flex; flex: none; align-items: center; gap: 12px; min-width: 0; padding: 4px 24px 12px; }
+[data-media-directory-body] { --media-directory-header-height: 45px; display: flex; flex: 0 1 auto; flex-direction: column; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 24px; }
+.peach-react [data-media-directory-body] [data-board-data-table] { display: flex; min-height: 0; max-height: 100%; }
+[data-media-directory-body] [data-resizable-table] > :first-child { display: flex; width: 100%; min-height: 0; }
+[data-media-directory-body] [data-board-data-table] .overflow-x-auto { overflow: auto; }
+[data-media-directory-body] [data-board-data-table] .ui-ov-edge-top {
+  top: var(--media-directory-header-height);
+}
+[data-media-directory-body] .bui-table { table-layout: fixed; }
+[data-directory-column] > [data-table-column-filter] { flex: 0 1 auto; }
+[data-directory-column] > [data-table-column-filter][data-filter-active] > svg {
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-accent-600) 16%, transparent);
+  color: var(--color-accent-600);
+}
+[data-directory-column] > [data-table-column-filter]:hover { text-decoration-line: none; }
+[data-directory-column] > [data-table-column-filter] > span > .truncate { display: block; }
+.peach-react [data-media-directory-body] [data-board-data-table] .bui-table th { position: sticky; top: 0; z-index: 1; }
+.peach-react [data-media-directory-body] [data-board-data-table]:has([data-directory-empty]) { flex: none; max-height: none; border-inline: 0; }
+[data-media-directory-body] [data-directory-empty] { display: block; width: 100% !important; }
+[data-directory-empty] > thead { display: block; }
+[data-directory-empty] > thead > tr {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr));
+}
+.peach-react [data-media-directory-body] [data-directory-empty] th:has(> [data-directory-column]) {
+  /* 覆盖 React Aria 为可调列宽设置的内联尺寸。 */
+  width: auto !important;
+  display: flex;
+  align-items: center;
+  padding-inline-end: 10px;
+}
+[data-directory-empty] th[data-table-space] { display: none; }
+.peach-react [data-media-directory-body] [data-board-data-table] th .react-aria-ColumnResizer { right: 0; width: 16px; }
+.peach-react [data-media-directory-body] [data-board-data-table] th .react-aria-ColumnResizer::after { left: auto; right: 0; }
+[data-media-directory-entries] td:not([data-media-directory-name]), [data-media-directory-mount] { color: var(--color-text-secondary); font-weight: 400; }
+[data-media-directory-body] .bui-table tr[data-react-aria-pressable] { cursor: pointer; }
+[data-media-directory-entries] td:not([data-media-directory-name]) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+[data-media-directory-footer] { display: flex; flex: none; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 12px 24px 16px; }
+@media (max-width: 600px) {
+  [data-media-directory-header], [data-media-directory-toolbar], [data-media-directory-body], [data-media-directory-footer],
+  [data-directory-actions], [data-directory-feedback], [data-media-directory-dialog] [data-inline-selection-dock] { padding-inline: 16px; }
+  [data-media-directory-toolbar] { flex-wrap: wrap; }
+  [data-media-directory-toolbar] > :first-child { flex-basis: 100%; }
+  [data-directory-actions] > [data-directory-search] { max-width: none; flex-basis: 100%; }
+  [data-media-directory-footer] { flex-wrap: wrap; }
+  [data-media-directory-body] [data-empty-state] { min-height: 10rem; }
+  [data-media-directory-dialog][data-directory-fullscreen] [data-media-directory-header] {
+    padding-top: max(16px, env(safe-area-inset-top));
+  }
+}
+[data-directory-root-column="library"] { width: 45%; }
+[data-directory-root-column="mount"] { width: 55%; }

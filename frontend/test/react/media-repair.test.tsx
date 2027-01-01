@@ -41,7 +41,7 @@ it('首屏一次取回任务快照和媒体库，卡片挂上去不再补取', a
   const host = await card();
   expect(fetcher.mock.calls.map((call) => call[0]).sort()).toEqual(['/api/libraries', '/api/media-repair']);
   expect(host.querySelector('section[aria-label="媒体修复"] h3')?.textContent).toBe('媒体修复');
-  expect(host.querySelector('[aria-haspopup="listbox"]')?.textContent).toBe('网盘');
+  expect(host.querySelector('[aria-haspopup="listbox"]')?.textContent).toBe('媒体库网盘');
 });
 
 it('下拉框里每个库都带着它的媒体库图标，选中的那个连图标一起显示在框里', async () => {
@@ -55,7 +55,7 @@ it('下拉框里每个库都带着它的媒体库图标，选中的那个连图�
     .toEqual(['#i-fixture-115', '#i-heart', '#i-hard-drive']);
   await click(options[1]);
   expect(trigger.querySelector('use')?.getAttribute('href')).toBe('#i-heart');
-  expect(trigger.textContent).toBe('PikPak');
+  expect(trigger.textContent).toBe('媒体库PikPak');
 });
 
 type Confirmation = Parameters<typeof legacyUi.confirmModal>[0];
@@ -74,7 +74,7 @@ function confirmEverything() {
 it('开始修复先确认，确认后把选中的库发过去，随后按服务端的进度报扫描到哪一部', async () => {
   vi.useFakeTimers();
   const seen = confirmEverything();
-  const fetcher = fetchMock(200, { ...idle, status: 'running', library: 'PikPak', stage: '扫描', checked: 3, total: 12 });
+  const fetcher = fetchMock(200, { ...idle, status: 'running', library: 'PikPak', stage: '扫描', stage_code: 'mediaRepair.scan', checked: 3, total: 12 });
   vi.stubGlobal('fetch', fetcher);
   const host = await open();
   await choose(host.querySelector('[aria-haspopup="listbox"]'), 'PikPak');
@@ -98,16 +98,16 @@ it('不在计费来源上的库，确认正文不提流量', async () => {
   await click(buttonNamed('开始修复', host));
   await settle();
   expect(seen[0]?.title).toBe('修复媒体库「网盘」');
-  expect(seen[0]?.body).toContain('坏原件改名成同目录的隐藏文件');
+  expect(seen[0]?.body).toContain('原件改为隐藏文件保留');
   expect(seen[0]?.body).not.toContain('拉一遍');
 });
 
 it('修复阶段点名当前这部片，停止之后回到可以再开始的样子', async () => {
   vi.useFakeTimers();
-  const fetcher = fetchMock(200, { ...idle, status: 'complete', library: '网盘', stage: '完成', repaired: 2 });
+  const fetcher = fetchMock(200, { ...idle, status: 'complete', library: '网盘', stage: '完成', stage_code: 'mediaRepair.done', repaired: 2 });
   vi.stubGlobal('fetch', fetcher);
   const host = await open({
-    ...idle, status: 'running', library: '网盘', stage: '修复', checked: 1, total: 2, found: 2, message: 'FC2-PPV-1.mp4',
+    ...idle, status: 'running', library: '网盘', stage: '修复', stage_code: 'mediaRepair.repair', checked: 1, total: 2, found: 2, message: 'FC2-PPV-1.mp4',
   });
   expect(host.querySelector('p[role="status"]')?.textContent).toBe('修复 1 / 2 · FC2-PPV-1.mp4');
   await click(buttonNamed('停止', host));
@@ -117,22 +117,42 @@ it('修复阶段点名当前这部片，停止之后回到可以再开始的样�
   expect(buttonNamed('开始修复', host)).not.toBeNull();
 });
 
-it('一部都没找到时说清楚这个库里的片子都能直接播', async () => {
+it('进入页面不重放已完成的修复提示', async () => {
   vi.useFakeTimers();
-  const host = await open({ ...idle, status: 'complete', library: '网盘', stage: '完成' });
-  expect(host.textContent).toContain('这个库里的片子都能直接播');
+  const host = await open({ ...idle, status: 'complete', library: '网盘', stage: '完成', stage_code: 'mediaRepair.done' });
+  expect(host.textContent).not.toContain('这个库里的片子都能直接播');
+  expect(host.querySelector('[role="status"]')).toBeNull();
 });
 
 it('缺索引的片子卡在没装 untrunc 上时，指明去配置页的运行信息里下载', async () => {
   vi.useFakeTimers();
-  const host = await open({
-    ...idle, status: 'complete', library: '网盘', stage: '完成', found: 2, failed: 2, missing_tool: 2,
-  });
+  confirmEverything();
+  vi.stubGlobal('fetch', fetchMock(200, {
+    ...idle, status: 'complete', library: '网盘', stage: '完成', stage_code: 'mediaRepair.done', found: 2, failed: 2, missing_tool: 2,
+  }));
+  const host = await open();
+  await click(buttonNamed('开始修复', host));
+  await settle();
   expect(host.querySelector('p[role="status"]')?.textContent).toBe('修好 0 部，2 部修不了');
-  expect(host.textContent).toContain('2 部缺索引的片子要装上 untrunc 才修得了，下载入口在配置页的「运行信息」里');
+  expect(host.textContent).toContain('2 部缺索引的片子需要先安装 untrunc（配置页「运行信息」）');
+  await click(buttonNamed('关闭提示', host));
+  expect(host.textContent).not.toContain('缺少 untrunc');
+});
+
+it('本次检查完成只发一次回执', async () => {
+  confirmEverything();
+  vi.stubGlobal('fetch', fetchMock(200, { ...idle, status: 'complete', library: '网盘' }));
+  queryClient.setQueryData(MEDIA_REPAIR_KEY, idle);
+  queryClient.setQueryData(REPAIR_LIBRARIES_KEY, libraries);
+  const toast = vi.fn();
+  const host = await mount(<QueryClientProvider client={queryClient}><MediaRepairCard toast={toast} /></QueryClientProvider>);
+  await click(buttonNamed('开始修复', host));
+  await settle();
+  expect(toast).toHaveBeenCalledExactlyOnceWith('已检查媒体库，没有需要修复的视频');
+  expect(host.textContent).not.toContain('没有要修的');
 });
 
 it('进度读数按总数封顶：服务端报出的已查数超过总数时不写成 1,500 / 1,000', () => {
-  expect(statusLine({ ...IDLE_REPAIR, status: 'running', stage: '修复', checked: 1500, total: 1000 }))
+  expect(statusLine({ ...IDLE_REPAIR, status: 'running', stage: '修复', stage_code: 'mediaRepair.repair', checked: 1500, total: 1000 }))
     .toBe('修复 1,000 / 1,000');
 });

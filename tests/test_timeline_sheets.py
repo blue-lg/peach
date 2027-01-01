@@ -5,6 +5,7 @@ import json
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -12,9 +13,21 @@ from unittest.mock import MagicMock, patch
 from peach import timeline_sheets
 from peach.jobs import DiskSpaceDenied
 from support.ledger import fresh_ledger
+from test_organize import hung_mount
 
 
 class SheetGeometryTests(unittest.TestCase):
+    def test_invalidated_display_geometry_keeps_images_but_requires_rebuilding(self):
+        directory = timeline_sheets.sheet_dir(self.root, 5)
+        directory.mkdir(parents=True)
+        sheet = directory / '000.jpg'
+        sheet.write_bytes(b'old frame geometry')
+        meta = {'interval': 10, 'frames': 2, 'sheets': 1, 'invalidated_by': 'display-dimensions-1'}
+        (directory / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')
+        self.assertEqual(timeline_sheets.read_meta(self.root, 5), meta)
+        self.assertFalse(timeline_sheets.is_current(self.root, 5, 10))
+        self.assertEqual(sheet.read_bytes(), b'old frame geometry')
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="timeline-geometry-"))
         self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
@@ -151,8 +164,28 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([row[0] for row in timeline_sheets.pending(self.db, 10, limit=1)],
                          [6])
 
+    def test_the_queue_reads_the_ledger_under_a_path_with_uri_characters(self):
+        directory = self.root / "时间轴#%23"
+        directory.mkdir()
+        database = directory / "ledger.db"
+        shutil.copy2(self.db, database)
+        self.assertEqual([row[0] for row in timeline_sheets.pending(database, 10)], [6, 1, 3])
+
 
 class GenerateLibraryTests(unittest.TestCase):
+    def test_capacity_denial_during_frames_pauses_without_completing_the_asset(self):
+        guard = MagicMock()
+        guard.check.side_effect = [None, None, DiskSpaceDenied(
+            'errors.storageBudget.cacheWritesStopped', {'reasons': '缓存超限'})]
+        def build(*args, active, **kwargs):
+            self.assertTrue(active())
+            active()
+            self.fail('capacity denial must leave the frame loop')
+        with patch.object(timeline_sheets, 'build', side_effect=build):
+            state = self._run(guard=guard)
+        self.assertEqual(state['stopped'], '缓存超限；磁盘空间不足，已停止写入缓存，请清理后重试')
+        self.assertEqual((state['done'], state['made'], state['failed']), (0, 0, 0))
+
     def test_resume_keeps_counters_and_does_not_build_committed_assets(self):
         saved = dict(completed_assets=[1], done=1, made=1, skipped=0, failed=0)
         built = []
@@ -194,17 +227,44 @@ class GenerateLibraryTests(unittest.TestCase):
         self.assertEqual((state["total"], state["made"], state["failed"]), (3, 2, 1))
         self.assertEqual(state["stopped"], "")
 
+    def test_a_hung_video_fails_alone_after_the_deadline(self):
+        started = time.monotonic()
+        with patch.object(timeline_sheets, "build", lambda *a, **k: {"frames": 1}), \
+                hung_mount([self.media / '2.mp4'], 'os.stat', 'os.path.isfile'):
+            state = self._run()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual((state["total"], state["made"], state["failed"]), (3, 1, 2))
+
+    def test_a_hung_directory_listing_only_hides_its_image_previews(self):
+        started = time.monotonic()
+        with patch.object(timeline_sheets, "build", lambda *a, **k: {"frames": 1}), \
+                hung_mount([self.media], 'os.scandir'):
+            state = self._run()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual((state["total"], state["made"], state["failed"]), (3, 2, 1))
+
     def test_a_video_already_done_is_counted_as_skipped(self):
         with patch.object(timeline_sheets, "is_current", lambda *a: True):
             state = self._run()
         self.assertEqual((state["skipped"], state["made"]), (3, 0))
 
+    def test_existing_image_previews_are_skipped_without_extracting_video_frames(self):
+        from PIL import Image
+        Image.new('RGB', (320, 180), 'red').save(self.media / 'frame.jpg')
+        (self.media / '1.vtt').write_text(
+            'WEBVTT\n\n00:00.000 --> 01:00:00.000\nframe.jpg\n', encoding='utf-8')
+        with patch.object(timeline_sheets, 'build', return_value={'frames': 1}) as build:
+            state = self._run()
+        self.assertEqual((state['skipped'], state['made'], state['failed']), (1, 1, 1))
+        self.assertEqual([call.args[4] for call in build.call_args_list], [2])
+
     def test_a_full_disk_stops_the_run_and_says_so(self):
         """磁盘触线说明整台机器写不下了，立刻停手并把原因带出去，不能跑成「完成」。"""
         guard = MagicMock()
-        guard.check.side_effect = DiskSpaceDenied("系统盘只剩 3 GB")
+        guard.check.side_effect = DiskSpaceDenied(
+            "errors.jobs.freeSpaceLow", {"path": "C:\\", "free": 3, "minimum": 5})
         state = self._run(guard=guard)
-        self.assertEqual(state["stopped"], "系统盘只剩 3 GB")
+        self.assertEqual(state["stopped"], "C:\\ 仅剩 3 GiB（阈值 5 GiB）")
         self.assertEqual(state["done"], 0)
 
     def test_pressing_stop_is_recorded_as_the_user_stopping_it(self):

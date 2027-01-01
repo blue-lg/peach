@@ -20,19 +20,21 @@ const clipboard = () => {
   return writeText;
 };
 
-it('配置块给的是服务端拼好的那一段，复制键把它整个写进剪贴板', async () => {
+it.each(['https://192.0.2.10', 'http://192.0.2.10:38473'])(
+  '%s 的配置块展示并复制服务端生成的完整配置', async (origin) => {
   // 地址和密钥不再单独列成读数：抄两处就会抄漏一处，而 CloudDrive2 要的本来就是整段。
   const writeText = clipboard();
   const receipt = vi.fn();
-  const host = await mount(<PushDiscoveryForm initial={state()} receipt={receipt} />);
+  const toml = TOML.replace('https://192.0.2.10', origin);
+  const host = await mount(<PushDiscoveryForm initial={state({ origin, config_toml: toml })} receipt={receipt} />);
   // 卡片自己就是 `secondary`，代码块用同一档等于没有块——底色要比它亮一级才看得出来。
   expect(host.querySelector('[data-code-block]')?.className).toContain('bg-background-tertiary-default');
-  expect(host.querySelector('pre')?.textContent).toBe(TOML);
+  expect(host.querySelector('pre')?.textContent).toBe(toml);
   expect(host.textContent).not.toContain('共享密钥');
   expect(host.textContent).not.toContain('通知地址');
   await click(buttonNamed('复制配置', host));
   await settle();
-  expect(writeText).toHaveBeenCalledWith(TOML);
+  expect(writeText).toHaveBeenCalledWith(toml);
   expect(receipt).toHaveBeenCalledWith('已复制 CloudDrive2 配置');
 });
 
@@ -43,20 +45,29 @@ it('配置块默认收起，横向滚动用全站的覆盖式滑块', async () =
      正好盖住右侧圆角。 */
   const host = await mount(<PushDiscoveryForm initial={state()} receipt={vi.fn()} />);
   const pre = host.querySelector('pre')!;
-  const fold = pre.closest('details');
-  expect(fold?.open).toBe(false);
-  expect(fold?.querySelector('summary')?.textContent).toContain('查看配置');
+  const toggle = buttonNamed('查看配置', host)!;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(document.getElementById(toggle.getAttribute('aria-controls')!)?.contains(pre)).toBe(true);
   expect(pre.className).not.toContain('max-h');
   expect(pre.dataset.overlayScrollbar).toBe('true');
   expect(pre.parentElement?.querySelector('.ovtrack')).not.toBeNull();
 });
 
-it('这台机器没有对外的 HTTPS 地址时说出原因，不发一段填了也不通的配置', async () => {
+it('云端前缀表在自动入库与云通知关着时也摆出来：云下载还在用它', async () => {
+  vi.stubGlobal('fetch', fetchMock(200, state()));
+  const host = await mount(<PushDiscoveryForm initial={state({ enabled: false, cloud: false })} receipt={vi.fn()} />);
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="云端路径前缀 1"]')?.value).toBe('/115');
+  expect(host.textContent).toContain('云下载');
+});
+
+it('这台机器没有局域网地址时说明生成条件', async () => {
   const host = await mount(
     <PushDiscoveryForm initial={state({ origin: '', config_toml: '' })} receipt={vi.fn()} />);
   expect(host.querySelector('pre')).toBeNull();
   expect(buttonNamed('复制配置', host)).toBeNull();
-  expect(host.textContent).toContain('要先有 CloudDrive2 能访问的 HTTPS 地址');
+  expect(host.textContent).toContain('要先有 CloudDrive2 能访问的局域网地址');
 });
 
 it('配置块跟着已保存的开关走，拨一下不算数', async () => {
@@ -74,4 +85,20 @@ it('换过密钥之后配置块换成新的那一段', async () => {
   await click(buttonNamed('更换密钥', host));
   await settle();
   expect(host.querySelector('pre')?.textContent).toBe(next.config_toml);
+});
+
+it('入库失败时给出服务端记下的原因与失败数，没有失败时不出现', async () => {
+  const queue = { ...state().queue, failed: 2, last_error: 'database is locked' };
+  const failing = await mount(<PushDiscoveryForm initial={state({ queue })} receipt={vi.fn()} />);
+  const alert = failing.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain('最近一次入库失败');
+  expect(alert?.textContent).toContain('database is locked');
+  expect(failing.textContent).toContain('已入库 3 个文件，2 个入库失败');
+
+  const healthy = await mount(<PushDiscoveryForm initial={state()} receipt={vi.fn()} />);
+  expect(healthy.querySelector('[role="alert"]')).toBeNull();
+  expect(healthy.textContent).not.toContain('入库失败');
+
+  const disabled = await mount(<PushDiscoveryForm initial={state({ enabled: false, queue })} receipt={vi.fn()} />);
+  expect(disabled.querySelector('[role="alert"]')).toBeNull();
 });

@@ -1,0 +1,76 @@
+name: Issue lifecycle
+
+# 到期关闭与发版处理的规则见 docs/zh-CN/maintain/TRIAGE.md「关闭、重开与关联」，判定在 scripts/issue_lifecycle.py。
+on:
+  schedule:
+    - cron: '41 2 * * *'
+  # Release 工作流用 GITHUB_TOKEN 创建的发布不会触发 `release` 事件，所以同时监听它在标签上跑完；
+  # `release` 留给手动发布。两路先后到达时，脚本按评论里的版本标记跳过已处理的 issue。
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      task:
+        description: expire 关闭到期 issue；release 处理某个已发布版本
+        type: choice
+        options: [expire, release]
+        default: expire
+      tag:
+        description: release 时的版本标签，如 v0.64.0
+        required: false
+      dry_run:
+        description: 只打印将要执行的动作
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  lifecycle:
+    if: >-
+      github.repository == 'peach-mitao/peach' && (github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - name: 关闭到期 issue 或处理本次发版
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          TASK: ${{ inputs.task }}
+          TAG: ${{ github.event.release.tag_name || github.event.workflow_run.head_branch || inputs.tag }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          PYTHONUTF8: '1'
+        run: |
+          task="$TASK"
+          if [ -z "$task" ]; then
+            if [ "$EVENT" = schedule ]; then task=expire; else task=release; fi
+          fi
+          args=()
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          if [ "$task" = expire ]; then
+            python scripts/issue_lifecycle.py "${args[@]}" expire
+          elif [ -n "$TAG" ]; then
+            python scripts/issue_lifecycle.py "${args[@]}" release --tag "$TAG"
+          else
+            echo "release needs a tag" >&2
+            exit 1
+          fi

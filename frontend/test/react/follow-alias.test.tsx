@@ -30,13 +30,17 @@ const SUGGESTIONS: AliasSuggestion[] = [
 
 type Confirmation = { title: string; body: string; items?: readonly string[]; onConfirm(): Promise<unknown> };
 
-/** 确认框只记下参数不自己点：合并由人点这一条是这里要守住的东西。 */
+/** 确认框只记下参数不自己点：合并由人点这一条是这里要守住的东西。用例调 `onConfirm` 就是
+ * 人点了确认：写入成功时弹窗按确认关闭，失败时弹窗留着，和真实弹窗一样。 */
 function stubConfirm() {
   const asked: Confirmation[] = [];
-  vi.spyOn(legacyUi, 'confirmModal').mockImplementation((async (options: Confirmation) => {
-    asked.push(options);
-    return { confirmed: false };
-  }) as typeof legacyUi.confirmModal);
+  vi.spyOn(legacyUi, 'confirmModal').mockImplementation(((options: Confirmation) => new Promise((resolve) => {
+    asked.push({ ...options, onConfirm: async () => {
+      const result = await options.onConfirm();
+      resolve({ confirmed: true, result });
+      return result;
+    } });
+  })) as typeof legacyUi.confirmModal);
   return asked;
 }
 
@@ -151,7 +155,7 @@ it('已保存别名清单刷新和只读状态都更新到单元格操作', asyn
 it('手动保存别名提交输入并在成功后清空', async () => {
   const fetcher = okFetch();
   const { host, toast } = await open(fetcher);
-  const canonical = () => host.querySelector<HTMLInputElement>('input[aria-label="规范创作者名"]');
+  const canonical = () => host.querySelector<HTMLInputElement>('input[aria-label="统一名称"]');
   const alias = () => host.querySelector<HTMLInputElement>('input[aria-label="平台别名"]');
   await type(canonical(), '规范名');
   await type(alias(), '平台上的名字');
@@ -177,15 +181,14 @@ it('全部合并一条一条发，顺序照着待合并列表', async () => {
     { action: 'add', canonical: '作者 A', alias: '别名 A' },
     { action: 'add', canonical: '作者 B', alias: '别名 B' },
   ]);
-  expect(toast).toHaveBeenCalledWith('已合并 2 组创作者别名');
+  expect(toast).toHaveBeenCalledWith('已合并 2 组创作者别名', { undo: expect.any(Function) });
 });
 
 it('合并半路断了，报出还剩几组没有合并', async () => {
   const asked = stubConfirm();
   let call = 0;
-  const fetcher = vi.fn(async () => {
-    call += 1;
-    if (call === 2) throw new TypeError('Failed to fetch');
+  const fetcher = vi.fn(async (input: unknown) => {
+    if (String(input) === FOLLOW_ALIAS_URL && ++call === 2) throw new TypeError('Failed to fetch');
     return { ok: true, status: 200, json: async () => ({ ok: true }) };
   });
   const { host, toast } = await open(fetcher);
@@ -239,4 +242,29 @@ it('别名分页保留跨页选择，已保存别名批量移除只处理所选�
   await renderProps({ groups: groups.slice(0, 2) });
   expect(saved().querySelectorAll('tbody tr')).toHaveLength(2);
   expect(host.textContent).toContain('1–2 / 2 组');
+});
+
+it('点击别名行空白选择整组，修改统一名称使用独立写操作且失败留在弹层', async () => {
+  const fetcher = okFetch();
+  const { host, toast } = await open(fetcher);
+  const saved = host.querySelector('[aria-label="已保存创作者别名"]')!;
+  await click(saved.querySelector('tbody [data-table-space]'));
+  expect(box(saved, '选择已保存别名 作者 A')?.checked).toBe(true);
+  await click(saved.querySelector('tbody [data-table-space]'));
+  await click(saved.querySelector('button[aria-label="修改 作者 A 的统一名称"]'));
+  expect(box(saved, '选择已保存别名 作者 A')?.checked).toBe(false);
+  const dialog = document.querySelector('[role="dialog"][aria-label="修改统一名称"]')!;
+  await click(buttonNamed('已存别名', dialog));
+  fetcher.mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ ok: false, error: '名称已占用' }) });
+  await click(buttonNamed('修改统一名称', dialog));
+  await settle();
+  expect(dialog.textContent).toContain('名称已占用');
+  expect(document.contains(dialog)).toBe(true);
+  await click(buttonNamed('修改统一名称', dialog));
+  await settle();
+  expect(aliasWrites(fetcher)).toEqual([
+    { action: 'rename', canonical_key: 'name:作者 A', canonical: '已存别名' },
+    { action: 'rename', canonical_key: 'name:作者 A', canonical: '已存别名' },
+  ]);
+  expect(toast).toHaveBeenCalledWith('已把统一名称改为 已存别名');
 });

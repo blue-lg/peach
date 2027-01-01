@@ -36,111 +36,16 @@ if str(SRC_DIR) not in sys.path:
 
 from peach.config import GENERATED_DIR   # noqa: E402
 from peach.entities import (   # noqa: E402
-    normalize_entity_name, rewrite_flat_projection, split_composite_person_name,
+    normalize_entity_name, rewrite_flat_projection,
 )
+from peach.interface_text import dev as t   # noqa: E402
 from peach.review_csv import read_rows, write_rows   # noqa: E402
 from peach.scripting import (   # noqa: E402
     add_ledger_write_args, counts_of, open_for_write, verify_after_write,
 )
 
 #: 只有人名实体才可能出现「一个人的多个艺名」。系列、厂牌和标签的括号是别的意思。
-PERSON_KINDS = ("performer", "creator")
-
-FIELDS = ("verdict", "kind", "entity_id", "canonical_name", "field",
-          "value", "source", "parts", "target", "note")
-
-#: 人工判定改写规范名时，换下来的旧名记在这个来源下。它不是哪个站给的，是用户定的。
-CLEANUP_SOURCE = "user:name-cleanup"
-
-EXTRA_COUNTS = {
-    "composite_alias": (
-        "SELECT count(*) FROM entity_alias WHERE alias LIKE '%(%' OR alias LIKE '%（%'"),
-}
-
-
-def _collision(connection: sqlite3.Connection, entity_id: int, part: str) -> str:
-    """这一段是不是别的实体的规范名。是的话整行不拆，交人工。
-
-    拆出来的名字撞上另一条实体的规范名，意味着两条实体可能是同一个人——那是合并要
-    回答的问题，不是拆别名顺手能定的。悄悄插进去只会让两边都持有对方的名字。
-    """
-    row = connection.execute(
-        "SELECT id, kind, canonical_name FROM entity "
-        "WHERE normalized_name=? AND id<>?",
-        (normalize_entity_name(part), entity_id)).fetchone()
-    return "" if row is None else f"撞 entity {row[0]}（{row[1]}）{row[2]}"
-
-
-def collect(connection: sqlite3.Connection) -> list[dict[str, object]]:
-    """账本里所有带括号的实体名与别名，标好判定。"""
-    rows: list[dict[str, object]] = []
-    scans = (
-        ("alias", "SELECT a.entity_id, e.kind, e.canonical_name, a.alias, a.source "
-                  "FROM entity_alias a JOIN entity e ON e.id=a.entity_id "
-                  "WHERE a.alias LIKE '%(%' OR a.alias LIKE '%（%'"),
-        ("canonical", "SELECT id, kind, canonical_name, canonical_name, '' FROM entity "
-                      "WHERE canonical_name LIKE '%(%' OR canonical_name LIKE '%（%'"),
-    )
-    for field, sql in scans:
-        for entity_id, kind, canonical, value, source in connection.execute(sql):
-            parts = split_composite_person_name(value)
-            note, verdict = "", "review"
-            # 判据是「签名匹配上了」，不是「拆出几段」。`Rei Mizuna (Rei Mizuna)` 去重后
-            # 只剩一段，但它照样是那个打包字段，照样得换成干净的一行。
-            if parts == [value.strip()]:
-                note = "不是罗马字复合人名"
-            elif kind not in PERSON_KINDS:
-                note = f"{kind} 的括号不是艺名"
-            elif field == "canonical":
-                note = "规范名要人工定留哪一个"
-            else:
-                collisions = [c for c in (_collision(connection, int(entity_id), part)
-                                          for part in parts) if c]
-                if collisions:
-                    note = "；".join(collisions)
-                else:
-                    verdict = "auto"
-            rows.append({
-                "verdict": verdict, "kind": kind, "entity_id": int(entity_id),
-                "canonical_name": canonical, "field": field, "value": value,
-                "source": source or "", "parts": " | ".join(parts),
-                "target": " | ".join(parts) if verdict == "auto" else "", "note": note,
-            })
-    rows.sort(key=lambda row: (row["verdict"] != "auto", str(row["kind"]),
-                               int(row["entity_id"])))
-    return rows
-
-
-def apply_rows(connection: sqlite3.Connection,
-               rows: list[dict[str, object]]) -> dict[str, int]:
-    """把 `auto` 行拆开：先补上各段，再删掉那条复合别名。
-
-    每一段都记在提供它的那个来源名下。它们确实是它给的，只是被打包在一个字段里；改写成
-    「本脚本」会让下一个人查不到这几个罗马字是谁提供的。
-    """
-    added = removed = 0
-    for row in rows:
-        if row["verdict"] != "auto":
-            continue
-        entity_id, source = int(row["entity_id"]), str(row["source"])
-        for part in str(row["parts"]).split(" | "):
-            connection.execute(
-                "INSERT OR IGNORE INTO entity_alias"
-                "(entity_id,alias,normalized_alias,source) VALUES(?,?,?,?)",
-                (entity_id, part, normalize_entity_name(part), source))
-            added += connection.execute("SELECT changes()").fetchone()[0]
-        connection.execute(
-            "DELETE FROM entity_alias WHERE entity_id=? AND alias=? AND source=?",
-            (entity_id, row["value"], source))
-        removed += connection.execute("SELECT changes()").fetchone()[0]
-    return {"added": added, "removed": removed}
-
-
-def _blocked(connection: sqlite3.Connection, entity_id: int,
-             names: list[str]) -> str:
-    """人工判定也过一遍碰撞：撞上另一条实体的规范名要走合并，不是改个名了事。"""
-    return "；".join(hit for hit in (_collision(connection, entity_id, name)
-                                     for name in names) if hit)
+from peach.composite_alias_repair import (FIELDS, CLEANUP_SOURCE, EXTRA_COUNTS, collect, apply_rows, _blocked)
 
 
 def apply_review(connection: sqlite3.Connection,
@@ -160,7 +65,7 @@ def apply_review(connection: sqlite3.Connection,
         entity_id, value = int(row["entity_id"]), str(row["value"])
         blocked = _blocked(connection, entity_id, targets)
         if blocked:
-            done["blocked"].append(f"{value}：{blocked}")
+            done["blocked"].append(t("split_composite_aliases.blocked", value=value, reason=blocked))
             continue
         if verdict == "split":
             source = str(row.get("source", ""))
@@ -191,14 +96,14 @@ def apply_review(connection: sqlite3.Connection,
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__,
+    parser = argparse.ArgumentParser(description=t("split_composite_aliases.description"),
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     add_ledger_write_args(parser)
     parser.add_argument("--review-csv", type=Path,
                         default=GENERATED_DIR / "review" / "composite-names.csv",
-                        help="复核 CSV 输出路径")
+                        help=t("split_composite_aliases.reviewCsvHelp"))
     parser.add_argument("--from-review", type=Path,
-                        help="按这份人工判定过的 CSV 执行 split / strip，不再重新扫描")
+                        help=t("split_composite_aliases.fromReviewHelp"))
     return parser
 
 
@@ -206,9 +111,9 @@ def _report(before: dict[str, int], after: dict[str, int],
             connection: sqlite3.Connection) -> int:
     _integrity, violations = verify_after_write(connection)
     for key in before:
-        mark = "" if before[key] == after[key] else "  <-- 变化"
+        mark = "" if before[key] == after[key] else t("split_composite_aliases.changed")
         print(f"    {key}: {before[key]} -> {after[key]}{mark}")
-    print(f"  foreign_key_check 违规 {violations} 条")
+    print(t("split_composite_aliases.foreignKeyViolations", count=violations))
     return 1 if violations else 0
 
 
@@ -218,19 +123,19 @@ def run_review(args: argparse.Namespace) -> int:
         rows = read_rows(args.from_review)
         acting = [row for row in rows
                   if str(row.get("verdict", "")).strip() in {"split", "strip"}]
-        print(f"人工判定 {len(acting)} 行：{args.from_review}")
+        print(t("split_composite_aliases.reviewedRows", count=len(acting), path=args.from_review))
         for row in acting:
             print(f"    {row['verdict']} [{row['entity_id']}] {row['value']}"
                   f" -> {row['target']}")
         if not args.apply:
-            print("  未写 ledger（加 --apply --backup 才写）")
+            print(t("split_composite_aliases.notWritten"))
             return 0
-        print(f"  已备份到 {args.backup}")
+        print(t("split_composite_aliases.backedUp", path=args.backup))
         before = counts_of(connection, EXTRA_COUNTS)
         with connection:
             done = apply_review(connection, acting)
         after = counts_of(connection, EXTRA_COUNTS)
-        print("  结果：", done)
+        print(t("split_composite_aliases.result"), done)
         return _report(before, after, connection)
     finally:
         connection.close()
@@ -244,25 +149,25 @@ def run(args: argparse.Namespace) -> int:
         rows = collect(connection)
         write_rows(args.review_csv, FIELDS, rows)
         verdicts = Counter(str(row["verdict"]) for row in rows)
-        print(f"带括号的名字 {len(rows)} 条，复核 CSV：{args.review_csv}")
-        print("  判定分布：", dict(verdicts))
+        print(t("split_composite_aliases.bracketedNames", count=len(rows), path=args.review_csv))
+        print(t("split_composite_aliases.verdicts"), dict(verdicts))
         for row in rows:
             if row["verdict"] == "auto":
-                print(f"    拆 [{row['entity_id']}] {row['canonical_name']}："
-                      f"{row['value']} -> {row['parts']}")
+                print(t("split_composite_aliases.autoSplit", id=row["entity_id"],
+                        name=row["canonical_name"], value=row["value"], parts=row["parts"]))
         by_kind = Counter(f"{row['kind']}/{row['field']}" for row in rows
                           if row["verdict"] != "auto")
-        print("  交人工：", dict(by_kind))
+        print(t("split_composite_aliases.forReview"), dict(by_kind))
         if not args.apply:
-            print("  未写 ledger（加 --apply --backup 才写）")
+            print(t("split_composite_aliases.notWritten"))
             return 0
 
-        print(f"  已备份到 {args.backup}")
+        print(t("split_composite_aliases.backedUp", path=args.backup))
         before = counts_of(connection, EXTRA_COUNTS)
         with connection:
             moved = apply_rows(connection, rows)
         after = counts_of(connection, EXTRA_COUNTS)
-        print("  拆分结果：", moved)
+        print(t("split_composite_aliases.splitResult"), moved)
         return _report(before, after, connection)
     finally:
         connection.close()

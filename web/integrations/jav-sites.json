@@ -348,10 +348,31 @@
       "domains": [
         "dmm.co.jp"
       ],
-      "mode": "selection",
+      "mode": "automatic",
+      "identity": "peach",
       "query_keys": [
         "id"
-      ]
+      ],
+      "selectors": [
+        "th",
+        "dt",
+        "[data-video-code]"
+      ],
+      "detail_pattern": "^/(?:(?:av|amateur)/content/?|(?:digital/(?:videoa|videoc)|mono/dvd)/-/detail/=/cid=([A-Za-z0-9_]+)/?)$"
+    },
+    {
+      "id": "fanza-clip",
+      "label": "FANZA 剪辑",
+      "kind": "发行平台",
+      "domains": [
+        "clip.fanza.jp"
+      ],
+      "mode": "automatic",
+      "identity": "peach",
+      "query_keys": [
+        "id"
+      ],
+      "detail_pattern": "^/moment/?$"
     },
     {
       "id": "mgs",
@@ -360,7 +381,14 @@
       "domains": [
         "mgstage.com"
       ],
-      "mode": "selection"
+      "mode": "automatic",
+      "identity": "peach",
+      "selectors": [
+        "th",
+        "dt",
+        "[data-video-code]"
+      ],
+      "detail_pattern": "^/product/product_detail/([A-Za-z0-9_-]+)/?$"
     },
     {
       "id": "duga",
@@ -405,7 +433,9 @@
       "domains": [
         "adult.contents.fc2.com"
       ],
-      "mode": "selection"
+      "mode": "automatic",
+      "identity": "peach",
+      "detail_pattern": "^/article/([0-9]{1,10})/?$"
     },
     {
       "id": "s1",
@@ -763,7 +793,17 @@
       "label": "JavBooks",
       "kind": "资源",
       "domains": [
-        "javbooks.com"
+        "javbooks.com",
+        "jmvbt.com"
+      ],
+      "mode": "selection"
+    },
+    {
+      "id": "javhd-today",
+      "label": "JavHD.today",
+      "kind": "在线播放",
+      "domains": [
+        "javhd.today"
       ],
       "mode": "selection"
     },

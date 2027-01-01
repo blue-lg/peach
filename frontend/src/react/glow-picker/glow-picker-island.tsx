@@ -17,6 +17,7 @@ import { ACCENT_CHOICES, chooseAccent, resetGlowColors } from '@peach/appearance
 
 import { GlowPresetGrid } from '../components/glow-preset-grid';
 import type { GlowPickerHost } from './glow-picker-api';
+import { t } from '../../i18n';
 import './glow-picker.css';
 
 let host: GlowPickerHost | null = null;
@@ -38,22 +39,22 @@ function GlowPicker({ host: at }: { host: GlowPickerHost }) {
   return (
     <>
       <header data-glow-head="" data-glow-presets="" hidden={!glow.on}>
-        <span>光晕</span>
+        <span>{t('settings:glowPicker.glow')}</span>
         {/* 这里重置的是配色，不是整份光晕：强度和颗粒一起清掉会让人以为按错了键。整份恢复默认在详细设置那一屏。 */}
-        <button type="button" data-glow-preset-reset="" onClick={() => resetGlowColors(store)}>重置</button>
+        <button type="button" data-glow-preset-reset="" onClick={() => resetGlowColors(store)}>{t('settings:glowPicker.resetColors')}</button>
       </header>
-      <GlowPresetGrid store={store} label="光晕" hidden={!glow.on} />
-      <p data-glow-head="" data-glow-sub=""><span>强调色</span></p>
-      <div data-accent-grid="" role="group" aria-label="强调色">
+      <GlowPresetGrid store={store} label={t('settings:glowPicker.glow')} hidden={!glow.on} />
+      <p data-glow-head="" data-glow-sub=""><span>{t('settings:glowPicker.accentColor')}</span></p>
+      <div data-accent-grid="" role="radiogroup" aria-label={t('settings:glowPicker.accentColor')}>
         {/* 强调色那一排同样不带颜色：球拿的就是这一档真会写上去的 400 与 600 两级。 */}
         {ACCENT_CHOICES.map(([key, label]) => (
-          <button type="button" key={key} data-glow-chip="" data-accent={key} aria-pressed={key === accent}
+          <button type="button" key={key} data-glow-chip="" data-accent={key} role="radio" aria-checked={key === accent}
             title={label} aria-label={label} onClick={() => chooseAccent(key, store)}>
             <span data-glow-ball="" aria-hidden="true" data-accent-ball={key} />
           </button>
         ))}
       </div>
-      <footer><button type="button" className="geist-button primary" data-glow-detail="" onClick={() => at.openDetails()}>详细设置</button></footer>
+      <footer><button type="button" className="geist-button primary" data-glow-detail="" onClick={() => at.openDetails()}>{t('settings:glowPicker.moreSettings')}</button></footer>
     </>
   );
 }

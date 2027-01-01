@@ -2,6 +2,7 @@
  *
  * 弹层由 React Aria 渲染到挂载容器外面，所以这里的查询都从整页找。
  * 外观（遮罩、网格列数）由 `frontend/e2e/design-*.test.ts` 读 `getComputedStyle` 断言。 */
+import './upload-fixture';
 import { act } from 'react';
 import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -160,7 +161,7 @@ it('人像框选里能整张使用，作品画面不给这条路', async () => {
   await click(cells()[1]);
   await settle();
   expect(buttonNamed('整张使用')).toBeNull();
-  await click(buttonNamed('返回备选图片'));
+  await click(dialog()?.querySelector('button[aria-label="返回备选图片"]'));
   await settle();
   await click(cells()[0]);
   await settle();
@@ -187,7 +188,9 @@ it('地址栏填了才允许取图，取回来的那一份进框选，交的是�
     ref: 'url:https://example.com/a.jpg', source: 'url', label: 'example.com', bases: ['url:https://example.com/a.jpg'],
   });
   await openPicker();
+  await click(buttonNamed('图片地址'));
   expect(buttonNamed('用这个地址')?.disabled).toBe(true);
+  expect(buttonNamed('用这个地址')?.className).not.toContain('bg-button-primary');
   await type(document.querySelector<HTMLInputElement>('input[aria-label="图片地址"]'), '  https://example.com/a.jpg  ');
   expect(buttonNamed('用这个地址')?.disabled).toBe(false);
   await click(buttonNamed('用这个地址'));
@@ -204,8 +207,8 @@ it('地址栏填了才允许取图，取回来的那一份进框选，交的是�
   });
 });
 
-it('本机选的图在浏览器里预览着框，确认时按原字节发出去，名字和框走查询串', async () => {
-  const calls = server(listing([]), { ref: '', source: 'upload', label: '我的图.jpg', bases: [] });
+it('本机图片使用转换候选预览，确认时提交原字节与取景框', async () => {
+  const calls = server(listing([]), { ref: 'sha256:upload-image', source: 'upload', label: '我的图.jpg', bases: [] });
   await openPicker();
   const file = new File([new Uint8Array([1, 2, 3])], '我的图.jpg', { type: 'image/jpeg' });
   const input = document.querySelector<HTMLInputElement>('input[type=file]')!;
@@ -215,7 +218,11 @@ it('本机选的图在浏览器里预览着框，确认时按原字节发出去�
   await settle();
   expect(sent(calls, 1)[0]).toBe('/api/avatar-frame?kind=performer&id=7792&name=%E6%88%91%E7%9A%84%E5%9B%BE.jpg');
   expect(sent(calls, 1)[1].body).toBe(file);
-  expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toMatch(/^blob:/);
+  expect(document.querySelector('[role="dialog"] img')?.getAttribute('src'))
+    .toBe('/avatar-choice?kind=performer&id=7792&ref=sha256%3Aupload-image');
+  expect(input.accept).toContain('image/tiff');
+  expect(input.accept).toContain('image/webp');
+  expect(input.accept).toContain('image/avif');
   await reportSize(300, 400);
   await click(buttonNamed('用这一块'));
   await settle();
@@ -225,7 +232,7 @@ it('本机选的图在浏览器里预览着框，确认时按原字节发出去�
 });
 
 it('本机的图整张使用时不带框', async () => {
-  const calls = server(listing([]), { ref: '', source: 'upload', label: 'me.jpg', bases: [] });
+  const calls = server(listing([]), { ref: 'sha256:upload-image', source: 'upload', label: 'me.jpg', bases: [] });
   await openPicker();
   const file = new File([new Uint8Array([1, 2, 3])], 'me.jpg', { type: 'image/jpeg' });
   const input = document.querySelector<HTMLInputElement>('input[type=file]')!;
@@ -244,6 +251,7 @@ it('取景就失败时原因留在候选那一屏', async () => {
       : { ok: true, status: 200, json: async () => listing([]) }
   )));
   await openPicker();
+  await click(buttonNamed('图片地址'));
   await type(document.querySelector<HTMLInputElement>('input[aria-label="图片地址"]'), 'https://192.0.2.1/a.jpg');
   await click(buttonNamed('用这个地址'));
   await settle();
@@ -267,20 +275,62 @@ it('换不成时弹层留在原地，原因写在里面', async () => {
   expect(dialog()).not.toBeNull();
 });
 
-it('图库索引还没取过时只剩手填那两条路', async () => {
+it('图库索引尚未准备好时仍可从本机选图', async () => {
   server(listing([], { matched_names: [], index_age_hours: null, index_stale: true }));
   await openPicker();
   expect(cells()).toHaveLength(0);
-  expect(dialog()?.textContent).toContain('图库索引还没取过');
+  expect(dialog()?.textContent).not.toContain('图库索引');
   expect(buttonNamed('从本机选图片')).not.toBeNull();
   expect(document.querySelector('input[type=file]')).not.toBeNull();
 });
 
-it('过期的图库索引说出多久没更新，不说成还没取过', async () => {
-  server(listing([], { matched_names: [], index_age_hours: 124, index_stale: true }));
+it('索引准备完成后在当前弹层自动显示图库候选', async () => {
+  let calls = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true, status: 200,
+    json: async () => ++calls === 1
+      ? listing([], { index_refreshing: true, index_age_hours: null, index_stale: true })
+      : listing([choice()], { index_refreshing: false }),
+  })));
   await openPicker();
-  expect(dialog()?.textContent).toContain('图库索引 5 天没更新');
-  expect(dialog()?.textContent).not.toContain('还没取过');
+  expect(dialog()?.textContent).toContain('正在更新图库索引');
+  await vi.waitFor(() => expect(cells()).toHaveLength(1), { timeout: 2500 });
+  expect(dialog()?.textContent).not.toContain('正在更新图库索引');
+  const finished = calls;
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  expect(calls).toBe(finished);
+});
+
+it('索引刷新请求失败时停止轮询并允许手动重试', async () => {
+  let calls = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    if (++calls > 1) throw new Error('服务连接中断');
+    return { ok: true, status: 200, json: async () => listing([], {
+      index_refreshing: true, index_age_hours: null, index_stale: true,
+    }) };
+  }));
+  await openPicker();
+  await vi.waitFor(() => expect(buttonNamed('立即重试')).not.toBeNull(), { timeout: 2500 });
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  expect(calls).toBe(2);
+});
+
+it('过期索引在重新打开弹层时读取当前候选', async () => {
+  let calls = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true, status: 200,
+    json: async () => ++calls === 1
+      ? listing([], { index_refreshing: false, index_error: '连接中断', index_age_hours: null, index_stale: true })
+      : listing([choice()], { index_refreshing: false }),
+  })));
+  const { host } = await openPicker();
+  expect(dialog()?.textContent).toContain('图库索引读取失败');
+  await click(dialog()?.querySelector('button[aria-label="关闭"]'));
+  await settle();
+  await click(host.querySelector('button'));
+  await settle();
+  expect(calls).toBe(2);
+  expect(cells()).toHaveLength(1);
 });
 
 it('按好多个名字找到时说明只点名前两个，余下的报个数', async () => {
@@ -294,11 +344,13 @@ it('按好多个名字找到时说明只点名前两个，余下的报个数', a
   expect(cells()[0]?.getAttribute('title')).toContain('按「葵司 (AV女優)」找到');
 });
 
-it('一张候选也没有时不留网格那一带，手填那两条路照旧在', async () => {
+it('没有候选图时默认从本机选图，也可切换到图片地址', async () => {
   server(listing([], { matched_names: [] }));
   await openPicker();
   expect(document.querySelector('[role="listbox"]')).toBeNull();
   expect(buttonNamed('从本机选图片')).not.toBeNull();
+  expect(document.querySelector('input[aria-label="图片地址"]')).toBeNull();
+  await click(buttonNamed('图片地址'));
   expect(document.querySelector('input[aria-label="图片地址"]')).not.toBeNull();
 });
 
@@ -312,7 +364,7 @@ it('候选没取到时原因旁边有「重试」，点了再取一遍', async (
   expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('候选读不出来');
   expect(document.querySelector('[role="listbox"]')).toBeNull();
   fail = false;
-  await click(buttonNamed('重试'));
+  await click(buttonNamed('立即重试'));
   await settle();
   expect(fetched).toHaveBeenCalledTimes(2);
   expect(cells()).toHaveLength(1);
@@ -329,7 +381,31 @@ it('提交失败的原因旁边不给「重试」：重来的是那颗提交键�
   await click(cells()[0]);
   await settle();
   expect(dialog()?.querySelector('[role="alert"]')).not.toBeNull();
-  expect(buttonNamed('重试')).toBeNull();
+  expect(buttonNamed('立即重试')).toBeNull();
+});
+
+it('保存失败返回候选并重新选图时只显示当前操作的错误', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.startsWith('/api/avatar-pick')) {
+      return { ok: false, status: 400, json: async () => ({ error: '图片数据不完整或无法解码' }) };
+    }
+    return { ok: true, status: 200, json: async () => input.startsWith('/api/avatar-frame')
+      ? choice(FRAMED) : listing([choice()]) };
+  }));
+  await openPicker();
+  await click(cells()[0]);
+  await settle();
+  await reportSize(300, 400);
+  await click(buttonNamed('用这一块'));
+  await settle();
+  expect(dialog()?.textContent).toContain('图片数据不完整或无法解码');
+  await click(dialog()?.querySelector('button[aria-label="返回备选图片"]'));
+  await settle();
+  expect(dialog()?.textContent).not.toContain('图片数据不完整或无法解码');
+  await click(cells()[0]);
+  await settle();
+  expect(dialog()?.querySelector('[role="alert"]')).toBeNull();
+  expect(buttonNamed('用这一块')).not.toBeNull();
 });
 
 it('合演作品的格子标出人数，框选时提醒先找到她自己的脸', async () => {
@@ -342,7 +418,7 @@ it('合演作品的格子标出人数，框选时提醒先找到她自己的脸'
   expect(cell?.textContent).toContain('15 人');
   expect(cell?.getAttribute('title')).toContain('15 人合演');
   await click(cell);
-  expect(dialog()?.textContent).toContain('DVAJ-495：15 人合演，先找到她自己的脸');
+  expect(dialog()?.textContent).toContain('DVAJ-495：15 人合演，先找到她的脸');
 });
 
 it('账号的作品画面格子在说明里注明是代表作画面、非本人', async () => {
@@ -376,8 +452,8 @@ it('候选回来之前网格里是同一种格子的骨架，回来之后换成�
   expect(cells()).toHaveLength(1);
 });
 
-it('一格的图到了才揭开，取不到时撤掉图、揭开空底', async () => {
-  server(listing([choice(), choice({ ref: 'sha256:abc', source: 'history', label: 'twitter' })]));
+it('候选图未取得时显示重试，重试成功后才进入框选', async () => {
+  const calls = server(listing([choice(), choice({ ref: 'sha256:abc', source: 'history', label: 'twitter' })]));
   await openPicker();
   const [first, second] = cells();
   const layers = (cell: HTMLElement | undefined) =>
@@ -390,6 +466,15 @@ it('一格的图到了才揭开，取不到时撤掉图、揭开空底', async (
   expect(second?.querySelector('[data-choice-lost]')).not.toBeNull();
   expect(second?.querySelector('.reveal-skeleton')?.hasAttribute('data-revealed')).toBe(true);
   expect(second?.textContent).toContain('twitter');
+  expect(second?.textContent).toContain('图片加载失败，点击重试');
+  await click(second);
+  expect(calls).toHaveLength(1);
+  expect(second?.querySelector('img')).not.toBeNull();
+  expect(second?.querySelector('[data-choice-lost]')).toBeNull();
+  await act(async () => { second?.querySelector('img')?.dispatchEvent(new Event('load')) });
+  await click(second);
+  await settle();
+  expect(sent(calls, 1)[0]).toBe('/api/avatar-frame');
 });
 
 it('封面格子在取景区里取一块 3:4，图库人像照旧铺满', async () => {
@@ -428,6 +513,7 @@ it('按番号取来的封面直接进框选，默认框就是脸那一块，交�
     return { ok: true, status: 200, json: async () => answer };
   }));
   await openPicker();
+  await click(buttonNamed('番号封面'));
   expect(buttonNamed('取封面来框')?.disabled).toBe(true);
   const input = document.querySelector<HTMLInputElement>('input[aria-label="番号"]');
   await type(input, ' abw-999 ');
@@ -457,6 +543,7 @@ it('番号取不到封面时原因留在弹层里', async () => {
       : { ok: true, status: 200, json: async () => listing([]) }
   )));
   await openPicker();
+  await click(buttonNamed('番号封面'));
   await type(document.querySelector<HTMLInputElement>('input[aria-label="番号"]'), 'ABW-999');
   await click(buttonNamed('取封面来框'));
   await settle();
@@ -531,7 +618,7 @@ it('框错了能返回备选图片，回去还是那一屏', async () => {
   await openPicker();
   await click(cells()[0]);
   await settle();
-  await click(buttonNamed('返回备选图片'));
+  await click(dialog()?.querySelector('button[aria-label="返回备选图片"]'));
   await settle();
   expect(cells()).toHaveLength(1);
   expect(calls).toHaveLength(1);

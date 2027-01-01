@@ -8,9 +8,11 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from peach import downloads_pikpak_browser as pb
+from peach import interface_text
 from peach.browser_transport import BrowserUnavailable
 
 KEY = "credentials_YUMx5nI8ZU8Ap8pm"
@@ -107,13 +109,30 @@ class BrowserLoginTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         return login.status()
 
+    def test_proxy_setup_failure_finishes_the_login_without_a_browser(self):
+        login, _ = self.make(FakeBrowser([]))
+        with patch.object(login, '_browser', side_effect=BrowserUnavailable('代理配置不可用')):
+            login.start()
+            status = self.finish(login)
+        self.assertEqual(status['state'], pb.FAILED)
+        self.assertIn('代理配置不可用', status['message'])
+
+    def test_browser_login_uses_the_saved_proxy_from_its_secrets_root(self):
+        from peach import peach_proxy
+        with patch.object(peach_proxy, 'client_options', return_value={'trust_env': False, 'proxy': 'http://127.0.0.1:17890'}) as options, \
+                patch.object(pb, '_Browser') as factory:
+            pb._attended_browser('chrome.exe', Path('C:/fake/secrets/browser-pikpak'))
+        options.assert_called_once_with(Path('C:/fake/secrets'))
+        self.assertEqual(factory.call_args.args[2], ('--proxy-server=http://127.0.0.1:17890',))
+
     def test_the_page_credentials_are_stored_with_the_client_from_the_key_and_then_forgotten(self):
         browser = FakeBrowser([None, RuntimeError("Execution context was destroyed"), json.dumps(CAPTURE)])
         login, made = self.make(browser)
         with self.assertNoLogs(pb.LOGGER, level="WARNING"):
             self.assertEqual(login.start()["state"], pb.WAITING)
             status = self.finish(login)
-        self.assertEqual(status, {"state": pb.DONE, "message": "已用浏览器登录 PikPak"})
+        self.assertEqual(status, {"state": pb.DONE, "message": "已用浏览器登录 PikPak",
+                                  "message_code": "labels.downloadsPikpakBrowser.done", "message_params": {}})
         self.assertEqual(made[0][1], Path("C:/fake/secrets/browser-pikpak"))
         self.assertEqual(self.saved, [{
             "refresh_token": "page-refresh", "access_token": "page-access", "expires_at": "1790935200",
@@ -139,7 +158,7 @@ class BrowserLoginTests(unittest.TestCase):
         self.assertIs(script, pb._FORGET_ON_FIRST_DOCUMENT)
 
     def test_closing_the_window_cancels_the_login(self):
-        browser = FakeBrowser([None, ConnectionError("浏览器关闭了调试连接")])
+        browser = FakeBrowser([None, ConnectionError("browser closed the debugging connection")])
         login, _made = self.make(browser)
         login.start()
         self.assertEqual(self.finish(login)["state"], pb.CANCELLED)
@@ -160,6 +179,8 @@ class BrowserLoginTests(unittest.TestCase):
         status = self.finish(login)
         self.assertEqual(status["state"], pb.TIMEOUT)
         self.assertIn("用浏览器登录", status["message"])
+        english = interface_text.text(f"server:{status['message_code']}", status["message_params"], language="en")
+        self.assertIn("Sign in with browser", english)
         self.assertTrue(browser.closed)
 
     def test_cancel_returns_at_once_and_the_thread_closes_the_window(self):
@@ -187,7 +208,7 @@ class BrowserLoginTests(unittest.TestCase):
         self.assertFalse(login.available())
         with self.assertRaises(ValueError) as caught:
             login.start()
-        self.assertIn("账号密码", str(caught.exception))
+        self.assertEqual(str(caught.exception), interface_text.text("server:errors.downloadsPikpakBrowser.browserMissing"))
         self.assertEqual(made, [])
 
     def test_a_browser_that_does_not_start_is_a_failure_to_poll(self):

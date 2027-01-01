@@ -9,7 +9,7 @@
 
 **本文不登记进 `docs/reference-sources.json`**：它是对一个固定 revision 下十来个源码文件的一次性
 只读实证，不是需要跟踪漂移的单份可变 Markdown，也没有一份与之一一对应的
-`docs/reference-snapshots/upstream/` 原文。同一个 revision 已由 `amane-content-routes` 那一条登记，
+上游文件。同一个 revision 已由 `amane-content-routes` 那一条登记，
 要跟踪上游时按它重新克隆即可。
 
 ## 一句话

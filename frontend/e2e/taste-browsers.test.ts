@@ -46,16 +46,19 @@ describe('口味浏览器来源', () => {
       await sources.getByRole('textbox', { name: '资料目录或历史文件', exact: true }).fill('C:/Demo/Custom/User Data');
       await sources.getByRole('button', { name: '添加', exact: true }).click();
       await sources.getByText('演示浏览器', { exact: true }).waitFor();
-      await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).click();
-      const dialog = page.getByRole('dialog', { name: '停止读取 Aside', exact: true });
-      await dialog.getByRole('button', { name: '停止读取', exact: true }).click();
-      await sources.getByText('已停止读取', { exact: true }).waitFor();
-      await sources.getByRole('button', { name: '启用 Aside', exact: true }).click();
-      await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).waitFor();
-      await sources.getByRole('button', { name: '删除 Aside', exact: true }).click();
-      await page.getByRole('dialog', { name: '删除 Aside', exact: true }).getByRole('button', { name: '删除浏览器来源', exact: true }).click();
-      await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).waitFor({ state: 'hidden' });
-      assert.equal(await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).count(), 0);
+      const aside = sources.locator('[data-taste-source="browser"]').filter({ has: page.getByText('Aside', { exact: true }) });
+      const counts = aside.getByText('25 条历史 · 7 枚书签', { exact: true });
+      const paused = aside.getByText('已暂停，已有记录保留。', { exact: true });
+      await aside.getByRole('button', { name: '停止读取 Aside', exact: true }).click();
+      await paused.waitFor();
+      await counts.waitFor();
+      await aside.getByRole('button', { name: '启用 Aside', exact: true }).click();
+      await aside.getByRole('button', { name: '停止读取 Aside', exact: true }).waitFor();
+      await paused.waitFor({ state: 'hidden' });
+      await counts.waitFor();
+      await aside.getByRole('button', { name: '删除 Aside', exact: true }).click();
+      await page.getByRole('alertdialog', { name: '删除 Aside', exact: true }).getByRole('button', { name: '按住删除浏览器来源', exact: true }).press('Enter', { delay: 2100 });
+      await aside.waitFor({ state: 'detached' });
       assert.deepEqual(requests, ['add', 'disable', 'enable', 'delete_browser']);
       const geometry = await layout(page);
       assert.ok(geometry.scrollWidth <= geometry.viewportWidth, JSON.stringify(geometry));
@@ -85,23 +88,32 @@ describe('口味浏览器来源', () => {
         await route.fulfill({ json: { removed: 1284, dashboard: data() } });
       });
       await page.reload(); await settle(page);
+      const tabs = page.getByRole('tab', { name: '浏览器记录', exact: true }).locator('..');
+      const drop = page.getByRole('group', { name: '导入历史文件', exact: true });
+      const range = page.getByRole('button', { name: /全部时间/ }).first();
+      const controls = await Promise.all([tabs, range, drop].map(control => control.boundingBox()));
+      const [track] = controls;
+      assert.ok(track && controls.every(control => control?.height === track.height));
+      if (!viewport.mobile) assert.ok(controls.every(control => control?.y === track.y));
+      await page.getByText('暂无浏览线索', { exact: true }).waitFor();
       await page.getByRole('button', { name: '更多取得浏览记录的方式', exact: true }).click();
       const chooser = page.waitForEvent('filechooser');
-      await page.getByRole('button', { name: '导入书签文件', exact: true }).click();
+      await page.getByRole('menuitem', { name: '导入书签文件', exact: true }).click();
       await (await chooser).setFiles({ name: '书签.html', mimeType: 'text/html',
         buffer: Buffer.from('<!DOCTYPE NETSCAPE-Bookmark-file-1><DL></DL>') });
       await page.getByText('导入文件 · desktop · 1,284 枚书签', { exact: true }).waitFor();
       const footer = page.getByText('2 个数据源 · 10/12–10/17', { exact: true });
       const footerStyle = await footer.evaluate(element => ({ height: element.getBoundingClientRect().height,
-        line: parseFloat(getComputedStyle(element).lineHeight), whitespace: getComputedStyle(element).whiteSpace }));
-      assert.equal(footerStyle.whitespace, 'nowrap');
-      assert.ok(footerStyle.height <= footerStyle.line + 1);
+        line: parseFloat(getComputedStyle(element).lineHeight), clipped: element.scrollHeight > element.clientHeight + 1 }));
+      assert.equal(footerStyle.clipped, false, '卡底说明被截断');
+      /* 手机两列的窄卡里说明折到第二行完整显示；桌面卡宽放得下，仍是一行。 */
+      assert.ok(footerStyle.height <= footerStyle.line * (viewport.mobile ? 2 : 1) + 1, '卡底说明行数超出');
       const geometry = await layout(page);
       assert.ok(geometry.scrollWidth <= geometry.viewportWidth, JSON.stringify(geometry));
       await page.screenshot({ path: `../build/taste-bookmarks-${viewport.name}.png` });
       await page.getByRole('button', { name: '移除 Chrome 与 Firefox 收藏的创作者与作品书签.html', exact: true }).click();
       await page.getByRole('dialog', { name: '移除口味数据源', exact: true })
-        .getByRole('button', { name: '移除口味数据源', exact: true }).click();
+        .getByRole('button', { name: '按住移除口味数据源', exact: true }).press('Enter', { delay: 2100 });
       await page.getByText('还没有数据源', { exact: true }).waitFor();
       assert.deepEqual(problems, []);
     } finally { await page.context().close(); }

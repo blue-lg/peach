@@ -19,12 +19,13 @@ export function indexPath({ kind, q, scope, view, category }: IndexRoute): strin
 }
 
 /** 公司认自有标识；人的代表作头像保留服务端的占位说明与人脸取景。 */
-export function personAvatar(item: IndexPerson & Pick<FaceRef, 'logo_version'>, kind: string, big: boolean): PersonAvatar {
+export function personAvatar(item: IndexPerson & Pick<FaceRef, 'logo_version' | 'user_image' | 'representative_cover'>, kind: string, big: boolean): PersonAvatar {
   const id = item.entity_id || item.id;
   const company = kind === 'studio' || kind === 'agency';
   return {
     html: avatarInner(item.k, id ? { id, has_image: item.has_image, image_version: item.image_version,
-      logo_version: item.logo_version, avatar_stand_in: item.avatar_stand_in } : null,
+      logo_version: item.logo_version, avatar_stand_in: item.avatar_stand_in,
+      user_image: item.user_image, representative_cover: item.representative_cover, fill_cover: kind === 'series' && !big } : null,
     item.has_avatar && !company ? item.rep : null, kind, item.mark, item.has_logo ? item.k : '',
     company && big ? 'large' : 'ring', company ? null : item.avatar_focus, true),
     face: faceOrigin(item.avatar_focus),
@@ -33,6 +34,7 @@ export function personAvatar(item: IndexPerson & Pick<FaceRef, 'logo_version'>, 
 
 export function onlineAuthorRingHtml(author: OnlineAuthor): string {
   const name = String(author.k || '');
+  if (author.author_entity) return avatarInner(name, author.author_entity, null, 'creator');
   const initial = (name.match(/[A-Za-z0-9]/)?.[0] || Array.from(name)[0] || '?').toUpperCase();
   const image = author.avatar ? `<img src="${esc(author.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer" ${
     imageFallbackAttrs({ fallbacks: [author.avatar_fallback || ''] })}>` : '';

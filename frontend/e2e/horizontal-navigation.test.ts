@@ -50,8 +50,8 @@ describe('横向导航提示', () => {
       await scrollPositions(row);
       await opened.page.setViewportSize({ width: 1280, height: 844 });
       await opened.page.waitForFunction(() => {
-        const node = document.querySelector('[aria-labelledby="reviewcategories"]');
-        return node?.closest('[data-orientation]')?.getAttribute('data-orientation') === 'vertical';
+        const node = document.querySelector('[role="tablist"][aria-label="复核分类"]');
+        return node?.getAttribute('aria-orientation') === 'vertical';
       });
       assert.equal(await row.evaluate(node => getComputedStyle(node).maskImage), 'none');
       await opened.page.setViewportSize({ width: 390, height: 844 });
@@ -66,11 +66,22 @@ describe('横向导航提示', () => {
         return selected.left >= host.left - 1 && selected.right <= host.right + 1;
       });
       assert.ok(geometry, '键盘选中的分类没有进入可见范围');
+      const tabs = row.getByRole('tab');
+      await opened.page.keyboard.press('ArrowUp');
+      assert.equal(await tabs.last().getAttribute('aria-selected'), 'true');
+      await opened.page.keyboard.press('ArrowLeft');
+      assert.equal(await tabs.nth(-2).getAttribute('aria-selected'), 'true');
+      await opened.page.setViewportSize({ width: 1280, height: 844 });
+      await tabs.nth(-2).focus();
+      await opened.page.keyboard.press('ArrowRight');
+      assert.equal(await tabs.nth(-2).getAttribute('aria-selected'), 'true');
+      await opened.page.keyboard.press('ArrowDown');
+      assert.equal(await tabs.last().getAttribute('aria-selected'), 'true');
       assert.deepEqual(opened.problems, []);
     } finally { await opened.close() }
   });
 
-  it('标签类型和首字导航都显示左右提示，放宽后取消首字提示', { timeout: 60_000 }, async () => {
+  it('标签类型通过下拉菜单筛选，首字导航按宽度显示横滚提示', { timeout: 60_000 }, async () => {
     const opened = await visit(browser, '/tags', MOBILE, async page => {
       await page.route('**/api/index?**', route => route.fulfill({ json: {
         items: Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (letter, at) => ({ k: `${letter}标签`, n: at + 1, cat: 'general' })),
@@ -80,10 +91,14 @@ describe('横向导航提示', () => {
     });
     try {
       const page = opened.page;
-      const row = page.getByRole('group', { name: '标签类型' });
-      await row.waitFor();
+      const category = page.locator('[data-table-column-filter="index-tag-category"]');
+      await category.waitFor();
       await settle(page);
-      await scrollPositions(row);
+      await category.click();
+      const categories = page.getByRole('dialog', { name: '标签类型' });
+      await categories.locator('[data-filter-option="general"]').waitFor();
+      await page.keyboard.press('Escape');
+      await categories.waitFor({ state: 'hidden' });
       const alphabet = page.getByRole('navigation', { name: '按首字跳转' });
       await scrollPositions(alphabet);
       await page.setViewportSize({ width: 1600, height: 900 });

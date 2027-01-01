@@ -21,7 +21,7 @@ import check_copy_final_state as checker  # noqa: E402
 class CopyFinalStateTests(unittest.TestCase):
     def test_project_markdown_passes_seiso_stable_rules(self):
         executable = shutil.which("seiso", path=str(Path(sys.executable).parent))
-        self.assertIsNotNone(executable, "缺少文档检查器，请按 docs/TESTING.md 安装开发依赖。")
+        self.assertIsNotNone(executable, "缺少文档检查器，请按 docs/zh-CN/dev/TESTING.md 安装开发依赖。")
         result = subprocess.run(
             [executable, "check", "--output-format", "concise"], cwd=ROOT,
             capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -70,6 +70,15 @@ class CopyFinalStateTests(unittest.TestCase):
         found = checker.scan_lines("sample.md", source, skip_code_fences=True)
         self.assertEqual([item.line for item in found], [5])
 
+    def test_markdown_rejects_vague_jargon_but_keeps_link_local(self):
+        source = "失败时兜底\n结果落盘\n```\n兜底\n```\n拒绝链路本地地址\n"
+        found = checker.scan_lines("sample.md", source, skip_code_fences=True)
+        self.assertEqual([(item.line, item.term, item.severity) for item in found],
+                         [(1, "兜底", "error"), (2, "落盘", "error")])
+
+    def test_source_comments_are_outside_the_markdown_jargon_rule(self):
+        self.assertEqual(checker.scan_python("sample.py", "# 失败时兜底\n"), [])
+
     def test_every_rule_reports_file_line_and_term(self):
         found = checker.scan_lines("sample.md", "# 曾经有另一种做法\n",
                                    skip_code_fences=True)
@@ -81,7 +90,9 @@ class CopyFinalStateTests(unittest.TestCase):
     def test_the_scan_covers_every_declared_surface(self):
         """扫描面写死成 glob 就会漏掉新目录，所以直接核对它收到了哪些文件。"""
         picked = {path.relative_to(ROOT).as_posix() for path in checker.targets(ROOT)}
-        for required in ("AGENTS.md", "README.md", "docs/WRITING.md",
+        for required in ("AGENTS.md", "CONTRIBUTING.md", "README.md", "docs/README.md", "docs/dev/WRITING.md",
+                         "docs/guide/SOURCES.md", "docs/deploy/OPERATIONS.md", "docs/maintain/RELEASING.md",
+                         "docs/zh-CN/README.md", "docs/zh-CN/dev/WRITING.md", "docs/zh-CN/maintain/RELEASING.md",
                          "web/index.html",
                          "src/peach/web_entity.py",
                          "tests/test_web_ui.py",
@@ -89,7 +100,7 @@ class CopyFinalStateTests(unittest.TestCase):
             self.assertIn(required, picked)
         self.assertFalse(any(path.startswith("frontend/src/") for path in picked))
         # ADR 正文的内容就是决策与被否掉的备选方案，本门槛不适用。
-        self.assertFalse(any(path.startswith("docs/adr/") for path in picked))
+        self.assertFalse(any(path.startswith(("docs/adr/", "docs/zh-CN/adr/")) for path in picked))
 
 
 if __name__ == "__main__":

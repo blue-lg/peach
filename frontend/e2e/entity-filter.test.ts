@@ -167,19 +167,23 @@ describe('实体页筛选浮层', () => {
     const opened = await openPerformer(browser);
     try {
       const { page, stubs } = opened;
-      assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view][aria-pressed="true"]'), '视图键');
-      assertCovers(await glideOver(page, '[data-view-glide=""]', '[data-entity-state][aria-pressed="true"]'), '观看状态');
+      assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view][aria-checked="true"]'), '视图键');
+      assertCovers(await glideOver(page, '[data-view-glide=""]', '[data-entity-state][aria-checked="true"]'), '观看状态');
       stubs.hold();
       await page.locator('[data-entity-state="fresh"]').click();
       const pressed = await page.evaluate(() => ({
-        state: document.querySelector('[data-entity-state="fresh"]')?.getAttribute('aria-pressed'),
+        state: document.querySelector('[data-entity-state="fresh"]')?.getAttribute('aria-checked'),
         busy: document.querySelector('[data-entity-filter-glass] [data-filter-row="bottom"]')?.getAttribute('aria-busy'),
-        shimmer: !!document.querySelector('[data-entity-readout] [data-skeleton="count"]'),
+        shimmer: !!document.querySelector('[data-entity-readout] [data-async-text][aria-busy="true"] > [data-async-text-skeleton]'),
+        retained: document.querySelector('[data-entity-readout] [data-async-text-value]')?.getAttribute('aria-hidden'),
       }));
-      assert.deepEqual(pressed, { state: 'true', busy: 'true', shimmer: true }, '按下态要等请求回来才到位');
-      assertCovers(await glideOver(page, '[data-view-glide=""]', '[data-entity-state="fresh"]'), '换过去的观看状态');
+      assert.deepEqual(pressed, { state: 'true', busy: 'true', shimmer: true, retained: 'true' }, '按下态和读数等待态当场到位');
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-entity-readout] [data-async-text-skeleton]')!).opacity === '1');
+      assertCovers(await glideOver(page, '[data-entity-filter-glass] > [data-view-glide=""]', '[data-entity-state="fresh"]'), '换过去的观看状态');
       stubs.release();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24' }).waitFor({ timeout: 15_000 });
+      await page.waitForFunction(() => !document.querySelector('[data-entity-readout] [data-async-text][aria-busy="true"]')
+        && getComputedStyle(document.querySelector('[data-entity-readout] [data-async-text-skeleton]')!).opacity === '0');
       assert.match(page.url(), /[?&]state=fresh/);
       assert.match(stubs.itemQueries.at(-1)!, /state=fresh/);
       assert.deepEqual(unexpected(opened), []);
@@ -188,19 +192,23 @@ describe('实体页筛选浮层', () => {
     }
   });
 
-  it('换排序当场按下并画出方向箭头，再点一次翻方向，JAV 版式切换不发请求', { timeout: 60_000 }, async () => {
+  it('排序菜单选择方向，JAV 版式切换不发请求', { timeout: 60_000 }, async () => {
     const opened = await openPerformer(browser);
     try {
       const { page, stubs } = opened;
       stubs.hold();
       await page.locator('[data-entity-sort="rating"]').click();
-      assert.equal(await page.locator('[data-entity-sort="rating"]').getAttribute('aria-pressed'), 'true');
-      assert.equal(await page.locator('[data-entity-sort="new"]').getAttribute('aria-pressed'), 'false');
-      assert.equal(await page.locator('[data-entity-sort="rating"] svg').count(), 1, '选中的排序键没有方向箭头');
+      await page.locator('[data-sort-direction-menu] [data-filter-option="desc"]').click();
+      assert.equal(await page.locator('[data-entity-sort="rating"]').getAttribute('data-sort-current'), 'true');
+      assert.equal(await page.locator('[data-entity-sort="new"]').getAttribute('data-sort-current'), 'false');
+      const visibleArrows = await page.locator('[data-entity-sort="rating"] [data-icon-swap] svg').evaluateAll(nodes =>
+        nodes.filter(node => getComputedStyle(node.closest('[data-icon]') || node).opacity === '1').length);
+      assert.equal(visibleArrows, 1, '选中的排序键应显示一个方向');
       stubs.release();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24' }).waitFor({ timeout: 15_000 });
       assert.equal(await page.locator('[data-entity-sort="rating"]').getAttribute('aria-label'), '按评分从低到高排序');
       await page.locator('[data-entity-sort="rating"]').click();
+      await page.locator('[data-sort-direction-menu] [data-filter-option="asc"]').click();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24' }).waitFor({ timeout: 15_000 });
       assert.match(page.url(), /[?&]dir=asc/);
       const before = stubs.itemQueries.length;
@@ -222,20 +230,20 @@ describe('实体页筛选浮层', () => {
     try {
       const { page } = opened;
       assert.equal(await page.locator('[data-entity-combo] [data-combo-chip]').count(), 0);
-      // 标签跟首页筛选条上那枚同一张脸：30px 高、`--tag-radius` 那一档 8px 圆角、一圈 1px 实线。
-      const face = await page.locator('[data-entity-tag="中出"]').evaluate((el) => {
-        const css = getComputedStyle(el);
-        return [el.getBoundingClientRect().height, css.borderTopLeftRadius, css.borderTopWidth, css.borderTopStyle];
-      });
-      assert.deepEqual(face, [30, '8px', '1px', 'solid']);
-      await page.locator('[data-entity-tag="中出"]').click();
-      assert.equal(await page.locator('[data-entity-tag="中出"]').getAttribute('aria-pressed'), 'true');
+      const tagTrigger = page.locator('[data-table-column-filter="entity-tags"]');
+      await tagTrigger.click();
+      await page.locator('[data-filter-option="中出"]').click();
+      await tagTrigger.click();
+      assert.equal(await page.locator('[data-filter-option="中出"]').getAttribute('aria-checked'), 'true');
+      await page.keyboard.press('Escape');
       await page.locator('[data-entity-combo] [data-combo-chip]', { hasText: '中出' }).waitFor();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24 · 已选 1 个标签' }).waitFor({ timeout: 15_000 });
       assert.match(decodeURIComponent(page.url()), /[?&]tag=中出/);
       await page.getByRole('button', { name: '撤掉 中出' }).click();
       await page.locator('[data-entity-readout]', { hasText: /^视频 · 24$/ }).waitFor({ timeout: 15_000 });
-      assert.equal(await page.locator('[data-entity-tag="中出"]').getAttribute('aria-pressed'), 'false');
+      await tagTrigger.click();
+      assert.equal(await page.locator('[data-filter-option="中出"]').getAttribute('aria-checked'), 'false');
+      await page.keyboard.press('Escape');
       assert.equal(await page.locator('[data-entity-combo] [data-combo-chip]').count(), 0);
       assert.doesNotMatch(page.url(), /[?&]tag=/);
       assert.deepEqual(unexpected(opened), []);
@@ -251,23 +259,23 @@ describe('实体页筛选浮层', () => {
       await page.locator('[data-media-view="photos"]').click();
       await page.locator('[data-entity-readout]', { hasText: /^照片/ }).waitFor({ timeout: 15_000 });
       const photos = await page.evaluate(() => ({
-        pressed: document.querySelector('[data-media-view="photos"]')?.getAttribute('aria-pressed'),
+        pressed: document.querySelector('[data-media-view="photos"]')?.getAttribute('aria-checked'),
         states: (document.querySelector('[data-entity-states]') as HTMLElement | null)?.hidden,
-        tags: document.querySelectorAll('[data-entity-tag]').length,
+        tags: document.querySelectorAll('[data-filter-tag]').length,
         combo: (document.querySelector('[data-entity-combo]') as HTMLElement | null)?.hidden,
         sorts: document.querySelectorAll('[data-entity-sort]').length,
         batch: document.querySelectorAll('[data-entity-batch]').length,
       }));
       assert.deepEqual(photos, { pressed: 'true', states: true, tags: 0, combo: true, sorts: 0, batch: 1 });
       assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view="photos"]'), '照片键');
-      assert.equal(await page.locator('[data-view-glide=""]').evaluate((node) => (node as HTMLElement).hidden), true,
+      assert.equal(await page.locator('[data-entity-filter-glass] > [data-view-glide=""]').evaluate((node) => (node as HTMLElement).hidden), true,
         '观看状态收起了，那块玻璃还亮着');
       await segment(page, '图片布局', 'fixed').click();
       await page.waitForFunction(() => document.querySelector('[data-local-wall]')?.getAttribute('data-layout') === 'fixed');
       await segment(page, '图片布局', 'masonry').click();
       await page.locator('[data-media-view="videos"]').click();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24 · 已选 1 个标签' }).waitFor({ timeout: 15_000 });
-      assert.equal(await page.locator('[data-entity-tag]').count(), TAGS.length);
+      assert.equal(await page.locator('[data-filter-tag]').count(), TAGS.length);
       assert.equal(await page.locator('[data-entity-combo] [data-combo-chip]').count(), 1);
       assert.deepEqual(unexpected(opened), []);
     } finally {
@@ -287,7 +295,7 @@ describe('实体页筛选浮层', () => {
         return { top: glass.getBoundingClientRect().top, sticky: parseFloat(getComputedStyle(glass).top) };
       });
       assert.ok(Math.abs(pinned.top - pinned.sticky) <= 1, `浮层没有吸住：上沿 ${pinned.top}，吸顶位置 ${pinned.sticky}`);
-      assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view][aria-pressed="true"]'), '吸顶时的视图键');
+      assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view][aria-checked="true"]'), '吸顶时的视图键');
       await page.evaluate(() => window.scrollTo(0, 0));
       await page.waitForFunction(() => !document.querySelector('[data-entity-filter-glass]')!.hasAttribute('data-stuck'),
         undefined, { timeout: 5_000 });
@@ -303,16 +311,16 @@ describe('实体页筛选浮层', () => {
       const { page } = opened;
       const roster = await page.evaluate(() => ({
         readout: document.querySelector('[data-entity-readout]')?.textContent,
-        pressed: document.querySelector('[data-media-view][aria-pressed="true"]')?.getAttribute('data-media-view'),
+        pressed: document.querySelector('[data-media-view][aria-checked="true"]')?.getAttribute('data-media-view'),
         views: [...document.querySelectorAll('[data-media-view]')].map((node) => node.getAttribute('data-media-view')),
         sorts: document.querySelectorAll('[data-entity-sort]').length,
-        tags: document.querySelectorAll('[data-entity-tag]').length,
+        tags: document.querySelectorAll('[data-filter-tag]').length,
         cards: document.querySelectorAll('#index [data-entity-body] [data-index-grid] > [data-index-cell]').length,
       }));
       assert.deepEqual(roster, { readout: '艺人 · 3', pressed: 'people', views: ['people', 'videos'], sorts: 0, tags: 0, cards: 3 });
       await page.locator('[data-media-view="videos"]').click();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24' }).waitFor({ timeout: 15_000 });
-      assert.equal(await page.locator('[data-entity-tag]').count(), AGENCY.tags.length);
+      assert.equal(await page.locator('[data-filter-tag]').count(), AGENCY.tags.length);
       assert.ok(await page.locator('[data-entity-sort]').count() > 0);
       assert.equal(await page.locator('[data-entity-layout][aria-label="JAV 卡片版式"]').count(), 0);
       assertCovers(await glideOver(page, '[data-view-glide="round"]', '[data-media-view="videos"]'), '视频键');
@@ -336,7 +344,7 @@ describe('实体页筛选浮层', () => {
       await page.waitForFunction(() => document.querySelector('[data-entity-scroll]')!.scrollLeft > 0);
       const keyAfter = await page.locator('[data-media-view="videos"]').boundingBox();
       assert.equal(keyAfter?.x, keyBefore?.x, '视图键跟着横滚走了');
-      await page.waitForFunction(() => (document.querySelector('[data-view-glide=""]') as HTMLElement).hidden,
+      await page.waitForFunction(() => (document.querySelector('[data-entity-filter-glass] > [data-view-glide=""]') as HTMLElement).hidden,
         undefined, { timeout: 5_000 });
       const glass = '[data-entity-filter-glass]';
       /* 方向判据按「上一个 y」算：壳在 scroll 事件里排一帧 rAF 才读 scrollY，两次滚动落进同一帧
@@ -376,13 +384,14 @@ describe('实体页筛选浮层', () => {
     try {
       const { page, stubs } = opened;
       await page.locator('[data-entity-readout]', { hasText: /^照片/ }).waitFor({ timeout: 15_000 });
-      assert.equal(await page.locator('[data-media-view="photos"]').getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('[data-media-view="photos"]').getAttribute('aria-checked'), 'true');
       assert.equal(await page.locator('[data-local-wall] [data-photo-index]').count(), PHOTOS.items.length);
       await page.locator('[data-media-view="videos"]').click();
       await page.locator('[data-entity-readout]', { hasText: /^视频 · 24$/ }).waitFor({ timeout: 15_000 });
       assert.doesNotMatch(page.url(), /[?&]media=/);
       const before = stubs.itemQueries.length;
-      await page.locator('[data-entity-tag="中出"]').click();
+      await page.locator('[data-table-column-filter="entity-tags"]').click();
+      await page.locator('[data-filter-option="中出"]').click();
       await page.locator('[data-entity-readout]', { hasText: '视频 · 24 · 已选 1 个标签' }).waitFor({ timeout: 15_000 });
       await settle(page);
       assert.equal(stubs.itemQueries.length - before, 1, `加一枚标签发了 ${stubs.itemQueries.length - before} 次作品请求`);

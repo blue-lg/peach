@@ -7,13 +7,14 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import replace
 from pathlib import Path
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from fastapi.testclient import TestClient
 
-from peach import media_processing_policy as policy, settings_file, strm
+from peach import access, media_processing_policy as policy, settings_file, strm
 from peach.api import create_app
 from peach.config import PeachSettings
 from peach.media_probe import probe_unmeasured
@@ -21,6 +22,17 @@ from peach.scan import medium_of, scan_location
 from peach.strm_stream import StrmResources, rewrite_playlist
 from support.ledger import fresh_ledger
 from support.web import route_client
+from support.stalls import elapsed, stalled_mount
+
+
+@contextmanager
+def addressed_client(app, address):
+    """按客户端地址发请求。本机配置接口按 IP 判来源，默认客户端名 `testclient` 不是 IP，判为非本机。"""
+    client = TestClient(app, client=(address, 12345))
+    try:
+        yield client
+    finally:
+        client.close()
 
 
 class StrmTextTests(unittest.TestCase):
@@ -45,6 +57,28 @@ class StrmTextTests(unittest.TestCase):
                     strm.read_target(self.path)
                 self.assertNotIn('secret', str(caught.exception))
 
+    def test_a_stuck_pointer_file_is_refused_within_the_deadline(self):
+        self.path.write_text('https://example.com/a.mp4', encoding='utf-8')
+        with stalled_mount(self.path):
+            seconds, result = elapsed(strm.read_target, self.path)
+        self.assertLess(seconds, 3)
+        self.assertIsInstance(result, ValueError)
+        self.assertEqual(result.code, 'errors.strm.fileTimedOut')
+
+    def test_missing_unreadable_and_invalid_utf8_pointers_report_their_causes(self):
+        with self.assertRaises(ValueError) as caught:
+            strm.read_target(self.path)
+        self.assertEqual(caught.exception.code, 'errors.strm.fileMissing')
+        with patch('peach.media_io.bounded', side_effect=PermissionError('private location')):
+            with self.assertRaises(ValueError) as caught:
+                strm.read_target(self.path)
+        self.assertEqual(caught.exception.code, 'errors.strm.filePermissionDenied')
+        self.assertNotIn('private location', str(caught.exception))
+        self.path.write_bytes(b'\xff')
+        with self.assertRaises(ValueError) as caught:
+            strm.read_target(self.path)
+        self.assertEqual(caught.exception.code, 'errors.strm.fileEncodingInvalid')
+
     def test_strm_and_iso_are_catalogued_without_background_probe(self):
         db = fresh_ledger(self.root)
         with closing(sqlite3.connect(db)) as connection, connection:
@@ -52,7 +86,7 @@ class StrmTextTests(unittest.TestCase):
                 self.assertEqual(medium_of(name), 'video')
                 connection.execute('INSERT INTO asset(id,location,path,name,medium) VALUES(?,?,?,?,?)',
                                    (index, 'local', 'R:\\media\\' + name, name, 'video'))
-        measured = (10, 1280, 720, 'h264', 24, None, '速食', '横屏', '720P', 3)
+        measured = (10, 1280, 720, 'h264', 24, None, 'quick', 'landscape', '720P', 3)
         with patch('peach.media_probe.measure', return_value=measured) as measure:
             policy.save(self.root, True)
             self.assertEqual(probe_unmeasured(db, 'ffprobe', 'local', 'R:\\media'), 1)
@@ -271,7 +305,7 @@ class StrmPlaybackTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_policy_endpoint_stops_timeline_without_touching_ledger(self):
-        with route_client(self.app) as client:
+        with addressed_client(self.app, '127.0.0.1') as client:
             response = client.post('/api/media-processing', json={'metadata_only': True})
             self.assertEqual(response.status_code, 200)
             self.assertTrue(client.get('/api/media-processing').json()['metadata_only'])
@@ -279,6 +313,44 @@ class StrmPlaybackTests(unittest.TestCase):
             self.assertEqual(client.post('/api/media-processing', json={'metadata_only': 'yes'}).status_code, 400)
             self.assertFalse(client.post('/api/media-processing', json={'metadata_only': False}).json()['metadata_only'])
         self.assertEqual(json.loads((self.root / 'state' / 'timeline-thumbnails.json').read_text())['mode'], 'off')
+
+    def test_machine_media_settings_only_answer_the_machine_running_peach(self):
+        refused = '请在运行 Peach 的电脑上打开配置'
+        for path in ('/api/media-processing', '/api/thumbnail-jobs'):
+            with self.subTest(path=path), addressed_client(self.app, '192.0.2.50') as client:
+                for response in (client.get(path), client.post(path, json={'playback_acceleration': 'software', 'mode': 'off'})):
+                    self.assertEqual((response.status_code, response.json()['error']), (403, refused))
+        self.assertEqual(policy.acceleration(self.root / 'state'), 'auto')
+        with addressed_client(self.app, '127.0.0.1') as client:
+            self.assertEqual(client.get('/api/thumbnail-jobs').status_code, 200)
+            self.assertEqual(client.post('/api/media-processing', json={'playback_acceleration': 'software'}).status_code, 200)
+        self.assertEqual(policy.acceleration(self.root / 'state'), 'software')
+
+    def test_open_access_still_keeps_machine_media_settings_local(self):
+        self.app.state.settings = replace(self.app.state.settings, token='password', access_path=self.root / 'access.json')
+        access.save(self.root / 'access.json', '')
+        with addressed_client(self.app, '192.0.2.50') as client:
+            # 开放访问下这台远程设备已经算登录了：同一个客户端读别的接口照常 200。
+            self.assertEqual(client.get('/api/settings').status_code, 200)
+            response = client.post('/api/media-processing', json={'playback_acceleration': 'software'})
+            self.assertEqual((response.status_code, response.json()['error']), (403, '请在运行 Peach 的电脑上打开配置'))
+        self.assertEqual(policy.acceleration(self.root / 'state'), 'auto')
+
+    def test_media_acceleration_is_a_live_device_preference_and_preserves_preview_policy(self):
+        with addressed_client(self.app, '127.0.0.1') as client:
+            self.assertEqual(client.get('/api/media-processing').json()['playback_acceleration'], 'auto')
+            self.assertEqual(client.post('/api/media-processing', json={'playback_acceleration': 'software'}).status_code, 200)
+            self.assertEqual(client.get('/api/media-processing').json()['playback_acceleration'], 'software')
+            saved = client.post('/api/media-processing', json={'metadata_only': True}).json()
+            self.assertEqual(saved, {'metadata_only': True, 'preview_acceleration': 'auto', 'playback_acceleration': 'software',
+                                     'playback_max_height': 0})
+            self.assertEqual(client.post('/api/media-processing', json={'playback_acceleration': 'invalid'}).status_code, 400)
+            self.assertEqual(client.post('/api/media-processing', json={'preview_acceleration': 'software'}).json(),
+                             {'metadata_only': True, 'preview_acceleration': 'software', 'playback_acceleration': 'software',
+                              'playback_max_height': 0})
+            self.assertEqual(client.post('/api/media-processing', json={'playback_acceleration': 'auto'}).json(),
+                             {'metadata_only': True, 'preview_acceleration': 'software', 'playback_acceleration': 'auto',
+                              'playback_max_height': 0})
 
 
 class StrmPlaylistTests(unittest.TestCase):

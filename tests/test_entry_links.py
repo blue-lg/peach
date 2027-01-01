@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from peach import entry_links
+from peach.user_messages import UserValueError
 
 
 def ref(provider: str, external_id: str, kind: str = "performer") -> dict:
@@ -46,6 +47,52 @@ class EntryLinkAddressTests(unittest.TestCase):
         self.assertEqual([row["url"] for row in pages],
                          ["https://javdb.com/actors/d45k9",
                           "https://javdb.com/actors/ZX5z7"])
+
+    def test_the_page_credited_on_her_works_comes_before_a_name_backfilled_one(self):
+        """#271：旧艺名那页（白石アイリ）常年是空的，排第一会让人以为链接错了。"""
+        backfilled = ref("javdb", "MmbDR") | {"metadata_json": json.dumps({"source": "backfill_performer_entry_ids"})}
+        credited = ref("javdb", "bkxd") | {"metadata_json": json.dumps({"source": "javdb", "provider_id": "NNPJ-466"})}
+        rows = entry_links.build(entry_links.defaults(), "森日向子", [backfilled, credited])
+        self.assertEqual([row["url"] for row in rows if row["site"] == "javdb"],
+                         ["https://javdb.com/actors/bkxd", "https://javdb.com/actors/MmbDR"])
+
+    def test_a_name_matched_page_of_the_same_record_as_the_credited_one_is_dropped(self):
+        """#271：署名那页与按名字对上的那页都是有碼记录时，她在这一类只有署名那页。
+
+        白石アイリ 那页是旧艺名的空页，点开就是查无此人；订阅新作同样不能去拉它。
+        """
+        def page(external_id, **metadata):
+            return ref("javdb", external_id) | {"metadata_json": json.dumps(metadata)}
+
+        refs = [page("MmbDR", source="backfill_performer_entry_ids", uncensored=False),
+                page("bkxd", source="javdb", provider_id="NNPJ-466", uncensored=False)]
+        rows = entry_links.build(entry_links.defaults(), "森日向子", refs)
+        self.assertEqual([(row["label"], row["url"]) for row in rows if row["site"] == "javdb"],
+                         [("JavDB", "https://javdb.com/actors/bkxd")])
+        self.assertEqual(entry_links.javdb_actor_pages("森日向子", refs), ["https://javdb.com/actors/bkxd"])
+
+    def test_name_matched_pages_stay_when_the_record_differs_or_cannot_be_told(self):
+        def page(external_id, **metadata):
+            return ref("javdb", external_id) | {"metadata_json": json.dumps(metadata)}
+
+        backfill = {"source": "backfill_performer_entry_ids"}
+        cases = {
+            # 署名的是有碼那条，按名字对上的是同一人的無碼那条：两页都是她的。
+            "另一类记录": ([page("E26vd", **backfill, uncensored=True),
+                          page("pRMq", source="javdb", provider_id="MIDV-001", uncensored=False)],
+                         ["pRMq", "E26vd"]),
+            # 没记下记录类型，分不出是不是同一类。
+            "类型未知": ([page("MmbDR", **backfill),
+                        page("bkxd", source="javdb", provider_id="NNPJ-466", uncensored=False)],
+                       ["bkxd", "MmbDR"]),
+            # 同一类只有按名字对上的几页，没有署名可比，交给用户点开核对。
+            "没有署名": ([page("GydD", **backfill, uncensored=False),
+                        page("ZzOA", **backfill, uncensored=False)],
+                       ["GydD", "ZzOA"]),
+        }
+        for name, (refs, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(entry_links.provider_ids(refs)["javdb"], expected)
 
     def test_a_site_without_an_id_is_absent_instead_of_a_search_address(self):
         rows = entry_links.build(entry_links.defaults(), "深田えいみ",
@@ -288,10 +335,11 @@ class EntryLinkSettingsFileTests(unittest.TestCase):
         self.assertEqual(entry_links.read(self.root)["missav"]["host"], "missav.ai")
 
     def test_an_address_with_a_path_is_refused(self):
-        with self.assertRaises(ValueError) as caught:
+        with self.assertRaises(UserValueError) as caught:
             entry_links.save(self.root, self.body(
                 javdb={"host": "javdb.com/actors/{javdb_id}"}))
-        self.assertIn("只写域名本身", str(caught.exception))
+        self.assertEqual(caught.exception.code, "errors.entryLinks.hostShape")
+        self.assertEqual(caught.exception.params["example"], "javdb.com")
 
     def test_clearing_the_box_goes_back_to_the_default_domain(self):
         entry_links.save(self.root, self.body(missav={"host": "missav.ai"}))
@@ -336,6 +384,33 @@ class MissavDirectoryTests(unittest.TestCase):
                 rows = entry_links.build(entry_links.defaults(), canonical, [ref("javdb", "actor")],
                                          [alias(jp)], directory=directory)
                 self.assertEqual(next(row["url"] for row in rows if row["site"] == "missav"), address)
+
+    def test_a_han_current_name_recorded_by_directories_beats_a_former_name_alias(self):
+        """#271：r18 与 avwikidb 都把「森日向子」记成她的名字，可信来源的旧艺名不能顶替。"""
+        aliases = [alias("白石アイリ", "av_name@namewikis-20260924"), alias("朝比奈えみり", "auto:performer-alias@1")]
+        recorded = [ref("javdb", "bkxd"), ref("r18", "森日向子", "performer_name"),
+                    ref("avwikidb", "1") | {"metadata_json": json.dumps({"name": "森日向子", "kana": "もり ひなこ"})}]
+        for refs in (recorded[:2], [recorded[0], recorded[2]]):
+            with self.subTest(refs=[row["provider"] for row in refs]):
+                self.assertEqual(entry_links.japanese_name("森日向子", aliases, refs=refs), "森日向子")
+        self.assertEqual(entry_links.japanese_name("森日向子", aliases, refs=recorded[:1]), "白石アイリ")
+        # 记下的是日文字形时用资料里的写法，中文规范名只用来对上她。
+        self.assertEqual(entry_links.japanese_name("三上悠亚", [alias("ヒュージョン亀頭", "wiki")],
+                                                   refs=[ref("r18", "三上悠亜", "performer_name")]), "三上悠亜")
+        address = "https://missav.ws/dm127/cn/actresses/" + quote("森日向子")
+        directory = self.directory([{"name": "森日向子", "url": address},
+                                    {"name": "白石アイリ", "url": "https://missav.ws/dm31/cn/actresses/X"}], complete=True)
+        rows = entry_links.build(entry_links.defaults(), "森日向子", recorded, aliases, directory=directory)
+        self.assertEqual(next(row["url"] for row in rows if row["site"] == "missav"), address)
+
+    def test_a_recorded_name_without_a_directory_page_keeps_the_alias_page(self):
+        """资料记下的是她改名前的写法、名录里只有新艺名的页时，照旧链到别名挑出的那页。"""
+        address = "https://missav.ws/dm62/cn/actresses/" + quote("とみの伊織")
+        directory = self.directory([{"name": "とみの伊織", "url": address}], complete=True)
+        rows = entry_links.build(entry_links.defaults(), "富野伊织",
+                                 [ref("javdb", "a"), ref("r18", "富野伊織", "performer_name")],
+                                 [alias("とみの伊織", "wiki")], directory=directory)
+        self.assertEqual(next(row["url"] for row in rows if row["site"] == "missav"), address)
 
     def test_ambiguous_directory_names_have_no_missav_entry(self):
         directory = self.directory([

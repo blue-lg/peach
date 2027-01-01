@@ -7,6 +7,7 @@
  * 卡是媒体卡，不是 Board 的填充卡：透明底、无内边距，面只在封面那一块。纸边、翻页、
  * 徽标底色与叠放头像的让位几何写在 `../styles.css` 的 `[data-mix-*]` 那一组规则里：
  * 伪元素、`color-mix` 与相邻兄弟选择器在工具类里写不出来。 */
+import { cx } from '@/utils/cx';
 import { useCallback, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { avatarInner, representativeOf } from '@peach/card-art';
 import { firstGrapheme } from '@peach/legacy/core';
@@ -14,6 +15,8 @@ import { firstGrapheme } from '@peach/legacy/core';
 import { ArtSlot } from './art-slot';
 import { spriteGlyph } from './sprite-glyph';
 import { useStackFlip } from './use-stack-flip';
+import { useWorkContextMenu, type WorkContextOperation } from './work-context-menu';
+import { t } from '../../i18n';
 
 export { MIX_FLIP_FACES, MIX_FLIP_LEAD_MS, MIX_FLIP_MS } from './use-stack-flip';
 
@@ -53,6 +56,7 @@ export interface MixCardProps {
   openLabel: string;
   /** 署名行最右那一格：次要动作的菜单。 */
   menu?: ReactNode;
+  contextOperations?: WorkContextOperation[];
   /** 封面格的宽高比。不给就是 16:9；首页那张跟着这一屏卡片的版式走。 */
   ratio?: number;
   /** 静止封面改用遗留层拼的那段图片 HTML（番号作品的取景链要接管它），封面格同时带上作品卡
@@ -83,7 +87,7 @@ function Poster({ src }: { src: string }) {
 
 /** 圆框共用的那一副：38px 正圆，图铺满，首字母居中。 */
 const RING = 'relative inline-grid size-9.5 flex-none place-items-center overflow-hidden rounded-full'
-  + ' bg-background-secondary-default text-body-2-regular text-text-secondary'
+  + ' bg-media-placeholder text-body-2-regular text-text-secondary'
   + ' [&_img]:absolute [&_img]:inset-0 [&_img]:block [&_img]:size-full [&_img]:object-cover';
 
 /** 圆框里那段 HTML 由 `avatarInner` 拼：有图走图，没图退首字母，代表作头像查同一张代表作表。 */
@@ -91,14 +95,14 @@ function Avatars({ faces, fallback, onOpenEntity }: {
   faces: readonly MixCardFace[]; fallback: string; onOpenEntity: MixCardProps['onOpenEntity'];
 }) {
   if (!faces.length) {
-    return <span data-mix-initial="" aria-hidden className={`${RING} mt-0.5`}>{fallback}</span>;
+    return <span data-mix-initial="" aria-hidden className={cx(RING, 'mt-0.5')}>{fallback}</span>;
   }
   return (
     <div data-mix-avatars="">
       {faces.slice(0, 5).map((face) => (
-        <button key={`${face.kind}:${face.id}`} type="button" title={`打开资料页：${face.name}`}
-          aria-label={`打开资料页：${face.name}`} onClick={() => onOpenEntity(face.kind, face.name)}
-          className={`${RING} cursor-pointer outline-none`}
+        <button key={`${face.kind}:${face.id}`} type="button" title={t('shell:mixCard.openProfile', { name: face.name })}
+          aria-label={t('shell:mixCard.openProfile', { name: face.name })} onClick={() => onOpenEntity(face.kind, face.name)}
+          className={cx(RING, 'cursor-pointer outline-none')}
           dangerouslySetInnerHTML={{ __html: avatarInner(face.name, face, representativeOf(face.name), face.kind) }} />
       ))}
     </div>
@@ -107,9 +111,11 @@ function Avatars({ faces, fallback, onOpenEntity }: {
 
 export function MixCard({
   name, caption, count, poster, flipImages, canFlip, faces, onOpenEntity, onOpen, openLabel, menu,
-  ratio, artwork, artworkIdentity, relayoutArt, faceHtml, badge, glyph, wholeCard,
+  ratio, artwork, artworkIdentity, relayoutArt, faceHtml, badge, glyph, wholeCard, contextOperations,
   ...data
 }: MixCardProps & Record<`data-${string}`, string>) {
+  const contextMenu = useWorkContextMenu();
+  const context = contextOperations ? { key: name, operations: contextOperations } : undefined;
   const flip = useStackFlip({ load: flipImages, canFlip });
   /* 壳在滚动、换页和开多选时按 `_stopHover` 收掉一切悬停动效，这张卡的翻页也在其中。 */
   const stop = useRef(flip.onPointerLeave);
@@ -124,7 +130,10 @@ export function MixCard({
   return (
     <article {...data} ref={attach} data-mix-card="" onMouseEnter={flip.onPointerEnter}
       onMouseLeave={flip.onPointerLeave} onClick={wholeCard ? open : undefined}
+      onContextMenu={context ? event => contextMenu.onContextMenu(event, context) : undefined}
+      onKeyDown={context ? event => contextMenu.onKeyDown(event, context) : undefined}
       className="relative flex min-w-0 cursor-pointer flex-col gap-2">
+      {contextMenu.menu}
       <div data-mix-stack="" className="relative isolate rounded-surface">
         <div data-mix-cover="" data-media-pic={cover ? '' : undefined}
           style={ratio !== undefined ? { '--card-ratio': String(ratio) } as CSSProperties : undefined}
@@ -133,7 +142,7 @@ export function MixCard({
             ? <ArtSlot artwork={artwork} identity={artworkIdentity} relayout={relayoutArt} />
             : poster
               ? <Poster key={poster} src={poster} />
-              : <span className="text-caption-1-regular tracking-caps text-text-secondary uppercase">无预览</span>}
+              : <span className="text-caption-1-regular tracking-caps text-text-secondary uppercase">{t('shell:artworkGap.noPreview')}</span>}
           <div data-mix-faces="" hidden={!flip.faces.length}>
             {flip.faces.map((src, index) => (
               <div key={src} data-mix-face={index === flip.current ? 'on' : index === flip.leaving ? 'off' : ''}>
@@ -147,8 +156,8 @@ export function MixCard({
             className="absolute inset-0 z-1 cursor-pointer rounded-surface outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring disabled:cursor-default" />
           <span data-mix-badge=""
             className="absolute right-2.25 bottom-2.25 z-6 flex min-h-7 items-center gap-1.5 rounded-2lg px-2.25 py-1 text-caption-1-semibold text-text-white">
-            <PLAY aria-hidden className="size-3.75" />
-            {badge ?? `${count.toLocaleString()} 个视频`}
+            <PLAY aria-hidden className="size-(--icon-inline)" />
+            {badge ?? t('shell:mixCard.videoCount', { count: count })}
           </span>
         </div>
       </div>
@@ -157,7 +166,7 @@ export function MixCard({
           ? <span data-mix-glyph="" aria-hidden><PLAY /></span>
           : <Avatars faces={faces} fallback={firstGrapheme(name)} onOpenEntity={onOpenEntity} />}
         <div className="flex min-w-0 flex-1 flex-col">
-          <b data-mix-title="" className="truncate text-body-bold text-text-primary">{name}</b>
+          <span data-mix-title="" className="truncate text-body-medium text-text-primary">{name}</span>
           <span data-mix-caption="" className="mt-0.5 truncate text-caption-1-regular text-text-secondary">{caption}</span>
         </div>
         {menu}

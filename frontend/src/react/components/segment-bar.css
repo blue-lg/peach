@@ -1,0 +1,2 @@
+/* 分段条每段按数值分宽：数值经 `--segment-weight` 传进来，直接当 flex-grow 用。 */
+[data-segment-bar] > span { flex-grow: var(--segment-weight); }

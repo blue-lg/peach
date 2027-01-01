@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { configureHoverPreview, releaseHover, releaseHoverPreviews, wireHover } from '../../src/card-art/hover';
 
-const settings = { hoverDelaySeconds: 0, selecting: false, censored: false };
+const settings = { hoverDelaySeconds: 0, selecting: false, censored: false, enabled: true };
 
 function card(): HTMLElement {
   const el = document.createElement('div');
@@ -13,14 +13,16 @@ function card(): HTMLElement {
   return el;
 }
 
-const enter = (el: HTMLElement) => el.dispatchEvent(new MouseEvent('mouseenter'));
+const enter = (el: Element, relatedTarget: Element | null = null) =>
+  el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget }));
 const leave = (el: HTMLElement) => el.dispatchEvent(new MouseEvent('mouseleave'));
 
 beforeEach(() => {
-  Object.assign(settings, { hoverDelaySeconds: 0, selecting: false, censored: false });
+  Object.assign(settings, { hoverDelaySeconds: 0, selecting: false, censored: false, enabled: true });
   configureHoverPreview({
     selecting: () => settings.selecting,
     censored: () => settings.censored,
+    enabled: () => settings.enabled,
     delaySeconds: () => settings.hoverDelaySeconds,
   });
   vi.useFakeTimers();
@@ -41,6 +43,8 @@ describe('悬停放大设置', () => {
     leave(el);
     settings.hoverDelaySeconds = 3;
     enter(el);
+    expect(el.hasAttribute('data-previewing')).toBe(false);
+    el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('load'));
     expect(el.hasAttribute('data-previewing')).toBe(true);
     vi.advanceTimersByTime(2999);
     expect(el.hasAttribute('data-longhover')).toBe(false);
@@ -51,11 +55,26 @@ describe('悬停放大设置', () => {
     expect(el.hasAttribute('data-longhover')).toBe(false);
   });
 
+  it('移入署名时收起作品预览，回到封面时重新开始', () => {
+    const el = card();
+    el.insertAdjacentHTML('beforeend', '<div data-media-meta><button data-media-who>艺人</button></div>');
+    const picture = el.querySelector('[data-media-pic]')!;
+    const artist = el.querySelector('[data-media-who]')!;
+    wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
+    enter(artist);
+    expect(el.querySelector('img.ui-hvframes')).toBeNull();
+    enter(picture, artist);
+    expect(el.querySelector('img.ui-hvframes')).not.toBeNull();
+    enter(artist, picture);
+    expect(el.querySelector('img.ui-hvframes')).toBeNull();
+  });
+
   it('计时中关闭后不进入放大状态：延时到点时再读一次设置', () => {
     settings.hoverDelaySeconds = 3;
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     enter(el);
+    el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('load'));
     settings.hoverDelaySeconds = 0;
     vi.advanceTimersByTime(3000);
     expect(el.hasAttribute('data-longhover')).toBe(false);
@@ -63,6 +82,17 @@ describe('悬停放大设置', () => {
 });
 
 describe('远端源只扫接触印相', () => {
+  it('计费的本地或 SMB 来源也只用缓存预览帧', () => {
+    for (const location of ['local', 'smb']) {
+      const el = card();
+      wireHover(el, { id: 7, location, cost: 'metered', has_thumb: true });
+      enter(el);
+      expect(el.querySelector('video')).toBeNull();
+      expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=7&c=4');
+      leave(el);
+    }
+  });
+
   it('叠一层扫视图，不碰封面那张图；移开就撤掉', () => {
     const el = card();
     el.querySelector('[data-media-pic]')!.innerHTML = '<img class="poster cover" src="/cover?code=A">';
@@ -71,6 +101,9 @@ describe('远端源只扫接触印相', () => {
     enter(el);
     const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes');
     expect(layer?.getAttribute('src')).toBe('/poster?id=7&c=4');
+    expect(layer?.hidden).toBe(true);
+    layer?.dispatchEvent(new Event('load'));
+    expect(layer?.hidden).toBe(false);
     expect(el.querySelector('img.cover')?.getAttribute('src')).toBe('/cover?code=A');
     leave(el);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
@@ -84,6 +117,9 @@ describe('远端源只扫接触印相', () => {
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: true });
     enter(el);
     const layer = el.querySelector<HTMLImageElement>('img.ui-hvframes')!;
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(0);
+    layer.dispatchEvent(new Event('load'));
     vi.advanceTimersByTime(430);
     expect(preloads.map(img => img.getAttribute('src'))).toEqual(['/poster?id=7&c=5']);
     vi.advanceTimersByTime(430);
@@ -104,6 +140,39 @@ describe('远端源只扫接触印相', () => {
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: false });
     enter(el);
     expect(el.querySelector('img.ui-hvframes')).toBeNull();
+  });
+
+  it('首图失败撤掉图层和倒计时，保留封面；重新进入可以再取图', () => {
+    settings.hoverDelaySeconds = 3;
+    const el = card();
+    el.querySelector('[data-media-pic]')!.innerHTML = '<img class="cover" src="/cover?id=7">';
+    wireHover(el, { id: 7, location: '115', has_thumb: true });
+    enter(el);
+    el.querySelector('img.ui-hvframes')!.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(5000);
+    expect(el.querySelector('img.ui-hvframes')).toBeNull();
+    expect(el.hasAttribute('data-previewing')).toBe(false);
+    expect(el.hasAttribute('data-longhover')).toBe(false);
+    expect(el.querySelector('img.cover')?.getAttribute('src')).toBe('/cover?id=7');
+    leave(el); enter(el);
+    expect(el.querySelector('img.ui-hvframes')).not.toBeNull();
+  });
+
+  it('卡片换资源后撤掉旧图层、计时与监听，只请求当前资源', () => {
+    settings.hoverDelaySeconds = 3;
+    const el = card();
+    wireHover(el, { id: 7, location: '115', has_thumb: true });
+    enter(el);
+    const old = el.querySelector('img.ui-hvframes')!;
+    wireHover(el, { id: 8, location: '115', has_thumb: false });
+    old.dispatchEvent(new Event('load'));
+    enter(el); vi.advanceTimersByTime(5000);
+    expect(el.querySelector('img.ui-hvframes')).toBeNull();
+    expect(el.hasAttribute('data-longhover')).toBe(false);
+    wireHover(el, { id: 9, location: '115', has_thumb: true });
+    enter(el);
+    expect(el.querySelectorAll('img.ui-hvframes')).toHaveLength(1);
+    expect(el.querySelector('img.ui-hvframes')?.getAttribute('src')).toBe('/poster?id=9&c=4');
   });
 
   it('多选或遮挡时不起', () => {
@@ -139,6 +208,24 @@ describe('本地文件拉真视频', () => {
     expect(second.querySelector('video.hv')).not.toBeNull();
   });
 
+  it('预览视频取得首帧后才覆盖封面', () => {
+    const el = card();
+    wireHover(el, { id: 1, location: 'local' });
+    enter(el);
+    vi.advanceTimersByTime(340);
+    const video = el.querySelector<HTMLVideoElement>('video.hv')!;
+    let frame: (() => void) | undefined;
+    Object.defineProperty(video, 'requestVideoFrameCallback', { value: (done: () => void) => { frame = done; return 1 } });
+    video.dispatchEvent(new Event('loadedmetadata'));
+    expect(video.hasAttribute('data-playing')).toBe(false);
+    video.dispatchEvent(new Event('loadeddata'));
+    expect(video.hasAttribute('data-playing')).toBe(false);
+    frame?.();
+    expect(video.hasAttribute('data-playing')).toBe(true);
+    leave(el);
+    expect(el.querySelector('video')).toBeNull();
+  });
+
   it('滚动中划过的卡不起；到点时正在滚动也不放', () => {
     const scrolling = window as unknown as { __scrolling?: boolean };
     const el = card();
@@ -153,6 +240,25 @@ describe('本地文件拉真视频', () => {
     vi.advanceTimersByTime(340);
     expect(el.querySelector('video.hv')).toBeNull();
     delete scrolling.__scrolling;
+  });
+
+  it('关掉「卡片悬停时播放视频预览」后只留静态图：本地不发 /stream，远端不扫接触印相，到点也不放', () => {
+    settings.enabled = false;
+    settings.hoverDelaySeconds = 3;
+    const local = card(), remote = card();
+    wireHover(local, { id: 1, location: 'local' });
+    wireHover(remote, { id: 2, location: 'pikpak', has_thumb: true });
+    enter(local); enter(remote);
+    vi.advanceTimersByTime(5000);
+    expect(local.querySelector('video')).toBeNull();
+    expect(remote.querySelector('img.ui-hvframes')).toBeNull();
+    expect(local.hasAttribute('data-previewing') || remote.hasAttribute('data-previewing')).toBe(false);
+    leave(local);
+    settings.enabled = true;
+    enter(local);
+    settings.enabled = false;
+    vi.advanceTimersByTime(340);
+    expect(local.querySelector('video')).toBeNull();
   });
 
   it('遮挡在防抖期间打开，到点也不放', () => {

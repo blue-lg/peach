@@ -8,10 +8,11 @@ import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as legacyUi from '@peach/legacy/ui';
 
-import { fetchItems, itemsParams, prefetchEntityPage, type EntityPageProps } from '../../src/react/entity-page/entity-page';
+import { entityOptions, fetchItems, itemsParams, prefetchEntityPage, type EntityPageProps } from '../../src/react/entity-page/entity-page';
+import { PENDING_REFETCH_MS } from '../../src/react/components/pending-work';
 import { EntityPage } from '../../src/react/entity-page/entity-page-view';
 import { queryClient } from '../../src/react/query';
-import { buttonNamed, click, mountRoot, settle } from './render';
+import { buttonNamed, chooseFilter, click, mountRoot, pending, settle, type } from './render';
 
 afterEach(() => { queryClient.clear() });
 notifyManager.setScheduler((notify) => notify());
@@ -70,7 +71,10 @@ function serve(plan: Plan = {}) {
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       writes.push({ url: url.pathname, body });
-      if (url.pathname === '/api/entity-alias') return reply({ added: !body.remove, alias: body.alias });
+      if (url.pathname === '/api/catalog-membership') return reply({ name: body.name });
+      if (url.pathname === '/api/entity-batch') return reply({ entity_ids: body.entity_ids, skipped: [],
+        mode: body.mode, asset_ids: body.mode === 'trash' ? [1, 2, 3] : [], retained_entity_ids: [],
+        purged: body.mode === 'purge' ? 3 : 0, blocked: [], cleanup_pending: [], cache_blocked: [] });
       if (url.pathname === '/api/avatar-pick') {
         plan.picked?.();
         return reply({ ok: true });
@@ -82,6 +86,12 @@ function serve(plan: Plan = {}) {
       if (url.pathname === '/api/entity-name') {
         return reply({ changed: true, canonical_name: body.canonical, previous_name: body.name });
       }
+      if (url.pathname === '/api/entity-merge') {
+        return reply({
+          target: { id: body.target_id, canonical_name: '有冈みう' },
+          source: { id: body.source_id, canonical_name: NAME },
+        });
+      }
       return reply({ ok: true });
     }
     if (url.pathname === '/api/avatar-choices') {
@@ -90,12 +100,22 @@ function serve(plan: Plan = {}) {
           detail: '', found_by: '', current: false, crop: false, bases: [], focus: null, cast: 0 }] });
     }
     if (url.pathname === '/api/entity') return reply(plan.entityFor?.() ?? plan.entity ?? entity());
+    if (url.pathname === '/api/entity-batch/plan') return reply({ names: [NAME], assets: 3, bytes: 1024, shared: 0, token: 'profile-plan' });
     if (url.pathname === '/api/items') return reply(plan.items ? plan.items(query) : items([1, 2, 3]));
     if (url.pathname === '/api/photos') return reply(plan.photos ? plan.photos(query) : photos(0));
     if (url.pathname === '/api/photo-set') return reply(plan.set ? plan.set(query) : photos(2, { id: 9, title: '图集' }));
     if (url.pathname === '/api/follow/credentials') return reply({ providers: [] });
     if (url.pathname === '/api/follow') return reply(plan.follow ? plan.follow(query) : followPage([]));
     if (url.pathname === '/api/feeds/discoveries') return reply(plan.feed ?? { items: [] });
+    if (url.pathname === '/api/suggest') {
+      return reply({ groups: [{ kind: query.get('kind'), items: [
+        { value: NAME, n: 4, entity_id: 7001 }, { value: '有冈みう', n: 9, entity_id: 7002 }] }] });
+    }
+    if (url.pathname === '/api/entity-merge') {
+      return reply({ kind: query.get('kind'), alias: '有冈みう',
+        current: { id: Number(query.get('id')), canonical_name: NAME, works: 4 },
+        other: { id: Number(query.get('other')), canonical_name: '有冈みう', works: 9 } });
+    }
     if (url.pathname === '/api/feeds/check') {
       const checks = plan.checks ?? ['idle'];
       return reply({ status: checks.length > 1 ? checks.shift() : checks[0] });
@@ -133,27 +153,27 @@ function shellProps(patch: Partial<EntityPageProps> = {}): EntityPageProps {
       actions: {
         open: vi.fn(), openResource: vi.fn(), openShort: vi.fn(), openShorts: vi.fn(), openMix: vi.fn(),
         openEntity: vi.fn(), openUnowned: vi.fn(), toggleTag: vi.fn(), toggleSelection: vi.fn(),
-        watchLater: vi.fn(async () => {}), resourceOperation: vi.fn(async () => {}), mixRelated: vi.fn(async () => []),
+        watchLater: vi.fn(async () => {}), rate: vi.fn(async () => {}), resourceOperation: vi.fn(async () => {}), mixRelated: vi.fn(async () => []),
         canFlip: () => true, revealSource: vi.fn(async () => ''),
       },
     },
     follow: {
       helpers: { workMark: () => '', tagLabel: (tag) => tag, wireDrag: vi.fn(), wireScroller: vi.fn(),
         listSkeletonHtml: () => '<div data-test-follow-skeleton></div>', jobProgress: vi.fn() },
-      actions: { route: vi.fn(), shuffle: vi.fn(), loaded: vi.fn(), openDetail: vi.fn(), openAuthor: vi.fn(), openManage: vi.fn(),
+      actions: { route: vi.fn(), shuffle: vi.fn(), loaded: vi.fn(), openDetail: vi.fn(), openAuthor: vi.fn(),
         toggleSelection: vi.fn(), setImagesOnly: vi.fn(), setPhotoLayout: vi.fn(), canFlip: () => false, toast: vi.fn(),
         failure: vi.fn(), checkReport: vi.fn() },
     },
     helpers: {
       portraitImg: () => '', wireDrag: vi.fn(), wireScroller: vi.fn(), wireFeedRow: vi.fn(),
       feedRowHtml: (data) => `<div class="feednewrow">${(data?.items || []).map((one) => `<div data-feed-id="${one.id}"></div>`).join('')}</div>`,
-      receipt: vi.fn(), failure: vi.fn(), aliasForm: vi.fn(async () => {}),
+      receipt: vi.fn(), failure: vi.fn(),
       sourceToolsHtml: () => '', wireSourceTools: vi.fn(), comboItems: () => [],
       sortKeys: vi.fn((sort: string) => [{ key: 'new', label: '入库时间', pressed: sort === 'new', dir: '' as const, ariaLabel: '' }]),
     },
     actions: {
       route: vi.fn(), toggleTag: vi.fn(), clearFilter: vi.fn(), clearAll: vi.fn(), setSort: vi.fn(),
-      reshuffleVideos: vi.fn(() => '77'), setJavLayout: vi.fn(), setPhotoLayout: vi.fn(), openEntity: vi.fn(),
+      reshuffleVideos: vi.fn(() => '77'), setJavLayout: vi.fn(), setPhotoLayout: vi.fn(), openEntity: vi.fn(), openIndex: vi.fn(),
       javContext: vi.fn(), painted: vi.fn(), missing: vi.fn(), avatarChanged: vi.fn(), openFollowAuthor: vi.fn(),
     },
     ...patch,
@@ -181,11 +201,30 @@ async function open(plan: Plan = {}, patch: Partial<EntityPageProps> = {}) {
 
 const cards = (props: EntityPageProps) =>
   [...props.hosts.body.querySelectorAll<HTMLElement>('[data-media-grid] > [data-media-card]')].map((card) => card.dataset.id);
+
+it('照片未返回时先显示人物身份并保留照片视图，响应后原位显示照片', async () => {
+  const delayed = pending<ReturnType<typeof photos>>();
+  const { host, props } = await open({ photos: () => delayed.answer }, { media: { media: 'photos', set: 0 } });
+  expect(host.textContent).toContain(NAME);
+  expect(props.hosts.body.querySelector('[data-photo-wall]')).not.toBeNull();
+  expect(props.hosts.body.querySelector('[data-media-card]')).toBeNull();
+  await delayed.release(photos(2));
+  await settle();
+  expect(props.hosts.body.querySelectorAll('[data-photo-cell]')).toHaveLength(2);
+});
 const pressedView = (props: EntityPageProps) =>
-  props.hosts.filter.querySelector('[data-media-view][aria-pressed="true"]')?.getAttribute('data-media-view');
+  props.hosts.filter.querySelector('[data-media-view][aria-checked="true"]')?.getAttribute('data-media-view');
 const readout = (props: EntityPageProps) => props.hosts.filter.querySelector('[data-entity-readout]')?.textContent;
 
 describe('首屏', () => {
+  it('列头选择另一位出演者时保留资料页身份范围', async () => {
+    const served = serve();
+    await fetchItems('performer', NAME, { tag: '演示标签' }, { jav: true, seed: '42' },
+      0, new AbortController().signal, { limit: 20, filters: { performer: '共演者', library: 'local' } });
+    const params = served.calls('/api/items')[0]!.searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({ scope_kind: 'performer', scope_name: NAME,
+      performer: '共演者', library: 'local', tag: '演示标签', jav: '1', limit: '20', offset: '0' });
+  });
   it('资料页表格按页取数、全集排序并保留人物与标签筛选', async () => {
     const served = serve();
     await fetchItems('performer', NAME, { tag: '演示标签', state: 'fresh' }, { jav: true, seed: '42' },
@@ -232,6 +271,19 @@ describe('首屏', () => {
     expect(cards(page.props)).toEqual(['1', '2', '3']);
     expect(readout(page.props)).toBe('视频 · 3');
     expect(page.props.hosts.feed.querySelector('[data-feed-id="31"]')).not.toBeNull();
+  });
+
+  it('设置关掉了新作行：不预取、不取数，宿主收着', async () => {
+    const { appSettingsStore } = await import('@peach/appearance');
+    appSettingsStore().value.feedNewRows = false;
+    try {
+      const page = await open({ feed: { items: [{ id: 31, has_cover: true }] } });
+      expect(page.calls('/api/feeds/discoveries')).toHaveLength(0);
+      expect(page.props.hosts.feed.hidden).toBe(true);
+      expect(page.props.hosts.feed.querySelector('[data-feed-id]')).toBeNull();
+    } finally {
+      appSettingsStore().value.feedNewRows = true;
+    }
   });
 
   it('路由已经取得的实体资料直接用于首屏，作品和照片仍并行取齐', async () => {
@@ -290,7 +342,7 @@ describe('换筛选与视图', () => {
     expect(cards(page.props)).toEqual(['7']);
     // 选了哪几枚由交集条列着，读数只报个数：标签名再列一遍，几枚长标签就能把这一行撑出页面。
     expect(readout(page.props)).toBe('视频 · 1 · 已选 1 个标签');
-    expect(page.props.hosts.filter.querySelector('[data-entity-tag="巨乳"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(page.props.hosts.filter.querySelector('[data-filter-tag="巨乳"]')?.getAttribute('aria-pressed')).toBe('true');
     await push({ filters: {} });
     await settle();
     expect(page.calls('/api/items')).toHaveLength(2);
@@ -302,14 +354,14 @@ describe('换筛选与视图', () => {
     expect(page.props.hosts.body.textContent).toContain('还没有视频');
     expect(page.props.hosts.body.querySelector('[data-media-grid]')).toBeNull();
     expect(page.props.hosts.filter.querySelector('[data-entity-sort]')).toBeNull();
-    expect(buttonNamed('查看全部视频', page.props.hosts.body)).toBeNull();
+    expect(buttonNamed('清除筛选', page.props.hosts.body)).toBeNull();
   });
 
   it('筛完一部不剩：空态给一条回到全部视频的路，撤掉观看状态与交集条上的筛选', async () => {
     const page = await open({ items: (query) => items(query.get('tag') ? [] : [1, 2, 3]) },
       { filters: { tag: '巨乳', state: 'fresh', sort: 'new' } });
     expect(page.props.hosts.body.textContent).toContain('没有符合条件的视频');
-    await click(buttonNamed('查看全部视频', page.props.hosts.body));
+    await click(buttonNamed('清除筛选', page.props.hosts.body));
     expect(page.props.actions.route).toHaveBeenCalledWith(
       expect.objectContaining({ sort: 'new', tag: '', state: '', creator: '', studio: '', owner: '' }),
       expect.objectContaining({ media: 'videos' }));
@@ -351,10 +403,50 @@ describe('换筛选与视图', () => {
     expect(page.host.querySelector('[data-related-performer="河北彩花"]')).not.toBeNull();
   });
 
+  it('片商资料卡上的厂牌计数可点，从作品视图切回名册', async () => {
+    const page = await open({
+      entity: entity({ kind: 'studio', canonical_name: 'S1', labels: [{ k: 'S1 NO.1 STYLE', n: 40 }, { k: 'S1 GIRLS', n: 8 }] }),
+    }, { kind: 'studio', name: 'S1' });
+    await click(page.props.hosts.filter.querySelector('[data-media-view="videos"]'));
+    expect(pressedView(page.props)).toBe('videos');
+    const count = page.host.querySelector('[data-hero-roster]')!;
+    expect(count.getAttribute('aria-label')).toBe('查看旗下 2 个厂牌');
+    await click(count);
+    expect(pressedView(page.props)).toBe('people');
+    expect(readout(page.props)).toBe('厂牌 · 2');
+  });
+
   it('只有一类东西时不出视图键', async () => {
     const page = await open();
     expect(page.props.hosts.filter.querySelector('[data-media-view]')).toBeNull();
   });
+
+  it('资料还在补全时定时重取，补完一项就重取作品与照片、换掉头像，不用刷新页面', async () => {
+    const work = [{ task_key: 'entity-avatar', label: '资料图片补全', status: 'running' },
+      { task_key: 'performer-profile', label: '女优资料补全', status: 'pending' }];
+    let left = work;
+    const page = await open({ entityFor: () => entity({ pending_work: left }) });
+    const interval = entityOptions('performer', NAME).refetchInterval;
+    expect(interval({ state: { data: entity({ pending_work: left }) } } as never)).toBe(PENDING_REFETCH_MS);
+    expect(page.host.querySelector('[data-pending-work]')?.textContent).toBe('正在补全：资料图片补全、女优资料补全');
+    left = work.slice(1);
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['entity', 'performer', NAME] }) });
+    await settle();
+    expect(page.calls('/api/items')).toHaveLength(2);
+    expect(page.calls('/api/photos')).toHaveLength(2);
+    expect(page.props.actions.avatarChanged).toHaveBeenCalledTimes(1);
+    expect(page.host.querySelector('[data-pending-work]')?.textContent).toBe('等待补全：女优资料补全');
+    left = [];
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['entity', 'performer', NAME] }) });
+    await settle();
+    expect(page.host.querySelector('[data-pending-work]')).toBeNull();
+    expect(interval({ state: { data: entity() } } as never)).toBe(false);
+    /* 补完之后再取一次，接住紧跟着落地的别名与外链；之后不再取。 */
+    const settled = page.calls('/api/entity').length;
+    await act(async () => { await new Promise((done) => setTimeout(done, PENDING_REFETCH_MS + 300)) });
+    await settle();
+    expect(page.calls('/api/entity')).toHaveLength(settled + 1);
+  }, 15000);
 
   it('批量操作后换代次：按同一份筛选重取作品', async () => {
     const page = await open();
@@ -376,6 +468,23 @@ describe('换筛选与视图', () => {
 });
 
 describe('照片墙', () => {
+  it('照片换一批失败时保留当前墙，并能重试获取新一批', async () => {
+    let fail = true;
+    const page = await open({
+      photos: query => query.has('seed') ? (fail ? photos(0, { error: '照片目录读取失败' }) : photos(4)) : photos(3),
+    }, { media: { media: 'photos', set: 0 } });
+    await click(page.props.hosts.filter.querySelector('[data-entity-batch]'));
+    await settle();
+    const body = page.props.hosts.body;
+    expect(body.querySelector('[role="alert"]')?.textContent).toContain('照片目录读取失败');
+    expect(body.querySelectorAll('[data-photo-cell]')).toHaveLength(3);
+    fail = false;
+    await click(body.querySelector('[role="alert"] button'));
+    await settle();
+    expect(body.querySelector('[role="alert"]')).toBeNull();
+    expect(body.querySelectorAll('[data-photo-cell]')).toHaveLength(4);
+  });
+
   it('续页数的是已取回的本地图片，带上回话里的种子；换一批换一粒种子，新墙取到才换上', async () => {
     const page = await open({
       photos: (query) => (query.get('offset') ? photos(2, { has_more: false, seed: 's1' })
@@ -416,7 +525,7 @@ describe('创作者的在线视图', () => {
     await settle();
     expect(page.calls('/api/follow')[0]?.searchParams.get('author')).toBe('name:jul3d');
     expect(page.props.hosts.filter.querySelector('[data-entity-media]:not([data-online-media])')).toBeNull();
-    expect(page.props.hosts.filter.querySelector('[data-online-media] [aria-pressed="true"]')
+    expect(page.props.hosts.filter.querySelector('[data-online-media] [aria-checked="true"]')
       ?.getAttribute('data-media-view')).toBe('images');
     expect(page.props.hosts.body.querySelector('[data-follow-wall]')).not.toBeNull();
     expect(followCards(page.props)).toEqual(['1', '2']);
@@ -439,7 +548,7 @@ describe('创作者的在线视图', () => {
     expect(followCards(page.props)).toEqual(['1', '2']);
     expect(page.props.hosts.body.querySelector('[data-follow-wall]')).toBeNull();
     const routed = vi.mocked(page.props.actions.route).mock.calls.length;
-    await click(page.props.hosts.filter.querySelector('[data-follow-provider="rule34video"]'));
+    await chooseFilter(page.props.hosts.filter.querySelector('[data-table-column-filter="entity-online-source"]'), 'rule34video');
     await settle();
     expect(page.calls('/api/follow').at(-1)?.searchParams.get('provider')).toBe('rule34video');
     expect(followCards(page.props)).toEqual(['3']);
@@ -448,26 +557,85 @@ describe('创作者的在线视图', () => {
 });
 
 describe('写操作', () => {
-  it('添加别名：表单在壳，写回在岛；写完资料卡与作品列表一起重取', async () => {
+  it.each(['profile', 'trash', 'purge'])('编辑资料中的删除弹窗提供三个范围，执行 %s 后返回名册', async (mode) => {
     const page = await open();
-    await click(page.host.querySelector('[data-namepick-toggle]'));
-    await click(document.querySelector('[data-namepick-alias]'));
-    const [mine, write] = vi.mocked(page.props.helpers.aliasForm).mock.calls[0]!;
-    expect(mine).toEqual([]);
+    vi.spyOn(legacyUi, 'confirmModal').mockImplementation((async (options: {
+      choices: { key: string; onConfirm: () => Promise<unknown> }[];
+    }) => ({ confirmed: true, result: await options.choices.find(choice => choice.key === mode)!.onConfirm() })) as unknown as typeof legacyUi.confirmModal);
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-delete]'));
+    await settle();
+    expect(legacyUi.confirmModal).toHaveBeenCalledWith(expect.objectContaining({
+      title: '删除', items: [NAME], danger: true, body: expect.stringContaining('不能撤销'),
+      choices: [expect.objectContaining({ key: 'profile', holdToConfirm: true }),
+        expect.objectContaining({ key: 'trash', holdToConfirm: true }), expect.objectContaining({ key: 'purge', holdToConfirm: true })],
+    }));
+    expect(page.writes).toEqual([{ url: '/api/entity-batch',
+      body: { operation: 'delete', mode, entity_ids: [7001], token: 'profile-plan' } }]);
+    expect(page.props.actions.openIndex).toHaveBeenCalledTimes(1);
+    expect(page.props.helpers.receipt).toHaveBeenCalledWith(expect.stringContaining('已删除 1 项档案'));
+  });
+
+  it('保存别名和简介发出一次写入，并刷新资料和作品', async () => {
+    const page = await open();
     const entityBefore = page.calls('/api/entity').length;
     const itemsBefore = page.calls('/api/items').length;
-    await act(async () => { await write({ alias: 'しのだゆう' }) });
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    const [aliases, description] = [...document.querySelectorAll<HTMLTextAreaElement>('[data-profile-editor] textarea')];
+    await type(aliases, 'しのだゆう');
+    await type(description, '自建档案');
+    await click(document.querySelector('[data-profile-save]'));
     await settle();
-    expect(page.writes).toEqual([{ url: '/api/entity-alias', body: { kind: 'performer', name: NAME, alias: 'しのだゆう' } }]);
-    expect(page.calls('/api/entity')).toHaveLength(entityBefore + 1);
-    expect(page.calls('/api/items')).toHaveLength(itemsBefore + 1);
+    expect(page.writes).toEqual([{ url: '/api/catalog-membership', body: {
+      operation: 'edit-profile', kind: 'performer', id: 7001, name: NAME,
+      expected: { name: NAME, aliases: [], description: '' }, aliases: ['しのだゆう'], description: '自建档案',
+    } }]);
+    expect(page.calls('/api/entity').length).toBeGreaterThan(entityBefore);
+    expect(page.calls('/api/items').length).toBeGreaterThan(itemsBefore);
+  });
+  it('从编辑资料合并：搜出另一份，弹层写明保留作品多的那份，确认后合并并打开它', async () => {
+    const page = await open();
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-merge]'));
+    const dialog = document.querySelector<HTMLElement>('[data-entity-merge-dialog]')!;
+    expect(dialog.isConnected).toBe(true);
+    await type(dialog.querySelector('[data-entity-picker] input') as HTMLInputElement, '有冈');
+    await settle();
+    expect([...dialog.querySelectorAll('[data-entity-option] > span:last-child')].map(node => node.textContent)).toEqual(['有冈みう']);
+    await click(dialog.querySelector('[data-entity-option="7002"]'));
+    await settle();
+    expect(dialog.querySelector('[data-entity-merge-summary]')?.textContent)
+      .toBe(`合并后保留「有冈みう」（9 部作品），并入「${NAME}」（4 部作品）的作品与别名；不能撤销，合并前会备份账本。`);
+    await click(dialog.querySelector('[data-modal-confirm]'));
+    await settle();
+    expect(page.writes).toEqual([{
+      url: '/api/entity-merge',
+      body: { kind: 'performer', target_id: 7002, source_id: 7001 },
+    }]);
+    expect(page.props.helpers.receipt).toHaveBeenCalledWith(`已把「${NAME}」合并到「有冈みう」`);
+    expect(page.props.actions.openEntity).toHaveBeenLastCalledWith('performer', '有冈みう', true);
+  });
+
+  it('从编辑资料合并：没选另一份就点合并，原因留在弹层里，不发请求', async () => {
+    const page = await open();
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-merge]'));
+    const dialog = document.querySelector<HTMLElement>('[data-entity-merge-dialog]')!;
+    await click(dialog.querySelector('[data-modal-confirm]'));
+    await settle();
+    expect(dialog.isConnected).toBe(true);
+    expect(dialog.textContent).toContain('先选要合并的另一份档案');
+    expect(page.writes).toEqual([]);
   });
 
   it('换完头像：资料卡与作品网格都按重取回来的数据重建，图地址换成新版本', async () => {
     let version = 'old';
     const page = await open({
       entityFor: () => entity({ image_version: version }),
-      items: () => (version === 'old' ? items([1, 2, 3]) : items([4, 5, 6])),
+      items: () => ({ ...items([1, 2, 3]), items: items([1, 2, 3]).items.map(item => ({
+        ...item, performers: [NAME], performer_entities: [{ id: 7001, name: NAME,
+          has_image: true, image_version: version }],
+      })) }),
       picked: () => { version = 'new' },
     }, {
       helpers: {
@@ -478,44 +646,50 @@ describe('写操作', () => {
     const portrait = () => page.props.hosts.filter.ownerDocument.querySelector('[data-test-portrait]')?.getAttribute('src');
     expect(portrait()).toBe('/entity-image?v=old');
     expect(cards(page.props)).toEqual(['1', '2', '3']);
-    await click(document.querySelector(`button[aria-label="更换${NAME}的头像"]`));
+    const feedBefore = page.calls('/api/feeds/discoveries').length;
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-avatar]'));
     await settle();
     await click(document.querySelector('[data-avatar-choice]'));
     await settle();
     await click(buttonNamed('整张使用'));
     await settle();
     expect(page.writes.map((one) => one.url)).toEqual(['/api/avatar-frame', '/api/avatar-pick']);
+    await click(buttonNamed('关闭'));
+    await settle();
     expect(portrait()).toBe('/entity-image?v=new');
     // 网格把第一页当初值存进自己的状态：只重取不换键，卡片（连同署名里她的脸）停在旧的那一份。
-    expect(cards(page.props)).toEqual(['4', '5', '6']);
+    expect(cards(page.props)).toEqual(['1', '2', '3']);
+    const avatars = [...page.props.hosts.body.querySelectorAll<HTMLImageElement>('[data-media-avatar] img')];
+    expect(avatars).toHaveLength(3);
+    expect(avatars.every(image => new URL(image.src).searchParams.get('v') === 'new')).toBe(true);
+    expect(page.calls('/api/feeds/discoveries').length).toBeGreaterThan(feedBefore);
     // 首页顶栏那排头像是壳缓存着的，也得告诉它作废。
     expect(page.props.actions.avatarChanged).toHaveBeenCalledOnce();
   });
 
-  it('换统称：先问，写回成功才去新名字那一页；回执的撤销是另一次写回，再回到原名', async () => {
+  it('更改名称在保存成功后打开新名称的档案', async () => {
     const page = await open({ entity: entity({ aliases: ['しのだゆう'] }) });
-    vi.spyOn(legacyUi, 'confirmModal').mockImplementation((async (options: { onConfirm: () => Promise<unknown> }) =>
-      ({ confirmed: true, result: await options.onConfirm() })) as unknown as typeof legacyUi.confirmModal);
-    await click(page.host.querySelector('[data-namepick-toggle]'));
-    await click(document.querySelector('[data-namepick-name="しのだゆう"]'));
+    await click(page.host.querySelector('[data-profile-edit-open]'));
+    await click(document.querySelector('[data-profile-editor] button[aria-haspopup="listbox"]'));
+    await click([...document.querySelectorAll('[role="option"]')].find(node => node.textContent?.includes('しのだゆう')));
+    expect(page.writes).toEqual([]);
+    await click(document.querySelector('[data-profile-save]'));
     await settle();
-    // 换统称会重写整条实体的扁平投影：写之前让人看见换成什么、旧写法去哪；按钮与回执同一个动词。
-    expect(legacyUi.confirmModal).toHaveBeenCalledWith(expect.objectContaining({
-      title: '更改统称', confirmLabel: '更改统称',
-      body: `「しのだゆう」将成为这份档案显示的名称，「${NAME}」留作别名。作品上的署名、搜索和标签都会跟着改写。`,
-    }));
-    expect(page.writes[0]).toEqual({ url: '/api/entity-name', body: { kind: 'performer', name: NAME, canonical: 'しのだゆう' } });
+    expect(page.writes[0]).toMatchObject({ url: '/api/catalog-membership', body: {
+      operation: 'edit-profile', id: 7001, name: 'しのだゆう', expected: { name: NAME },
+    } });
     expect(page.props.actions.openEntity).toHaveBeenLastCalledWith('performer', 'しのだゆう');
-    const [message, options] = vi.mocked(page.props.helpers.receipt).mock.calls[0]!;
-    expect(message).toBe('已把统称更改为 しのだゆう');
+    const [, options] = vi.mocked(page.props.helpers.receipt).mock.calls[0]!;
     await act(async () => { await options?.undo?.() });
-    expect(page.writes[1]).toEqual({ url: '/api/entity-name', body: { kind: 'performer', name: 'しのだゆう', canonical: NAME } });
+    expect(page.writes[1]).toEqual({ url: '/api/entity-name', body: {
+      kind: 'performer', name: 'しのだゆう', canonical: NAME,
+    } });
     expect(page.props.actions.openEntity).toHaveBeenLastCalledWith('performer', NAME);
   });
-
   it('订阅开关写回成功后记进这一页的资料，失败交壳出失败回执', async () => {
     const page = await open();
-    const toggle = () => page.host.querySelector<HTMLInputElement>('input[data-entity-feed]')!;
+    const toggle = () => page.host.querySelector<HTMLInputElement>('[data-entry-feed] input[role="switch"]')!;
     await click(toggle());
     await settle();
     expect(page.writes[0]).toEqual({ url: '/api/feeds/source', body: { action: 'follow', entity_id: 7001, enabled: true } });
@@ -531,7 +705,7 @@ describe('写操作', () => {
   it('刚订上：等服务端这一轮拉取跑完，再把新作那一行重取一遍；跑着的时候不重取', async () => {
     const page = await open({ checks: ['running', 'idle'] });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
-    await click(page.host.querySelector<HTMLInputElement>('input[data-entity-feed]'));
+    await click(page.host.querySelector<HTMLInputElement>('[data-entry-feed] input[role="switch"]'));
     await settle();
     const step = async () => { await act(async () => { vi.advanceTimersByTime(3000) }); await settle() };
     await step();

@@ -21,15 +21,17 @@ class LibraryShortcutsTests(unittest.TestCase):
             c.executescript("""
                 CREATE TABLE profile(id TEXT PRIMARY KEY,settings_json TEXT,updated_at TEXT);
                 INSERT INTO profile VALUES('local-default','{"sidebarOrder":["tags"]}','');
-                CREATE TABLE entity(id INTEGER PRIMARY KEY,kind TEXT,canonical_name TEXT);
-                INSERT INTO entity VALUES(1,'studio','厂牌'),(2,'series','系列'),(3,'tag','剧情');
+                CREATE TABLE entity(id INTEGER PRIMARY KEY,kind TEXT,canonical_name TEXT,normalized_name TEXT);
+                INSERT INTO entity VALUES(1,'studio','厂牌','厂牌'),(2,'series','系列','系列'),(3,'tag','剧情','剧情');
                 CREATE TABLE entity_redirect(old_id INTEGER,target_id INTEGER);
-                CREATE TABLE entity_alias(entity_id INTEGER,alias TEXT);
-                INSERT INTO entity_alias VALUES(3,'故事');
-                CREATE TABLE asset(id INTEGER PRIMARY KEY,medium TEXT,disposal TEXT,size INTEGER,snapshot_path TEXT);
+                CREATE TABLE entity_alias(entity_id INTEGER,alias TEXT,normalized_alias TEXT);
+                INSERT INTO entity_alias VALUES(3,'故事','故事');
+                CREATE TABLE asset(id INTEGER PRIMARY KEY,medium TEXT,disposal TEXT,size INTEGER,snapshot_path TEXT,name TEXT,path TEXT);
                 CREATE TABLE asset_entity(asset_id INTEGER,entity_id INTEGER,role TEXT);
             """)
-        self.contract = WebContract(self.path)
+        generated = Path(self.tmp.name) / 'generated'
+        self.contract = WebContract(self.path, candidate_root=generated,
+                                    avatar_root=generated / 'avatars', logo_root=generated / 'logos')
 
     def read(self):
         return dispatch_api_get(self.contract, "/api/library-shortcuts", {})
@@ -44,6 +46,18 @@ class LibraryShortcutsTests(unittest.TestCase):
             c.execute("UPDATE entity SET canonical_name='规范厂牌' WHERE id=1")
         self.assertEqual([row['name'] for row in self.read()['favorites']], ['规范厂牌'])
         self.assertEqual(self.write(action="favorite", entity_id=1, on=False)['favorites'], [])
+
+    def test_saved_filters_reorder_atomically_and_reject_stale_members(self):
+        self.write(action="save_filter", name="筛选一", href="/?q=one")
+        before = self.write(action="save_filter", name="筛选二", href="/?q=two")['filters']
+        ids = [row['id'] for row in reversed(before)]
+        ordered = self.write(action="reorder_filters", ids=ids)['filters']
+        self.assertEqual(ordered, list(reversed(before)))
+        for invalid in ([ids[0], ids[0]], ids[:1], [*ids, 'removed'], [1, 2], None):
+            with self.assertRaises(ValueError):
+                self.write(action="reorder_filters", ids=invalid)
+            self.assertEqual(self.read()['filters'], ordered)
+        self.assertEqual(web_settings.q_settings(self.contract)['sidebarOrder'], ['tags'])
 
     def test_merge_collapses_favorites_and_cancel_accepts_old_id(self):
         self.write(action="favorite", entity_id=1, on=True)
@@ -73,9 +87,31 @@ class LibraryShortcutsTests(unittest.TestCase):
             settings = json.loads(c.execute("SELECT settings_json FROM profile").fetchone()[0])
         self.assertEqual(settings['sidebarOrder'], ['tags'])
 
+    def test_playing_a_saved_filter_queries_current_videos_in_filter_order(self):
+        from tests.support.ledger import fresh_ledger
+
+        self.contract = WebContract(fresh_ledger(Path(self.tmp.name), 'filter-queue.db'))
+        saved = self.write(action='save_filter', name='Unseen', href='/unseen?sort=name&dir=desc')['filters'][0]
+        read = lambda: dispatch_api_get(self.contract, '/api/library-shortcuts/queue', {'id': saved['id']})
+        self.assertEqual(read()['items'], [])
+        with self.contract.write_transaction() as connection:
+            connection.executemany("INSERT INTO asset(id,location,path,name,medium,play_count) VALUES(?,?,?,?,?,?)", [
+                (1, 'local', 'R:/temp/first.mp4', 'first.mp4', 'video', 0),
+                (2, 'local', 'R:/temp/second.mp4', 'second.mp4', 'video', 0),
+                (3, 'online', 'online', 'stream', 'video', 0),
+                (4, 'local', 'R:/temp/seen.mp4', 'seen.mp4', 'video', 2),
+            ])
+        result = read()
+        self.assertEqual(result['name'], 'Unseen')
+        self.assertEqual([row['id'] for row in result['items']], [2, 1])
+        self.write(action='delete_filter', id=saved['id'])
+        with self.assertRaises(ValueError):
+            read()
+
     def test_favorites_include_entity_art_logos_and_available_representatives(self):
         with closing(sqlite3.connect(self.path)) as c, c:
-            c.execute("INSERT INTO asset VALUES(10,'video',NULL,100,'sample.jpg')")
+            c.execute("INSERT INTO asset(id,medium,disposal,size,snapshot_path) "
+                      "VALUES(10,'video',NULL,100,'sample.jpg')")
             c.execute("INSERT INTO asset_entity VALUES(10,3,'tag')")
         with mock.patch.object(WebContract, 'has_logo', return_value=True), \
                 mock.patch.object(WebContract, 'logo_version', return_value='logo-v'), \
@@ -89,12 +125,23 @@ class LibraryShortcutsTests(unittest.TestCase):
             stored = json.loads(c.execute('SELECT settings_json FROM profile').fetchone()[0])
         self.assertNotIn('image_url', stored['libraryShortcuts']['favorites'][0])
 
+    def test_favorite_representative_uses_the_main_feature(self):
+        with closing(sqlite3.connect(self.path)) as c, c:
+            c.executemany("INSERT INTO asset(id,name,medium,size,snapshot_path) VALUES(?,?,'video',?,?)", [
+                (10, 'ABC-123.mp4', 100, 'main.jpg'),
+                (11, 'ABC-123-trailer.mp4', 1000, 'trailer.jpg'),
+            ])
+            c.executemany("INSERT INTO asset_entity VALUES(?,3,'tag')", [(10,), (11,)])
+        with mock.patch.object(WebContract, 'has_avatar', return_value=True):
+            tag = self.write(action='favorite', entity_id=3, on=True)['favorites'][0]
+        self.assertEqual(tag['image_url'], '/avatar?id=10')
+
     def test_creator_favorite_projects_bound_official_and_archive_avatars(self):
         from peach.web_catalog import entity_ref
         with closing(sqlite3.connect(self.path)) as c, c:
             c.executescript("""
-                INSERT INTO entity VALUES(4,'creator','创作者');
-                INSERT INTO entity VALUES(5,'creator','同名待确认');
+                INSERT INTO entity VALUES(4,'creator','创作者','创作者');
+                INSERT INTO entity VALUES(5,'creator','同名待确认','同名待确认');
                 CREATE TABLE follow_source(id INTEGER PRIMARY KEY,provider TEXT,ref TEXT,entity_id INTEGER,metadata_json TEXT);
                 INSERT INTO follow_source VALUES(1,'kemono','fanbox/123',4,'{}');
                 INSERT INTO follow_source VALUES(2,'pawchive','fanbox/123',4,'{}');
@@ -106,6 +153,12 @@ class LibraryShortcutsTests(unittest.TestCase):
             '/follow-avatar?provider=kemono&ref=fanbox%2F123',
             '/follow-avatar?provider=pawchive&ref=fanbox%2F123'])
         self.assertEqual(entity_ref(self.contract, 'creator', 4, '创作者')['source_avatar_url'], creator['image_url'])
+        with closing(sqlite3.connect(self.path)) as c, c:
+            c.execute("INSERT INTO asset(id,name,medium,size,snapshot_path) VALUES(12,'main.mp4','video',100,'main.jpg')")
+            c.execute("INSERT INTO asset_entity VALUES(12,4,'creator')")
+        with mock.patch.object(WebContract, 'has_avatar', return_value=True):
+            local = self.write(action='favorite', entity_id=4, on=True)['favorites'][0]
+        self.assertEqual(local['image_url'], '/avatar?id=12')
         unknown = self.write(action='favorite', entity_id=5, on=True)['favorites'][1]
         self.assertEqual(unknown['image_url'], '')
         with closing(sqlite3.connect(self.path)) as c:

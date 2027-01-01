@@ -1,9 +1,13 @@
 import './styles.css';
+import './components/confirm-modal';
 import { installErrorReporting } from '../error-reporting';
 import { mountApplication } from './application';
+import { mountFeedback } from './feedback/feedback';
+import { t } from '../i18n';
 installErrorReporting();
+mountFeedback();
 const host = document.getElementById('appRoot');
-if (!host) throw new Error('主界面宿主缺失');
+if (!host) throw new Error(t('shell:errorReport.hostMissing'));
 mountApplication(host);
 export { peachHistory } from '../history';
 export { popCount } from '../ui-kit';

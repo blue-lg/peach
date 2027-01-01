@@ -1,26 +1,102 @@
-.peach-react [data-catalog-table] .bui-table { table-layout: fixed; width: 100%; }
 .peach-react [data-catalog-table] .bui-table :is(th,td) { border-radius: 0; }
-.peach-react [data-catalog-table] .bui-table :is(th,td):first-child { width: 48px; }
-.peach-react [data-catalog-table] .bui-table :is(th,td):nth-child(n+3) { width: 112px; font-variant-numeric: tabular-nums; }
-.peach-react [data-catalog-table] [data-list-identity] { position: relative; min-width: 0; padding: 12px 0; }
-.peach-react [data-catalog-table] [data-list-open] { display: flex; align-items: center; gap: 16px; width: 100%; min-width: 0; text-align: left; }
-.peach-react [data-catalog-table] [data-list-picture] { position: relative; display: block; flex: none; width: 112px; height: 63px; overflow: hidden; border-radius: var(--control-radius); background: var(--surface); }
-.peach-react [data-catalog-table] [data-list-picture] [data-media-art] { position: absolute; inset: 0; display: block; }
-.peach-react [data-catalog-table] [data-list-picture] :is(img,video) { width: 100%; height: 100%; object-fit: cover; }
-.peach-react [data-catalog-table] [data-list-text] { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.peach-react [data-catalog-table] [data-list-name] { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.peach-react [data-catalog-table] [data-list-open]:hover [data-list-name] { text-decoration: underline; }
-.peach-react [data-catalog-table] [data-list-byline] { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-sm); }
-.peach-react [data-list-mobile-metrics] { display: none; }
-[data-table-skeleton] > div { display: flex; align-items: center; gap: 16px; height: 88px; }
-[data-table-skeleton] i { display: block; flex: none; width: 112px; height: 63px; border-radius: var(--control-radius); }
-[data-table-skeleton] span { display: block; width: 40%; height: 20px; border-radius: var(--control-radius); }
-body:has([data-catalog-table]) #feedNew { display: none; }
-@media(max-width:760px) {
-  .peach-react [data-catalog-table] .bui-table :is(th,td):nth-child(n+3) { display: none; }
-  .peach-react [data-catalog-table] .bui-table :is(th,td):first-child { width: 36px; padding-inline: 8px; }
-  .peach-react [data-catalog-table] .bui-table :is(th,td):nth-child(2) { padding-inline: 8px; }
-  .peach-react [data-catalog-table] [data-list-open] { gap: 12px; }
-  .peach-react [data-catalog-table] [data-list-picture] { width: 80px; height: 45px; }
-  .peach-react [data-list-mobile-metrics] { display: block; }
+.peach-react [data-catalog-table] .bui-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.peach-react [data-catalog-rating] { display: flex; flex-direction: column; align-items: stretch; gap: 8px; white-space: normal; }
+.peach-react [data-catalog-rating] [data-rating-stars] { align-self: flex-start; }
+/* 名称格：缩略图与标题横排。媒体库与艺人各占一列（`[data-list-library]`、`[data-list-people]`）。 */
+.peach-react [data-catalog-table] [data-list-identity] { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.peach-react [data-catalog-table] [data-list-open] { display: flex; flex: none; padding: 0; border: 0; background: none; cursor: pointer; }
+/* 优先留足署名和人数的空间。头像叠层随剩余宽度减少，名单从人数入口完整打开。 */
+.peach-react [data-catalog-table] [data-list-people] { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--color-text-primary); }
+.peach-react [data-catalog-table] tr:hover [data-list-people] { --portrait-surface: rgb(from var(--color-background-primary-hover) r g b); }
+.peach-react [data-catalog-table] tr[data-board-selected] [data-list-people] { --portrait-surface: var(--color-background-secondary-default); }
+.peach-react [data-catalog-table] [data-list-people] > [data-media-avatar] { flex: 0 1 24px; align-self: center; width: 24px; min-width: 0; height: auto; aspect-ratio: 1; margin: 0; }
+.peach-react [data-catalog-table] [data-list-people] > [data-media-avatars] { container: list-avatars / inline-size; height: 32px; --media-avatar-stack-base: 32px; --media-avatar-stack-top: 4px; --media-avatar-stack-peek: 12px; flex: 0 1 auto; min-width: 0; max-width: none; margin-inline: 0; }
+.peach-react [data-catalog-table] [data-list-people] [data-media-avatars] > [data-media-avatar] {
+  --list-avatar-gaps: max(1, calc(min(var(--media-avatar-count), var(--list-avatar-limit, 5)) - 1));
+  width: 24px;
+  height: 24px;
+  left: calc(4px + min(12px, (100% - 32px) / var(--list-avatar-gaps)) * var(--media-avatar-index));
 }
+@container list-avatars (width < 80px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { --list-avatar-limit: 4; }
+  .peach-react [data-catalog-table] [data-media-avatars] > :nth-child(n+5) { display: none; }
+}
+@container list-avatars (width < 68px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { --list-avatar-limit: 3; }
+  .peach-react [data-catalog-table] [data-media-avatars] > :nth-child(n+4) { display: none; }
+}
+@container list-avatars (width < 56px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { --list-avatar-limit: 2; }
+  .peach-react [data-catalog-table] [data-media-avatars] > :nth-child(n+3) { display: none; }
+}
+@container list-avatars (width < 44px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { --list-avatar-limit: 1; }
+  .peach-react [data-catalog-table] [data-media-avatars] > :nth-child(n+2) { display: none; }
+}
+@container list-avatars (width < 32px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { top: 50%; translate: 0 -50%; width: calc(100% - 6px); height: auto; aspect-ratio: 1; }
+}
+@container list-avatars (width < 24px) {
+  .peach-react [data-catalog-table] [data-media-avatars] > [data-media-avatar] { display: none; }
+}
+.peach-react [data-catalog-table] [data-list-credits] { display: flex; flex-direction: column; flex: 0 0 auto; align-items: flex-start; gap: 4px; min-width: 0; max-width: calc(100% - 6px); }
+.peach-react [data-catalog-table] [data-list-person-line] { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.peach-react [data-catalog-table] [data-list-person-line] > a { align-self: center; }
+.peach-react [data-catalog-table] [data-list-person-line] > [data-media-who] { overflow: visible; color: inherit; font: inherit; white-space: normal; overflow-wrap: anywhere; }
+.peach-react [data-catalog-table] [data-list-person-line] > [data-media-who] > span { overflow: visible; }
+.peach-react [data-catalog-table] [data-list-person-line] > [data-media-who] > svg { display: none; }
+/* JAV 新作列表的厂牌格：16px 方形标识，没装标识时画首字，与媒体库格同一行距。 */
+.peach-react [data-catalog-table] [data-list-studio-mark] { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 16px; height: 16px; overflow: hidden; border-radius: 4px; background: var(--media-placeholder); color: var(--muted); font-size: 10px; line-height: 1; object-fit: cover; }
+.peach-react [data-catalog-table] button[data-list-name] { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.peach-react [data-catalog-table] [data-list-picture] [data-media-group] { top: 4px; right: 4px; min-height: 0; padding: 1px 6px; border-radius: 6px; font-size: 11px; }
+.peach-react [data-catalog-table] [data-list-picture] { position: relative; display: flex; align-items: center; justify-content: center; flex: none; width: 68px; height: 38px; overflow: hidden; border-radius: var(--control-radius); background: var(--media-placeholder); color: var(--muted); font-size: var(--fs-sm); }
+.peach-react [data-catalog-table] [data-list-picture] [data-media-art] { position: absolute; inset: 0; display: block; }
+.peach-react [data-catalog-table] [data-list-picture] :is(img,video) { width: 100%; height: 100%; }
+.peach-react [data-catalog-table] [data-list-picture] :is(img:not([data-jav-image]),video) { object-fit: cover; }
+.peach-react [data-catalog-table] [data-list-text] { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; }
+.peach-react [data-catalog-table] a[data-list-work-link] { display: flex; flex-direction: column; width: 100%; min-width: 0; gap: 4px; }
+.peach-react [data-catalog-table] [data-list-code] { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 标题最多两行再截断：行高按缩略图定，作品列窄时少截一半。 */
+.peach-react [data-catalog-table] [data-list-name] { display: -webkit-box; min-width: 0; overflow: hidden; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: inherit; }
+.peach-react [data-catalog-table] [data-list-identity]:has(:is([data-list-open], [data-list-name], [data-list-work-link]):is(:hover, :focus-visible)) [data-list-name] { text-decoration: underline; }
+/* 媒体库列：图标加名称；用户给这个媒体库选了来源色时整行铺淡色。
+ * 个人状态图标缩小后贴在预览图左下角。 */
+/* 处理队列页的卡（`[data-queue-card]`）署名里也放这一格，同一副标识加名字。 */
+.peach-react :is([data-catalog-table], [data-queue-card]) [data-list-library] { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+/* 名字是弹性容器里的一项，省略号要写在它自己身上才生效。 */
+.peach-react :is([data-catalog-table], [data-queue-card]) [data-list-library] > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peach-react [data-catalog-row][data-library] { --library-row-tint: color-mix(in oklab, var(--library-color) 9%, transparent); }
+[data-theme="dark"] .peach-react [data-catalog-row][data-library] { --library-row-tint: color-mix(in oklab, var(--library-color) 13%, transparent); }
+.peach-react [data-catalog-row][data-library]:not(:hover) > td { background: var(--library-row-tint); }
+.peach-react [data-catalog-table] [data-list-picture] [data-media-status] { left: 4px; bottom: 4px; gap: 4px; }
+.peach-react [data-catalog-table] [data-list-picture] [data-media-status] > span { width: 20px; height: 20px; }
+.peach-react [data-catalog-table] [data-list-picture] [data-media-status] svg { width: 11px; height: 11px; }
+/* 标签列：最多两行，放不下的收进行尾，不撑高整行。行里的标签取行内档，与同行评分、详情层标签同高；
+ * 两行上限按这一档算，13px 是行间 5px 加上下各 4px 的焦点环余量。 */
+.peach-react [data-catalog-table] [data-list-tags] { height: auto; max-height: calc(var(--control-h-inline) * 2 + 13px); white-space: normal; }
+.peach-react [data-catalog-table] [data-list-tags] [data-media-tag] { box-sizing: border-box; height: var(--control-h-inline); padding-block: 0; line-height: calc(var(--control-h-inline) - 2px); }
+/* 列表骨架：壳的首屏与列表岛等数据时同一份格子，尺寸照真实行（缩略图 68×38、标题两行；艺人列头像 24、
+ * 媒体库列图标 16，各带一条名字）。 */
+.peach-react [data-list-skeleton] { display: flex; flex-direction: column; }
+.peach-react [data-catalog-table-tools] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-inline: 12px; }
+.peach-react [data-list-skeleton-tools] { display: flex; justify-content: flex-end; margin-inline-start: auto; max-width: 100%; }
+.peach-react [data-list-skeleton-tools] > i { display: block; width: 312px; max-width: 100%; height: 36px; border-radius: var(--control-radius); }
+/* 列表加载时在表格外预留提示行。 */
+.peach-react [data-completion-skeleton] { display: block; width: 100%; height: 52px; margin-bottom: 1rem; border-radius: var(--control-radius); }
+.peach-react [data-list-skeleton-name] { display: flex; align-items: center; gap: 8px; }
+.peach-react [data-list-skeleton-name] > i { flex: none; width: 68px; height: 38px; border-radius: var(--control-radius); }
+.peach-react [data-list-skeleton-mark] { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.peach-react [data-list-skeleton-mark] > b { flex: none; width: 16px; height: 16px; border-radius: 4px; }
+.peach-react [data-list-skeleton-mark="people"] > b { width: 24px; height: 24px; border-radius: 50%; }
+.peach-react [data-list-skeleton-mark] > i { display: block; flex: 1; max-width: 96px; height: 14px; border-radius: 6px; }
+.peach-react [data-list-skeleton-name] > span { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; }
+.peach-react [data-list-skeleton-name] > span > i { display: block; width: 72%; height: 14px; border-radius: 6px; }
+.peach-react [data-list-skeleton-name] > span > i + i { width: 44%; height: 12px; }
+.peach-react [data-list-skeleton-name] > [data-list-skeleton-code] > i { width: 72%; height: 14px; }
+.peach-react [data-list-skeleton-name] > [data-list-skeleton-code] > i:is(:first-child,:last-child) { width: 44%; }
+.peach-react [data-list-skeleton-bar] { display: block; width: min(72%, 96px); height: 14px; border-radius: 6px; }
+/* 列表骨架挂在卡片网格容器里时占满整行；不按网格的类名写，免得和旧样式表同名。 */
+[data-skeleton="catalog/list"], [data-skeleton^="queue/"] { grid-column: 1 / -1; }
+/* 处理队列页列表（`../components/queue-table.tsx`）：没有缩略图的那几类画类型字形。 */
+.peach-react [data-catalog-table] [data-queue-glyph] { display: grid; place-items: center; color: var(--muted); }
+.peach-react [data-catalog-table] [data-queue-glyph] svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }

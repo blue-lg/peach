@@ -11,7 +11,7 @@ from peach import scraping_access
 from peach.http import HttpResponse
 from peach.jav_cover_fetch import DeadlineExceeded, HostLimitedTransport, NotFound, Unavailable
 from peach.library_processing import PROVIDER_NAMES, SOURCE_INTERVALS, SOURCE_LABELS
-from peach.metadata import MetadataProviderError
+from peach.metadata import MetadataProviderError, relayed
 from peach.metadata_policy import SOURCE_SPECS
 from peach.metadata_routes import FC2_STAGE
 from peach.scraping_access import FIRST_BLOCKED_PAUSE, SourcePaused, SourceTransport, cooldown_state
@@ -25,6 +25,97 @@ DEMO = SiteConfig(name="demo", label="Demo", provider="demo-page", base_url="htt
 
 
 class JavDBResourceTests(unittest.TestCase):
+    def test_title_projection_accepts_original_only_display_only_and_english_original(self):
+        from peach.sources.javdb import JavDBSource
+        panel = '<div class="panel-block"><strong>番號:</strong><span class="value">MIKR-023</span></div>'
+        for html, expected in (('<span class="origin-title">日本語原題</span>', '日本語原題'),
+                               ('<strong class="current-title">仅显示标题</strong>', '仅显示标题'),
+                               ('<strong class="current-title">译文</strong><span class="origin-title">Original *Title*</span>',
+                                'Original *Title*')):
+            with self.subTest(html=html):
+                payload = JavDBSource().parse(Page('https://javdb.com/v/XeYkdb', (html + panel).encode()), 'MIKR-023').payload()
+                self.assertEqual(payload['title'], expected)
+
+    def test_original_title_is_separate_from_localized_display_and_keeps_source_identity(self):
+        from peach.sources.javdb import JavDBSource
+        html = '''<strong class="current-title">自动翻译标题</strong>
+        <span class="origin-title" style="display:none">Original *A* **j*yqy*pq* 日本語</span>
+        <div class="panel-block"><strong>番號:</strong><span class="value">MIKR-023</span></div>'''
+        payload = JavDBSource().parse(Page('https://javdb.com/v/XeYkdb', html.encode()), 'MIKR-023').payload()
+        self.assertEqual(payload['title'], 'Original *A* **j*yqy*pq* 日本語')
+        self.assertEqual(payload['origin_title'], payload['title'])
+        self.assertEqual(payload['display_title'], '自动翻译标题')
+        self.assertEqual(payload['source_id'], 'XeYkdb')
+        self.assertEqual(payload['javdb_rule'], 2)
+
+    def test_same_number_different_source_ids_are_not_selected_by_search_order(self):
+        from peach.sources.javdb import JavDBSource
+        source = JavDBSource()
+        for identities in [('XeYkdb', 'MO50k'), ('MO50k', 'XeYkdb')]:
+            html = ''.join(f'<a href="/v/{identity}" class="box" title="film"><strong>MIKR-023</strong></a>'
+                           for identity in identities)
+            with self.subTest(order=identities), patch.object(source, '_page', return_value=Page('https://javdb.com/search', html.encode())) as get:
+                with self.assertRaises(SourceFailure) as caught:
+                    source.fetch('MIKR-023', session=None)
+                self.assertEqual(caught.exception.detail, 'identity_ambiguous')
+                self.assertEqual(get.call_count, 1)
+
+    def test_repeated_card_for_one_source_id_is_not_a_second_work(self):
+        from peach.sources.javdb import JavDBSource
+        source = JavDBSource()
+        card = '<a href="/v/XeYkdb" class="box" title="film"><strong>MIKR-023</strong></a>'
+        detail = Page('https://javdb.com/v/XeYkdb', b'detail')
+        with patch.object(source, '_page', side_effect=[Page('https://javdb.com/search', (card * 2).encode()), detail]):
+            self.assertEqual(source.fetch('MIKR-023', session=None).url, detail.url)
+
+    def test_javdb_page_fallback_checks_both_editions_and_collects_the_regular_release(self):
+        self._check_fanza_page_fallback()
+
+    def test_javdb_page_fallback_keeps_conflicting_details_ambiguous(self):
+        for overrides in ({'code': 'EXM-002'}, {'actor': 'Different'}, {'runtime': 90},
+                          {'series': 'Other Series'}, {'title': 'Unrelated title'}):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(SourceFailure) as caught:
+                    self._check_fanza_page_fallback(overrides)
+                self.assertEqual(caught.exception.detail, 'identity_ambiguous')
+
+    def _check_fanza_page_fallback(self, overrides=None):
+        from urllib.parse import urlsplit
+
+        from peach.javdb_public import PUBLIC_API, PublicSourceUnavailable
+        from peach.sources.javdb import JavDBPublicSource
+
+        code, title = 'EXM-001', 'サンプル作品'
+        special_title = f'【FANZA限定】{title} 生写真3枚付き'
+        editions = [('Special', special_title), ('Regular', title)]
+        card = '<a href="/v/{}" class="box" title="{}"><strong>EXM-001</strong></a>'
+
+        def detail(title, code=code, actor='SampleActor', runtime=120, series='Sample Series'):
+            fields = [('番號', code), ('時長', f'{runtime} 分鍾'), ('系列', series),
+                      ('演員', f'<a href="/actors/{actor}" class="actor-female">演員甲</a>')]
+            return (f'<span class="origin-title">{title}</span>' + ''.join(
+                f'<div class="panel-block"><strong>{label}:</strong><span class="value">{value}</span></div>'
+                for label, value in fields)).encode()
+
+        for cards in (editions, editions[::-1]):
+            paths = []
+            bodies = {'/search': ''.join(card.format(*edition) for edition in cards).encode(),
+                      '/v/Special': detail(special_title),
+                      '/v/Regular': detail(**{'title': title, **(overrides or {})})}
+
+            def transport(request, timeout, max_bytes, *, paths=paths, bodies=bodies):
+                path = urlsplit(request.url).path
+                paths.append(path)
+                return HttpResponse(200, {}, bodies[path])
+
+            with patch.object(PUBLIC_API, 'movie', side_effect=PublicSourceUnavailable('errors.javdbPublic.unavailable')), \
+                    patch('peach.sources.javdb.SEARCH_LIMITER.wait'):
+                record = JavDBPublicSource().query(code, session=Session(transport))
+            self.assertEqual(paths, ['/search', *(f'/v/{identity}' for identity, _ in cards)])
+            self.assertEqual((record.title, record.source_url, record.provenance),
+                             (title, 'https://javdb.com/v/Regular', 'javdb-page'))
+
+
     def test_categories_keep_raw_words_and_deduplicate_links_after_identity_check(self):
         from peach.sources.javdb import JavDBSource
         from peach.metadata import extract_peach_fields
@@ -44,57 +135,25 @@ class JavDBResourceTests(unittest.TestCase):
             JavDBSource().parse(page, "ABW-221")
 
     def test_resource_area_and_comment_links_share_identity(self):
-        from peach.sources.javdb import parse_magnets, parse_comment_links, merge_resources
+        from peach.sources.javdb import parse_comment_text, merge_resources
         digest = 'a' * 40
         file_hash = 'b' * 32
-        html = f'''<div id="magnets-content"><div class="item">
-          <a href="magnet:?xt=urn:btih:{digest}&amp;dn=demo"><span class="name">演示</span></a>
-          <span class="meta">4 GB, 2 個文件</span><span class="tag">字幕</span><span class="time">2026-10-01</span>
-          </div></div><dl class="review-items"><dt class="review-item" id="review-item-1">
-          <a href="https://ignored.test/profile">作者</a><span class="time">2026-10-02</span>
-          <div class="content"><a href="magnet:?xt=urn:btih:{digest.upper()}">另一条写法</a>
-          ed2k://|file|demo%20file.mkv|123456|{file_hash}|/
-          <a href="ed2k://|file|another-name|123456|{file_hash.upper()}|/">重复</a>
-          <a href="https://EXAMPLE.test/file?q=1">补充</a> https://example.test/file?q=1
-          <a href="javascript:alert(1)">忽略</a></div></dt></dl>'''
-        page = Page('https://javdb.com/v/demo', html.encode())
-        items = merge_resources([*parse_magnets(page), *parse_comment_links(page)])
+        magnet = {'id': 'magnet:' + digest, 'protocol': 'magnet', 'info_hash': digest,
+                  'uri': f'magnet:?xt=urn:btih:{digest}', 'name': '演示', 'size': '4.00GB', 'files': '2',
+                  'date': '2026-10-01', 'attributes': ['chinese-subtitles'], 'source': 'JavDB',
+                  'source_url': 'https://javdb.com/v/demo', 'origins': ['JavDB']}
+        text = (f'magnet:?xt=urn:btih:{digest.upper()} ed2k://|file|another-name|123456|{file_hash}|/\n'
+                f'ed2k://|file|demo%20file.mkv|123456|{file_hash.upper()}|/\n'
+                'https://EXAMPLE.test/file?q=1 https://example.test/file?q=1 javascript:alert(1)')
+        comments = parse_comment_text(text, 'https://javdb.com/v/demo#review-item-1', '2026-10-02')
+        items = merge_resources([magnet, *comments])
         self.assertEqual([item['protocol'] for item in items], ['magnet', 'ed2k', 'url'])
-        self.assertEqual(items[0]['size'], '4 GB')
-        self.assertEqual(items[0]['attributes'], ['字幕'])
+        self.assertEqual(items[0]['size'], '4.00GB')
+        self.assertEqual(items[0]['attributes'], ['chinese-subtitles'])
         self.assertEqual(len(items[0]['origins']), 2)
         self.assertEqual(items[1]['name'], 'another-name')
         self.assertEqual(items[1]['size'], '123,456 B')
         self.assertEqual(items[2]['uri'], 'https://example.test/file?q=1')
-
-    def test_missing_magnet_region_is_not_an_empty_result(self):
-        from peach.sources.javdb import parse_magnets
-        with self.assertRaises(SourceFailure):
-            parse_magnets(Page('https://javdb.com/v/demo', b'<html>login</html>'))
-        self.assertEqual(parse_magnets(Page('https://javdb.com/v/demo', b'<div id="magnets-content"></div>')), [])
-
-    def test_comment_failure_keeps_magnets_and_reports_partial_results(self):
-        from peach.sources.javdb import JavDBSource
-        source = JavDBSource()
-        page = Page('https://javdb.com/v/demo', b'<div id="magnets-content"></div>'
-                    b'<a class="review-tab" data-url="/v/demo/reviews/lastest"></a>')
-        with patch.object(source, 'fetch', return_value=page), patch.object(source, 'parse'), \
-                patch.object(source, '_page', side_effect=SourceFailure(FailureReason.AUTH_REQUIRED, 'login')):
-            result = source.resources('DEMO-001', session=Session(lambda *args: None))
-        self.assertEqual(result['items'], [])
-        self.assertEqual(result['source_url'], 'https://javdb.com/v/demo')
-        self.assertTrue(result['warnings'])
-
-    def test_comment_urls_cannot_fetch_other_hosts(self):
-        from peach.sources.javdb import JavDBSource
-        source = JavDBSource()
-        page = Page('https://javdb.com/v/demo', b'<div id="magnets-content"></div>'
-                    b'<a class="review-tab" data-url="https://example.test/private"></a>')
-        with patch.object(source, 'fetch', return_value=page), patch.object(source, 'parse'), \
-                patch.object(source, '_page') as fetch_page:
-            result = source.resources('DEMO-001', session=Session(lambda *args: None))
-        fetch_page.assert_not_called()
-        self.assertTrue(result['warnings'])
 
 
 class DemoSource(SiteSource):
@@ -107,7 +166,7 @@ class DemoSource(SiteSource):
 
     def parse(self, page, code):
         if page.text == "gate":
-            raise SourceFailure(FailureReason.AUTH_REQUIRED, "Demo 要求登录")
+            raise SourceFailure(FailureReason.AUTH_REQUIRED, "errors.javdb.loginRequired")
         return SiteRecord(source=self.config.name, provenance=self.config.provider, code=code,
                           source_url=page.url, title=page.text)
 
@@ -193,16 +252,16 @@ class ContractTests(unittest.TestCase):
                                (500, FailureReason.SERVER_ERROR), (503, FailureReason.SERVER_ERROR),
                                (418, FailureReason.NETWORK)):
             with self.subTest(status=status):
-                failure = http_failure(Unavailable(f"HTTP {status}"))
+                failure = http_failure(Unavailable(*relayed(f"HTTP {status}")))
                 self.assertEqual((failure.reason, failure.status_code, failure.message), (reason, status, f"HTTP {status}"))
-        self.assertEqual(http_failure(NotFound("来源给的是占位图")).reason, FailureReason.NOT_FOUND)
+        self.assertEqual(http_failure(NotFound("errors.javCoverFetch.placeholder")).reason, FailureReason.NOT_FOUND)
 
     def test_query_passes_parse_failures_through_and_leaves_transport_signals_alone(self):
         """冷却、预算与连接失败由传输层抛、由调用方按原语义处理，契约不改写它们。"""
         with self.assertRaises(SourceFailure) as caught:
             DemoSource().query("ABC-001", session=Session(serve({"https://demo.test/ABC-001": b"gate"})))
         self.assertEqual(caught.exception.reason, FailureReason.AUTH_REQUIRED)
-        for signal in (SourcePaused("来源正在冷却"), DeadlineExceeded("动作预算已用尽"),
+        for signal in (SourcePaused("errors.scrapingAccess.coolingDown"), DeadlineExceeded("errors.javCoverFetch.deadline"),
                        httpx.TransportError("来源连接未取得")):
             with self.subTest(signal=type(signal).__name__), \
                     patch("peach.jav_cover_fetch.NETWORK_RETRY_DELAYS", ()), \
@@ -228,30 +287,31 @@ class ContractTests(unittest.TestCase):
 
 
 class FailureReasonTests(unittest.TestCase):
-    def test_the_table_has_twelve_reasons_each_with_a_kind(self):
+    def test_the_table_has_thirteen_reasons_each_with_a_kind(self):
         self.assertEqual({reason.value for reason in FailureReason}, {
-            "cloudflare_challenge", "ip_banned", "geo_restricted", "auth_required", "not_found", "gone",
+            "cloudflare_challenge", "ip_banned", "geo_restricted", "account_suspended", "auth_required", "not_found", "gone",
             "parse_error", "no_usable_metadata", "rate_limited", "timeout", "server_error", "network"})
         self.assertEqual(set(REASON_KINDS), set(FailureReason))
         self.assertEqual(set(REASON_KINDS.values()), {"auth", "unavailable", "not_found"})
         self.assertEqual({reason for reason, kind in REASON_KINDS.items() if kind == "auth"},
                          {FailureReason.CLOUDFLARE_CHALLENGE, FailureReason.IP_BANNED,
-                          FailureReason.GEO_RESTRICTED, FailureReason.AUTH_REQUIRED})
+                          FailureReason.GEO_RESTRICTED, FailureReason.ACCOUNT_SUSPENDED, FailureReason.AUTH_REQUIRED})
         self.assertEqual({reason for reason, kind in REASON_KINDS.items() if kind == "not_found"},
                          {FailureReason.NOT_FOUND, FailureReason.GONE, FailureReason.NO_USABLE_METADATA})
 
     def test_provider_errors_keep_the_three_tier_semantics(self):
-        auth = SourceFailure(FailureReason.CLOUDFLARE_CHALLENGE, "撞上 Cloudflare 挑战页", status_code=403)
+        auth = SourceFailure(FailureReason.CLOUDFLARE_CHALLENGE, "errors.base.cloudflareUpdateCookie", {"label": "AVSOX"},
+                             status_code=403)
         error = auth.provider_error("AVSOX")
         self.assertIsInstance(error, MetadataProviderError)
         self.assertEqual((error.kind, error.status_code, error.retryable, error.temporary, error.detail),
                          ("auth", 403, False, True, "cloudflare_challenge"))
-        self.assertEqual(str(error), "AVSOX 需要登录或已被拒绝：撞上 Cloudflare 挑战页")
-        missing = SourceFailure(FailureReason.NOT_FOUND, "javdb 没有这个番号").provider_error("javdb")
+        self.assertEqual(str(error), "AVSOX 需要登录或已被拒绝：AVSOX 要求 Cloudflare 验证，请在采集设置里更新 Cookie")
+        missing = SourceFailure(FailureReason.NOT_FOUND, "errors.javdb.notFound").provider_error("javdb")
         self.assertEqual((missing.kind, str(missing)), ("not_found", "javdb 没有这个番号"))
-        parse = SourceFailure(FailureReason.PARSE_ERROR, "结构对不上").provider_error("javdb")
+        parse = SourceFailure(FailureReason.PARSE_ERROR, "errors.avbase.unrecognized").provider_error("javdb")
         self.assertEqual((parse.kind, parse.retryable, parse.temporary), ("unavailable", False, False))
-        timeout = SourceFailure(FailureReason.TIMEOUT, "超时", detail="curl 28").provider_error("javdb")
+        timeout = SourceFailure(FailureReason.TIMEOUT, "errors.javdb.budgetExceeded", detail="curl 28").provider_error("javdb")
         self.assertEqual((timeout.kind, timeout.retryable, timeout.temporary, timeout.detail),
                          ("unavailable", True, True, "curl 28"))
         self.assertEqual(PERMANENT_REASONS, {FailureReason.PARSE_ERROR})
@@ -263,7 +323,7 @@ class FailureReasonTests(unittest.TestCase):
                                             FailureReason.RATE_LIMITED: "rate_limited"})
         for reason in FailureReason:
             with self.subTest(reason=reason):
-                self.assertEqual(SourceFailure(reason, "").cooldown_action, COOLDOWN_ACTIONS.get(reason, ""))
+                self.assertEqual(SourceFailure(reason, *relayed("HTTP 503")).cooldown_action, COOLDOWN_ACTIONS.get(reason, ""))
         self.assertEqual(set(COOLDOWN_ACTIONS.values()), {"blocked", "rate_limited"},
                          "两档就是 scraping_access.pause_source 的 refused=True / retry_after 两档")
 
@@ -319,7 +379,7 @@ class SiteCooldownTests(unittest.TestCase):
             reason = FailureReason.NOT_FOUND
 
             def parse(self, page, code):
-                raise SourceFailure(self.reason, "demo")
+                raise SourceFailure(self.reason, *relayed("HTTP 503"))
 
         config = SiteConfig(name="javbus", label="JavBus", provider="javbus-page", base_url="https://www.javbus.com",
                             domains=("javbus.com",), stage="community")
@@ -343,7 +403,7 @@ class SiteCooldownTests(unittest.TestCase):
         """子类的 `query` 包着基类的 `query`（`r18dev`），同一个失败只翻一次倍。"""
         class Nested(DemoSource):
             def parse(self, page, code):
-                raise SourceFailure(FailureReason.IP_BANNED, "demo")
+                raise SourceFailure(FailureReason.IP_BANNED, "errors.scrapingAccess.ipBanned", {"label": "javdb"})
 
             def query(self, code, *, session):
                 with self.holding(session):
@@ -406,8 +466,9 @@ class ConfigConsistencyTests(unittest.TestCase):
                          {"makers", "prestige", "faleno", "dahlia", "mgstage"})
 
     def test_seesaa_brings_its_own_transport_and_keeps_its_source_identity(self):
-        """Seesaa 作品表不经 `SourceTransport`：不收 Cookie、采集设置页没有它的卡片，冷却只在本批内，
-        取页、缓存与限额在 `WikiPages`，间隔与页面上限取自配置；provenance 是账本里已有的 `sougouwiki`。"""
+        """Seesaa 作品表不收 Cookie、采集设置页没有它的卡片，冷却只在本批内，取页、缓存与限额在 `WikiPages`，
+        间隔与页面上限取自配置；provenance 是账本里已有的 `sougouwiki`。`scrape_codes` 点名时它自带传输，
+        素人链上则借资料处理那一份（`LibraryMetadataProvider.wiki`）。"""
         self.assertEqual(set(WIKI_SOURCES), {"sougouwiki", "av_neme", "av_name"})
         for name, site in WIKI_SOURCES.items():
             config = site.DEFAULT

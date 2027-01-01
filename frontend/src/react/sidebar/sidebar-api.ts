@@ -2,13 +2,15 @@
  *
  * 它画的是左侧抽屉 `#drawer` 里滚动的那一层：标题行的空槽、导航那一列、导航上那块滑动玻璃，
  * 以及导航下面按语境出现的筛选分组（目录与资料页的来源、时长、产地、画幅、创作者、标签，
- * 关注页的来源、时长与内容标签）。抽屉本身、它的开合、底栏（明暗、配色、设置三枚键）、品牌与开合键归壳：
- * 它们是壳里几张浮层的锚点，壳在 `attached` 时把品牌与开合键挪进标题行的空槽。
+ * 关注页的来源、时长与内容标签）；还有头尾两处：媒体库切换弹层里的内容，与底栏的明暗、配色两枚键
+ * （`sidebar-chrome.tsx`）。抽屉本身、它的开合、品牌与开合键、设置钮和几张浮层的外壳归壳：品牌与开合键
+ * 是浮层的锚点，壳在 `attached` 时把它们挪进标题行的空槽；设置钮由组件挪进底栏。
  *
  * 筛选、路由与取数仍归壳。成员、按下态与数字由壳算好推进来，点下去的动作回到壳的
  * `commitContextFilter`、`navTo` 与关注页的筛选。导航顺序读的是同一份 `appSettings`
  * （`host.store`）：设置面板或这一列自己拖动改了顺序，侧栏按 store 的通知当场重排。 */
 import type { SettingsStore } from '../../settings-store';
+import type { SidebarFilterPreferences } from '../../sidebar-filters';
 
 /** 来源那一行开头的小记号：本地与在线是雪碧图字形，网盘是官方站标，其余按计费画一个点。 */
 export type SidebarDot =
@@ -28,6 +30,7 @@ export interface SidebarChip {
 
 /** 目录与资料页那一份聚合，按组排好。 */
 export interface SidebarFacets {
+  years?: SidebarChip[];
   locations: SidebarChip[];
   regions: SidebarChip[];
   orientations: SidebarChip[];
@@ -38,6 +41,12 @@ export interface SidebarFacets {
   followTags: SidebarChip[];
   /** 库里有时长读数时才出现时长那一组。 */
   duration: boolean;
+}
+
+export interface SidebarColumnContext {
+  listScope: string;
+  scope: Readonly<Record<string, string>>;
+  revision: number;
 }
 
 export type SidebarContent =
@@ -55,22 +64,47 @@ export interface SidebarProps {
   filters: Record<string, string | number | null | undefined>;
   /** 就地刷新的数字：成员不动，计数照这一份改，名单里没有的记 0；「展开全部」照它摊开。 */
   latest: SidebarFacets | null;
+  columns?: SidebarColumnContext;
+}
+
+/** 侧栏头尾用到的壳节点与动作，`application/chrome.js` 启动时建好；组件接上时它们已经在页面上。 */
+export interface SidebarChrome {
+  /** 底栏：`#drawer` 末尾的 `.board-sidebar-foot`。壳先写一份同结构的骨架（`sidebarFootSkeletonHtml`），
+   *  组件画上之后把骨架那几个节点撤掉，尺寸不变。也是配色卡定位用的那一片。 */
+  foot: HTMLElement;
+  /** 壳的设置钮（`#settingsBtn`），排在底栏最右。 */
+  settings: HTMLElement;
+  /** 配色卡（`#boardGlowMenu`）：卡里的内容归常驻组件 `glow-picker`，组件把它锚在配色钮上。 */
+  glowMenu: HTMLElement;
+  /** 媒体库切换弹层（`#boardLibraryMenu`）：锚定、开合与 Esc 归壳，组件画里面的内容。 */
+  libraryMenu: HTMLElement;
+  /** 品牌键（`#brandHome`）：组件取回媒体库后按当前那一个写名字与记号。 */
+  brand: HTMLElement;
+  closeLibraryMenu(): void;
+  /** 「管理媒体库」：收起弹层与窄屏抽屉，打开设置里的媒体库那一节。 */
+  manageLibraries(): void;
+  /** 底栏的明暗两档：写进界面偏好，再画到页面上。 */
+  setTheme(mode: 'light' | 'dark'): void;
 }
 
 export interface SidebarHost {
   /** 侧栏画进去的那一层（`#drawerScroll`），也是常驻组件的宿主。覆盖式滚动条由壳挂在它上面，轨道住在 `#drawer` 里。 */
   scroll: HTMLElement;
-  /** 界面偏好的那一份 store（`appSettings`）；侧栏只读写其中的 `sidebarOrder`。 */
-  store: SettingsStore<{ sidebarOrder: string[] }>;
+  /** 界面偏好的那一份 store（`appSettings`）。 */
+  store: SettingsStore<{ sidebarOrder: string[]; sidebarFilters?: SidebarFilterPreferences; libraryOrder?: string[] }>;
   /** 侧栏能放的全部入口，`[键, 名称, 字形]`；首页那一项的键是空串。 */
   navCatalog: readonly (readonly [string, string, string])[];
   /** 这一项此刻亮不亮（壳的 `navOn`，读地址与目录筛选）。 */
   navOn(key: string): boolean;
+  navHref?(key: string): string;
   navTo(key: string): void;
+  /** 双击导航时平滑回顶，保留该栏目内容和筛选。 */
+  navToTop(): void;
+  openDrawer(open: boolean): void;
   /** 一枚目录筛选键：`multi` 的组按逗号列表增减，其余组单选、再点一次取消。 */
   toggleChip(key: string, value: string, multi: boolean): void;
-  /** 时长两端松手（分钟）：0 与 180 表示这一端不限。 */
-  setDuration(min: number, max: number): void;
+  /** 时长两端（分钟）：下限 0、上限 null 表示该端不限。 */
+  setDuration(min: number, max: number | null): void;
   /** 目录页上的关注标签：去关注页「已保存」那一份，只按这一枚标签筛。 */
   openFollowTag(tag: string): void;
   /** 关注页与关注详情的内容标签：换成只按这一枚标签筛。 */
@@ -78,7 +112,9 @@ export interface SidebarHost {
   /** 关注页的来源：单选，再点一次取消。 */
   selectFollowProvider(provider: string): void;
   /** 关注页的时长两端松手（分钟），口径同 `setDuration`。 */
-  setFollowDuration(min: number, max: number): void;
+  setFollowDuration(min: number, max: number | null): void;
+  /** 侧栏头尾那几样壳节点；壳的外壳还没装上时是 null，组件只画导航与分组。 */
+  chrome?(): SidebarChrome | null;
   /** 路由树画出首帧之后、句柄交出之前，在同一个任务里调一次：壳把品牌与开合键挪进标题行。 */
   attached(): void;
 }

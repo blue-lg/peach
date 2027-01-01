@@ -13,6 +13,10 @@
  * 灯箱本体只负责固定视口；主图、底部工具和缩略图条各自绝对定位。三行 grid 会和动态后载的
  * Swiper 百分比高度形成循环，超宽视口下主图行收成 0。 */
 .peach-react [data-photo-lightbox] {
+  --photo-safe-top: env(safe-area-inset-top, 0px);
+  --photo-safe-right: env(safe-area-inset-right, 0px);
+  --photo-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --photo-safe-left: env(safe-area-inset-left, 0px);
   position: fixed;
   inset: 0;
   z-index: 200;
@@ -28,11 +32,9 @@
   /* 落影随主题换浓淡。不写 `light-dark()`：构建会把它改写成依赖 `color-scheme` 声明的变量，这份
      样式表里没有那一条，落影就整条失效。主题标记是 `<html>` 上的 `.dark`，和 `color-scheme` 同进退。 */
   --photo-card-drop: rgba(0, 0, 0, .16);
-  --photo-thumb-drop: #0000001a;
 }
 .dark .peach-react [data-photo-lightbox] {
   --photo-card-drop: rgba(0, 0, 0, .6);
-  --photo-thumb-drop: #00000080;
 }
 .peach-react [data-photo-lightbox]:modal {
   width: 100vw;
@@ -43,6 +45,15 @@
   padding: 0;
   border: 0;
   color: #fff;
+}
+
+/* 全屏灯箱复用模态面板的时序，只过渡透明度。 */
+.peach-react [data-photo-lightbox]:not([open]) { display: none; }
+.peach-react [data-photo-lightbox][open] { transition: opacity var(--modal-surface-motion); }
+.peach-react [data-photo-lightbox][data-exiting] { opacity: 0; pointer-events: none; }
+.peach-react [data-photo-lightbox][data-motion-instant] { transition: none; }
+@starting-style {
+  .peach-react [data-photo-lightbox][open] { opacity: 0; }
 }
 
 /* 全站焦点环（`01-base.css`）把 React 子树排除在外，这里自己画同一副。 */
@@ -85,10 +96,11 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  padding: 24px 72px 76px;
+  padding: calc(24px + var(--photo-safe-top)) calc(72px + var(--photo-safe-right))
+    calc(76px + var(--photo-safe-bottom)) calc(72px + var(--photo-safe-left));
 }
 .peach-react [data-photo-lightbox][data-has-strip] [data-photo-main] .swiper-zoom-container {
-  padding-bottom: 148px;
+  padding-bottom: calc(148px + var(--photo-safe-bottom));
 }
 .peach-react [data-photo-main] img {
   display: block;
@@ -130,15 +142,10 @@
   flex: none;
   width: 24px;
   height: 24px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
 }
 .peach-react [data-photo-close] {
-  top: 12px;
-  right: 14px;
+  top: calc(12px + var(--photo-safe-top));
+  right: calc(14px + var(--photo-safe-right));
   z-index: 5;
 }
 .peach-react [data-photo-nav] {
@@ -161,10 +168,10 @@
   height: 20px;
 }
 .peach-react [data-photo-nav="back"] {
-  left: 14px;
+  left: calc(14px + var(--photo-safe-left));
 }
 .peach-react [data-photo-nav="fwd"] {
-  right: 14px;
+  right: calc(14px + var(--photo-safe-right));
 }
 .peach-react [data-photo-nav="fwd"] svg {
   transform: rotate(180deg);
@@ -195,9 +202,9 @@
 }
 .peach-react [data-photo-bar] {
   position: absolute;
-  right: 14px;
-  bottom: 14px;
-  left: 14px;
+  right: calc(14px + var(--photo-safe-right));
+  bottom: calc(14px + var(--photo-safe-bottom));
+  left: calc(14px + var(--photo-safe-left));
   z-index: 4;
   display: grid;
   grid-template-columns: 1fr auto 1fr;
@@ -206,7 +213,7 @@
   pointer-events: none;
 }
 .peach-react [data-photo-lightbox][data-has-strip] [data-photo-bar] {
-  bottom: 98px;
+  bottom: calc(98px + var(--photo-safe-bottom));
 }
 .peach-react [data-photo-bar] > * {
   pointer-events: auto;
@@ -270,15 +277,17 @@
   background: rgba(0, 0, 0, .78);
   color: #fff;
 }
-.peach-react [data-photo-detail-toggle] svg {
-  display: block;
-  width: 20px;
-  height: 20px;
+.peach-react [data-photo-lightbox] :is([data-photo-close], [data-photo-nav], [data-photo-detail-toggle], [data-photo-zoom]) svg {
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+.peach-react [data-photo-detail-toggle] svg {
+  display: block;
+  width: 20px;
+  height: 20px;
 }
 
 .peach-react [data-photo-zoom] {
@@ -311,9 +320,6 @@
   display: block;
   width: 15px;
   height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
 }
 .peach-react [data-photo-zoom] [data-photo-scale] {
   width: 30px;
@@ -333,64 +339,14 @@
   text-align: right;
 }
 
-/* 缩放滑杆：Board 的 6px 细轨，已走过的那一段用强调色，手柄同侧栏时长滑块那一枚（侧栏的
- * `sidebar.css`）。走过的比例由 `syncBoardRange` 写在 `--board-range-value` 上。 */
-.peach-react [data-photo-zoom] input {
+/* 缩放滑杆：Board 的 Slider，在条里占固定 116px。 */
+.peach-react [data-photo-zoom-range] {
+  display: flex;
+  align-items: center;
   width: 116px;
-  height: 20px;
-  margin: 2px;
-  background: transparent;
-  cursor: pointer;
-  -webkit-appearance: none;
-  appearance: none;
+  margin: 0 4px;
 }
-.peach-react [data-photo-zoom] input::-webkit-slider-runnable-track {
-  height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--color-accent-400) var(--board-range-value, 0%), var(--inset) 0);
-  box-shadow: inset 0 1px 1px #0000000f;
-}
-.peach-react [data-photo-zoom] input::-moz-range-track {
-  height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--color-accent-400) var(--board-range-value, 0%), var(--inset) 0);
-}
-.peach-react [data-photo-zoom] input::-webkit-slider-thumb {
-  width: 20px;
-  height: 20px;
-  margin-top: -7px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: radial-gradient(circle at center, #fff 3px, #e5e5e5 3.5px, #fff 4px);
-  box-shadow: 0 2px 4px var(--photo-thumb-drop), inset 0 1px 0 #ffffffcc;
-  cursor: grab;
-  transition: scale calc(var(--spring-press-ms) * 1ms) var(--spring-press), box-shadow .15s;
-  -webkit-appearance: none;
-  appearance: none;
-}
-.peach-react [data-photo-zoom] input::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  background: radial-gradient(circle at center, #fff 3px, #e5e5e5 3.5px, #fff 4px);
-  box-shadow: 0 2px 4px var(--photo-thumb-drop);
-}
-.peach-react [data-photo-zoom] input:hover::-webkit-slider-thumb {
-  box-shadow: 0 0 0 4px rgba(255, 255, 255, .22);
-}
-/* 抓住的时候手柄涨一圈，松开按同一条弹簧收回去。位置不参与过渡：手柄要贴着指针走。 */
-.peach-react [data-photo-zoom] input:active::-webkit-slider-thumb {
-  scale: 1.18;
-  transition: scale .06s ease-out;
-}
-.peach-react [data-photo-lightbox] [data-photo-zoom] input:focus-visible {
-  outline: none;
-}
-.peach-react [data-photo-zoom] input:focus-visible::-webkit-slider-thumb {
-  outline: 2px solid #fff;
-  outline-offset: 2px;
-}
+.peach-react [data-photo-zoom-range] > * { flex: 1; }
 
 /* ── 信息面板 ──
  * 补充信息卡（`.context-card`）的那一副面：跟主题的底与字，定位由 `wireAnchoredMenu` 按触发键
@@ -430,8 +386,6 @@
 .peach-react [data-photo-detail-copy] h2 {
   margin: 0;
   overflow: hidden;
-  font-size: var(--fs-sm);
-  font-weight: 700;
   white-space: nowrap;
 }
 .peach-react :is([data-photo-detail-meta], [data-photo-status]) {
@@ -466,8 +420,8 @@
 }
 .peach-react [data-photo-reveal] svg {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: var(--icon-inline);
+  height: var(--icon-inline);
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -476,9 +430,9 @@
 /* ── 缩略图条 ── */
 .peach-react [data-photo-strip] {
   position: absolute;
-  right: 72px;
-  bottom: 14px;
-  left: 72px;
+  right: calc(72px + var(--photo-safe-right));
+  bottom: calc(14px + var(--photo-safe-bottom));
+  left: calc(72px + var(--photo-safe-left));
   z-index: 3;
   width: auto;
   height: 72px;
@@ -509,53 +463,54 @@
 
 /* 窄屏断点写在这一段之后：和上面同优先级，写在前面会被原样盖掉。 */
 @media (max-width: 640px) {
-  .peach-react [data-photo-zoom] input {
+  .peach-react [data-photo-zoom-range] {
     width: 72px;
   }
   .peach-react [data-photo-zoom-readout] {
     display: none;
   }
   .peach-react [data-photo-main] .swiper-zoom-container {
-    padding: 12px 12px 70px;
+    padding: calc(12px + var(--photo-safe-top)) calc(12px + var(--photo-safe-right))
+      calc(70px + var(--photo-safe-bottom)) calc(12px + var(--photo-safe-left));
   }
   .peach-react [data-photo-lightbox][data-has-strip] [data-photo-main] .swiper-zoom-container {
-    padding-bottom: 136px;
+    padding-bottom: calc(136px + var(--photo-safe-bottom));
   }
   .peach-react [data-photo-bar] {
-    right: 12px;
-    bottom: 10px;
-    left: 12px;
+    right: calc(12px + var(--photo-safe-right));
+    bottom: calc(10px + var(--photo-safe-bottom));
+    left: calc(12px + var(--photo-safe-left));
     min-height: 44px;
   }
   .peach-react [data-photo-lightbox][data-has-strip] [data-photo-bar] {
-    bottom: 80px;
+    bottom: calc(80px + var(--photo-safe-bottom));
   }
   .peach-react [data-photo-reveal] {
     min-height: 44px;
   }
   .peach-react [data-photo-strip] {
-    right: 56px;
-    bottom: 12px;
-    left: 56px;
+    right: calc(56px + var(--photo-safe-right));
+    bottom: calc(12px + var(--photo-safe-bottom));
+    left: calc(56px + var(--photo-safe-left));
   }
   .peach-react [data-photo-strip],
   .peach-react [data-photo-strip] .swiper-slide {
     height: 56px;
   }
   .peach-react [data-photo-close] {
-    top: 10px;
-    right: 10px;
+    top: calc(10px + var(--photo-safe-top));
+    right: calc(10px + var(--photo-safe-right));
   }
   .peach-react [data-photo-nav="back"] {
-    left: 8px;
+    left: calc(8px + var(--photo-safe-left));
   }
   .peach-react [data-photo-nav="fwd"] {
-    right: 8px;
+    right: calc(8px + var(--photo-safe-right));
   }
 }
 /* 手机最窄那一档放不下「1286 / 1289」加整条缩放：滑条收起，缩放只剩加减键、适应与 1:1。 */
 @media (max-width: 400px) {
-  .peach-react [data-photo-zoom] input {
+  .peach-react [data-photo-zoom-range] {
     display: none;
   }
 }

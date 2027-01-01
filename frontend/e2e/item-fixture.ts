@@ -7,6 +7,7 @@
 import type { Browser, Page, Request } from 'playwright-core';
 
 import { settle, visit, type Viewport, type Visit } from './harness.ts';
+import { mockSubtitleMemory } from './subtitle-fixture.ts';
 
 export const NAMES = ['七海ひな', '桜井まい', '白石りん', '水瀬ゆい', '藤原あや', '早川なな', '森下えみ', '高橋さき',
   '小野みお', '石原かな', '青木ゆず', '中村はる'];
@@ -62,18 +63,21 @@ const DETAILS = new Map<number, Row>([
 ]);
 
 /** 列表与队列里的那一份：没有 `entity_refs`，标签只是字符串，同 `/api/items`。 */
-const card = (id: number) => {
+export const card = (id: number) => {
   const { entity_refs: _refs, ...rest } = DETAILS.get(id)!;
   return { ...rest, tags: (rest.tags as { k: string }[]).map((tag) => tag.k) };
 };
 export const CATALOG = [11, 12, 13, 14, 15, 16];
 export const RELATED = [14, 15, 16, 12];
-const PARTS = { title: 'PCH-021', items: [21, 22, 23].map((id, at) => ({
+export const PARTS = { title: 'PCH-021', items: [21, 22, 23].map((id, at) => ({
   ...DETAILS.get(id), part_label: String(at + 1), performer_entities: undefined,
   performers: NAMES.slice(0, 2),
   entity_refs: { performer: NAMES.slice(0, 2).map((name, index) => ref(name, index + 1, { has_image: true })) },
 })) };
-export const EDITIONS = { title: 'PCH-031', items: [{ ...card(31), edition_label: '中字' }, { ...card(32), edition_label: '无码' }] };
+export const EDITIONS = { title: 'PCH-031', items: [
+  { ...card(31), edition: 'chinese-subtitles', edition_label: '中字', edition_label_parts: [{ code: 'labels.catalogEdition.chinese-subtitles' }] },
+  { ...card(32), edition: 'uncensored', edition_label: '无码', edition_label_parts: [{ code: 'labels.catalogEdition.uncensored' }] },
+] };
 export const PLAYLIST = { id: 7, name: '周末片单', items: [11, 14, 15, 16] };
 export const SAMPLE_ITEM = jav(41, 'PCH-041', { sample_images: [{ n: 1 }, { n: 3 }] });
 DETAILS.set(SAMPLE_ITEM.id, SAMPLE_ITEM);
@@ -92,19 +96,23 @@ export interface ItemStub {
   writes: { url: string; body: Record<string, unknown> }[];
   /** 各读接口被请求了几次，按路径计。 */
   reads: Map<string, number>;
+  /** 空片源的预期解码错误，独立于真实诊断服务的限流预算。 */
+  mediaErrors: Record<string, unknown>[];
 }
 
 const body = (request: Request) => JSON.parse(request.postData() || '{}') as Record<string, unknown>;
 
-async function stub(page: Page, catalogIds: readonly number[] = CATALOG): Promise<ItemStub> {
-  const state: ItemStub = { writes: [], reads: new Map() };
+async function stub(page: Page, catalogIds: readonly number[] = CATALOG, playlistItems = PLAYLIST.items.map(card)): Promise<ItemStub> {
+  await mockSubtitleMemory(page);
+  const state: ItemStub = { writes: [], reads: new Map(), mediaErrors: [] };
   const read = (path: string) => state.reads.set(path, (state.reads.get(path) || 0) + 1);
+  const playlistCards = new Map(playlistItems.map(row => [row.id, row]));
   const playlists = new Map<number, { id: number; name: string; ids: number[]; current: number | null }>([
-    [PLAYLIST.id, { id: PLAYLIST.id, name: PLAYLIST.name, ids: [...PLAYLIST.items], current: 11 }],
+    [PLAYLIST.id, { id: PLAYLIST.id, name: PLAYLIST.name, ids: [...playlistCards.keys()], current: 11 }],
   ]);
   const playlistPayload = (id: number) => {
     const row = playlists.get(id)!;
-    return { id: row.id, name: row.name, items: row.ids.map(card), current_asset_id: row.current };
+    return { id: row.id, name: row.name, items: row.ids.map(id => playlistCards.get(id) ?? card(id)), current_asset_id: row.current };
   };
   const json = (path: string, respond: (url: URL, request: Request) => unknown) =>
     page.route((url) => url.pathname === path, (route) => {
@@ -151,7 +159,8 @@ async function stub(page: Page, catalogIds: readonly number[] = CATALOG): Promis
     }
     return { feedback: feedback.get(sent.id) || null, disposal: sent.kind === 'dispose' ? 'trash' : null, o_count: 1 };
   });
-  await json('/api/item-tag', () => ({ ok: true }));
+  // 编辑资料的保存只记下请求体；回话不带条目，详情维持原样，用例只核对交出去的那一份。
+  await json('/api/item-edit', () => ({ ok: true, item: null }));
   const later = new Set<number>();
   await json('/api/watch-later', (_url, request) => {
     const id = Number(body(request).id);
@@ -164,11 +173,22 @@ async function stub(page: Page, catalogIds: readonly number[] = CATALOG): Promis
     (route) => route.fulfill({ json: { subtitles: [] } }));
   await page.route((url) => ['/api/play', '/api/activity', '/api/stream-cancel'].includes(url.pathname),
     (route) => route.fulfill({ json: { ok: true } }));
-  // 设置读真服务，写就地接住：`settings` 里的本地值会被推上去，改掉并发文件读到的同一份设置。
-  await page.route((url) => url.pathname === '/api/settings',
-    (route) => route.request().method() === 'GET' ? route.fallback() : route.fulfill({ json: { ok: true } }));
+  // 详情夹具有独立的界面设置，浏览和表格偏好由上下文内的设置桩处理。
+  await page.route((url) => url.pathname === '/api/settings', (route) => {
+    const request = route.request();
+    const sent = request.postDataJSON();
+    return request.method() === 'GET' || sent?.browsePreferences || sent?.tableLayouts
+      ? route.fallback() : route.fulfill({ json: { ok: true } });
+  });
   await page.route((url) => url.pathname === '/api/stream-plan',(route) => route.fulfill({ json: { protocol: 'direct' } }));
   await page.route((url) => url.pathname === '/stream', (route) => route.fulfill({ status: 204, body: '' }));
+  await page.route((url) => url.pathname === '/api/diagnostics/client-error', (route) => {
+    const sent = body(route.request());
+    const playback = sent.playback as { source_route?: string } | undefined;
+    if (sent.kind !== 'media' || playback?.source_route !== '/stream') return route.fallback();
+    state.mediaErrors.push(sent);
+    return route.fulfill({ json: { recorded: true } });
+  });
   await page.route((url) => ['/poster', '/cover', '/logo', '/entity-image', '/avatar'].includes(url.pathname), (route) => {
     const url = new URL(route.request().url());
     const cover = url.pathname === '/cover';
@@ -181,19 +201,20 @@ export interface ItemVisit extends Visit {
   stub: ItemStub;
 }
 
-/** 打开一页：桩与设置装好之后重新载入，等到 `ready` 出现、等待态结束。 */
+/** 打开一页：导航前装好桩与设置，等到 `ready` 出现、等待态结束。 */
 export async function openItemPage(browser: Browser, path: string, viewport: Viewport,
-  { settings = {}, ready = '#stage[open] [data-item-side]', catalogIds }: {
-    settings?: Record<string, unknown>; ready?: string; catalogIds?: readonly number[];
+  { settings = {}, ready = '#stage[open] [data-item-side]', catalogIds, playlistItems }: {
+    settings?: Record<string, unknown>; ready?: string; catalogIds?: readonly number[]; playlistItems?: ReturnType<typeof card>[];
   } = {},
 ): Promise<ItemVisit> {
-  const opened = await visit(browser, '/', viewport);
+  let stubbed!: ItemStub;
+  const opened = await visit(browser, path, viewport, async page => {
+    await page.context().addInitScript((value) => {
+      localStorage.setItem('peach.settings.v1', JSON.stringify(value));
+    }, { detailAutoplay: false, relatedLimit: 12, ...settings });
+    stubbed = await stub(page, catalogIds, playlistItems);
+  });
   const page = opened.page;
-  await page.context().addInitScript((value) => {
-    localStorage.setItem('peach.settings.v1', JSON.stringify(value));
-  }, { detailAutoplay: false, relatedLimit: 12, ...settings });
-  const stubbed = await stub(page, catalogIds);
-  await page.goto(new URL(path, page.url()).toString(), { waitUntil: 'load' });
   await page.locator(ready).first().waitFor({ timeout: 15_000 });
   await settle(page);
   return { ...opened, stub: stubbed };

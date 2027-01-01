@@ -2,45 +2,59 @@
  *
  * 注册表里没有空态条目。标题是真的标题元素，冒烟用例按它认页面主体：一片白和「画出来了、
  * 只是没有内容」在别的断言下长得一模一样。根上的 `data-empty-state` 是给冒烟与外观用例认的
- * 钩子，不参与样式。
+ * 钩子，不参与样式。标准与紧凑两档共用图标、字体、背景和边框。
  *
- * 外壳按它落在哪里选，不按「哪个好看」选：卡里的空态自己不再画一层框。 */
+ * 空态常替卡片落进网格里（外层常是 `display: contents` 的包裹），所以自己铺满整行、
+ * 跨满所有列；不然只占一列卡宽，旁边空出一大片。 */
+import { cx } from '@/utils/cx';
 import type { ComponentType, ReactNode } from 'react';
+import { Button, ButtonLink } from '@/components/base/buttons/button';
+import { busyProps } from '../settings/busy-props';
+import { spriteGlyph } from './sprite-glyph';
+import type { EmptyStateContent } from './empty-state-content';
+
+export type { EmptyStateAction, EmptyStateContent } from './empty-state-content';
 
 type Glyph = ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>;
 
-/* 卡片里的空态不描边：外面那张卡已经是一个框，再套一层就是框中框。
- * - `page`：整屏就它一个，自己收一条边，同遗留层 `.ui-emptystate`（`frontend/src/ui-kit/markup.css`）：
- *   沉一档底色、浮层圆角、至少 320px 高，内容竖向居中；图标装进 54px 的描边方框。
- * - `plain`：落在一张卡或一块面板里，只留内边距，同旧 `.insightempty{padding:16px}`。
- * - `inset`：占住卡里图区那块地方，沉一档底色，读起来仍是「这里本该有东西」。 */
-const SHELL = {
-  page: 'min-h-80 justify-center rounded-floating border border-separator-border bg-background-secondary-default px-6 py-12',
-  plain: 'px-6 py-12',
-  inset: 'min-h-40 justify-center rounded-xl bg-background-secondary-default px-4 py-4',
+const SIZE = {
+  standard: 'min-h-80 px-6 py-12',
+  compact: 'min-h-60 px-4 py-6',
 } as const;
 
+/** 把空态的添加入口接到页面已有表单。 */
+export function EmptyFocusButton({ target, children }: { target: string; children: ReactNode }) {
+  return <Button size="small" variant="secondary" onClick={() => document.querySelector<HTMLElement>(target)?.focus()}>{children}</Button>;
+}
+
+/** `framed` 为否时不画外框和底色：空态本身就是整个弹层或整页的内容时，再套一层框只是多一张空卡片。 */
 export function EmptyState(
-  { icon: Icon, title, actions, children, shell = 'page' }:
-  { icon: Glyph; title: string; actions?: ReactNode; children: ReactNode;
-    shell?: keyof typeof SHELL },
+  { icon: Icon, title, actions, children, size = 'standard', framed = true }:
+  { icon: Glyph; title: ReactNode; actions?: ReactNode; children?: ReactNode;
+    size?: keyof typeof SIZE; framed?: boolean },
 ) {
-  const page = shell === 'page';
   return (
-    <div data-empty-state="" className={`flex flex-col items-center gap-2 text-center ${SHELL[shell]}`}>
-      {/* 图标盒子只在整页那一档：描边取主文字色 15%，同旧 `--border-15`，BoardUI 没有这一档透明描边。 */}
-      {page
-        ? (
-          <span aria-hidden className="mb-2 flex size-empty-glyph items-center justify-center rounded-floating border border-text-primary/15 p-2.5 text-text-secondary">
-            <Icon aria-hidden className="size-8" />
-          </span>
-        )
-        : <Icon aria-hidden className="size-6 text-text-tertiary" />}
-      <h3 className={`${page ? 'text-body-semibold' : 'text-headline-medium'} text-text-primary`}>{title}</h3>
-      <p className={`${page ? 'max-w-empty-copy leading-empty-copy' : 'max-w-prose'} text-body-2-regular text-text-secondary`}>{children}</p>
+    <div data-empty-state="" data-empty-size={size} data-empty-framed={framed ? '' : undefined} className={cx('col-span-full flex w-full min-w-0 max-w-full flex-col items-center justify-center gap-2 text-center',
+      framed && 'rounded-floating border border-separator-border bg-background-secondary-default', SIZE[size])}>
+      <span aria-hidden className="mb-2 flex size-empty-glyph shrink-0 items-center justify-center rounded-floating border border-text-primary/15 p-2.5 text-text-secondary">
+        <Icon aria-hidden className="size-8 shrink-0" />
+      </span>
+      <h3 className="text-body-semibold text-pretty text-text-primary">{title}</h3>
+      {children != null ? <p className="max-w-empty-copy text-body-2-regular leading-empty-copy text-text-secondary">{children}</p> : null}
       {/* 去处属于这一块，不摆到框外面：「还没有内容」和一个不知道属于谁的按钮分开放时，
           读者要先把两样东西连起来才知道按下去做什么。 */}
       {actions ? <div className="mt-2 flex flex-wrap justify-center gap-2">{actions}</div> : null}
     </div>
   );
+}
+
+/** 按数据画空态。`busy` 是正在跑的那个 `id`：按钮保持可聚焦，写 `aria-busy`。 */
+export function EmptyStateView({ content, onAction, busy }: {
+  content: EmptyStateContent; onAction?(id: string): void; busy?: string;
+}) {
+  const actions = content.actions?.length ? content.actions.map((action) => action.href
+    ? <ButtonLink key={action.href} size="small" variant={action.primary ? 'primary' : 'secondary'} href={action.href}>{action.label}</ButtonLink>
+    : <Button key={action.id} size="small" variant={action.primary ? 'primary' : 'secondary'} data-empty-action={action.id}
+      {...busyProps(!!action.id && busy === action.id)} onClick={() => { if (action.id) onAction?.(action.id) }}>{action.label}</Button>) : undefined;
+  return <EmptyState icon={spriteGlyph(content.icon)} title={content.title} actions={actions}>{content.hint}</EmptyState>;
 }

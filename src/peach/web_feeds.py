@@ -8,22 +8,31 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import threading
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import PureWindowsPath
 from urllib.parse import quote
 
+from httpx import TransportError
+from itsdangerous import BadData, URLSafeTimedSerializer
+
 from . import (
-    avatar_followup, entities, entry_links, feed_followup, feeds, javdb,
+    avatar_followup, entities, entry_links, feed_followup, feeds, interface_text, javdb,
     performer_alias_followup as alias, performer_profile_followup, wants, web_catalog,
     web_settings, web_wants,
 )
 from .catalog_rules import normalise_code_key
+from .coded_text import Said, from_error
+from .follow_scheduler import CHECK_WAIT_SECONDS
 from .followups import Attempts, attempts_root
 from .jobs import TaskRunConflict
 from .http import HttpRequest, public_https_url
+from .kanji import japanese_search_spelling
 from .task_runs import MAX_FOLLOWUPS
+from .user_messages import UserFacingError, UserInterruptedError, UserValueError
 
 #: 一次拉取的超时与体积上限。JavDB 演员页 78 KB；2 MiB 之外的东西不是演员页，
 #: 是被替换成了别的页面。
@@ -33,29 +42,79 @@ FETCH_MAX_BYTES = 2 * 1024 * 1024
 #: 一轮里最多拉几个源。源多的时候分几轮拉完，而不是让一轮跑到限流上去。
 MAX_SOURCES_PER_RUN = 20
 
+#: 定时那几轮多久派一次存量后继：旧壳重试、补封面、缺头像的存量女优与想要作品重试
+#: （ADR-0134）。定时拉取每 `feeds.TICK_MINUTES` 一跳，存量跟着每跳派一次就成了原来的十几倍；
+#: 本轮新发现的番号不受它管，照旧当场派取资料。
+STOCK_INTERVAL = timedelta(hours=6)
+
 _NOT_MODIFIED = 304
+
+
+def _cooling_until(contract, url: str) -> datetime | None:
+    """这个地址所属的来源还在冷却就返回冷却结束的时刻（UTC），否则 None。"""
+    from .scraping_access import paused_until, source_for
+
+    source = source_for(url)
+    until = paused_until(contract.follow_secrets_root, source) if source else 0.0
+    return datetime.fromtimestamp(until, timezone.utc) if until else None
+
+
+def _same_source(url: str, other: str) -> bool:
+    """两个订阅地址是不是同一个来源的：冷却按来源记，顺延也只顺延同一来源的那几个。"""
+    from .scraping_access import source_for
+
+    return source_for(url) == source_for(other)
+
+
+def _paused_by_source(error: Exception) -> bool:
+    """来源冷却挡下的这一次；本趟预算耗尽（`SourceBudgetExhausted`）不算来源冷却。"""
+    from .scraping_access import SourceBudgetExhausted, SourcePaused
+
+    return isinstance(error, SourcePaused) and not isinstance(error, SourceBudgetExhausted)
+
+
+def _parse_source(kind: str, body: bytes, url: str):
+    """演员页受登录限制时返回可操作的原因。"""
+    if kind == feeds.KIND_JAVDB_ACTOR and javdb.login_page(body.decode("utf-8", "replace")):
+        raise UserValueError("api.feeds.javdbLoginRequired")
+    parsed = feeds.parse(kind, body, url)
+    if parsed is None:
+        raise UserValueError("api.feeds.pageUnparsable")
+    return parsed
 
 
 def _transport(contract):
     from .jav_cover_fetch import HostLimitedTransport
-    from .library_processing import SOURCE_INTERVALS
+    from .library_processing import SOURCE_LIMITER
     from .scraping_access import SourceTransport
 
     return HostLimitedTransport(
-        SourceTransport(contract.follow_secrets_root), 2.0, intervals=SOURCE_INTERVALS)
+        SourceTransport(contract.follow_secrets_root, javdb_account_fallback=True), 2.0, limiter=SOURCE_LIMITER)
 
 
 def fetch(transport, url: str, *, etag: str | None = None,
           last_modified: str | None = None):
     """取一次订阅地址。304 不是失败，原样交给调用方判。"""
     if not public_https_url(url):
-        raise ValueError("订阅地址必须是解析到公网的 HTTPS 地址")
+        raise UserValueError("api.feeds.publicHttpsRequired")
     headers = {"Accept": "text/html"}
     if etag:
         headers["If-None-Match"] = etag
     if last_modified:
         headers["If-Modified-Since"] = last_modified
     return transport(HttpRequest("GET", url, headers), FETCH_TIMEOUT, FETCH_MAX_BYTES)
+
+
+def _reason(code: str, **params) -> dict:
+    """结果行上的一句失败原因：`error` 是 zh-CN 原文，`error_code` 与 `error_params` 给界面取译文。"""
+    return {"error": interface_text.text(f"server:{code}", params), "error_code": code, "error_params": params}
+
+
+def _failure(error: BaseException) -> dict:
+    """异常写成结果行的失败原因：带 code 的连同 code 一起给，别的只给原文。"""
+    if isinstance(error, UserFacingError):
+        return {"error": error.message, "error_code": error.code, "error_params": dict(error.params)}
+    return {"error": str(error)}
 
 
 def poll_source(contract, transport, source) -> dict:
@@ -70,14 +129,20 @@ def poll_source(contract, transport, source) -> dict:
     # `ok` 数失败、按 `added` 数新增，两个调度对象共用同一段结算。
     report = {"source": source_id, "name": source["name"] or source["url"],
               "ok": True, "seen": 0, "added": 0, "without_code": 0, "error": None}
+    if source["kind"] == feeds.KIND_DMM_ACTRESS:
+        return _poll_dmm(contract, transport, source, report)
     try:
         response = fetch(transport, source["url"], etag=source["etag"],
                          last_modified=source["last_modified"])
     except Exception as error:  # noqa: BLE001 - 原因写到源那一行上给人看
-        report.update(ok=False, error=str(error))
+        report.update(ok=False, **_failure(error))
+        # 整站冷却挡回来的，冷却一过就重拉，不跟着间隔再等一整轮。
+        retry_at = _cooling_until(contract, source["url"]) if _paused_by_source(error) else None
+        if retry_at is not None:
+            report["paused"] = True
         with contract.database.write_transaction() as connection:
-            feeds.settle(connection, source_id, error=str(error),
-                         interval_minutes=interval)
+            feeds.settle(connection, source_id, error=from_error(error),
+                         interval_minutes=interval, retry_at=retry_at)
         return report
     if response.status == _NOT_MODIFIED:
         with contract.database.write_transaction() as connection:
@@ -86,17 +151,16 @@ def poll_source(contract, transport, source) -> dict:
         _backfill_solo_works(contract, transport, source, report)
         return report
     if response.status != 200:
-        message = f"来源回了 HTTP {response.status}"
-        report.update(ok=False, error=message)
+        failure = Said("api.feeds.sourceHttpStatus", status=response.status)
+        report.update(ok=False, error=str(failure), error_code=failure.code, error_params=dict(failure.params))
         with contract.database.write_transaction() as connection:
-            feeds.settle(connection, source_id, error=message, interval_minutes=interval)
+            feeds.settle(connection, source_id, error=failure, interval_minutes=interval)
         return report
-    parsed = feeds.parse(source["kind"], response.body, source["url"])
-    if parsed is None:
-        # 解不出不等于「这次没有新作」：JavDB 那种回了一份不含作品的页面也是这条路。
-        # 当成安静的源会让一个坏掉的订阅永远不报错。
-        message = "这一页解不出任何条目"
-        report.update(ok=False, error=message)
+    try:
+        parsed = _parse_source(source["kind"], response.body, source["url"])
+    except ValueError as error:
+        message = from_error(error)
+        report.update(ok=False, **_failure(error))
         with contract.database.write_transaction() as connection:
             feeds.settle(connection, source_id, error=message, interval_minutes=interval)
         return report
@@ -115,6 +179,50 @@ def poll_source(contract, transport, source) -> dict:
     return report
 
 
+def _poll_dmm(contract, transport, source, report: dict) -> dict:
+    """拉一条 DMM 片单源（ADR-0135）：按地址里的女优编号问 GraphQL，不 GET 那个地址。
+
+    请求走同一条 `SourceTransport` 与主机限流，包在 `holding` 里：验证页、封禁、地区限制与
+    限流让 DMM 整站进冷却，刮削链之后的请求在同一关停下。任何失败都按原因写进这一行。
+    """
+    from .sources.base import Session, SourceFailure
+    from .sources.dmm import DmmSource
+
+    source_id = int(source["id"])
+    interval = int(source["interval_minutes"])
+    site = DmmSource()
+    with contract.database.read_connection() as connection:
+        known = feeds.seen_keys(connection, source_id)
+    session = Session(transport)
+    try:
+        with site.holding(session):
+            works = site.actress_works(feeds.dmm_actress_id(source["url"]), session=session,
+                                       known=known, limit=feeds.MAX_ENTRIES)
+    except Exception as error:  # noqa: BLE001 - 原因写到源那一行上给人看
+        message = from_error(error)
+        report.update(ok=False, **{**_failure(error), "error": message},
+                      reason=str(error.reason) if isinstance(error, SourceFailure) else None)
+        # 和演员页同一条：整站冷却挡回来的，冷却一过就重拉（ADR-0134）。
+        retry_at = _cooling_until(contract, source["url"]) if _paused_by_source(error) else None
+        if retry_at is not None:
+            report["paused"] = True
+        with contract.database.write_transaction() as connection:
+            feeds.settle(connection, source_id, error=message, interval_minutes=interval,
+                         retry_at=retry_at)
+        return report
+    parsed = feeds.parse_dmm_actress(works)
+    hidden = web_settings.hidden_compilations(contract.database)
+    with contract.database.write_transaction() as connection:
+        outcome = feeds.poll(connection, source, parsed, hidden)
+        feeds.settle(connection, source_id, error=None, interval_minutes=interval,
+                     seen=outcome["seen"], new=len(outcome["created"]), page_name=parsed.title)
+    report.update(seen=outcome["seen"], fresh=outcome["fresh"], total=works.total,
+                  pre_order=sum(work.pre_order for work in works.works),
+                  without_code=outcome["without_code"], compilations=outcome["compilations"],
+                  added=len(outcome["created"]), codes=[code for _id, code in outcome["created"]])
+    return report
+
+
 #: 人物页那一行能列出的新作少于这个数，就再拉她的「單體作品」页补一批。隐退的人主页
 #: 最近几十条全是合集，收起合集后那一行是空的；在役的人主页就够，不多花配额。
 BACKFILL_BELOW = 12
@@ -129,9 +237,8 @@ def _backfill_solo_works(contract, transport, source, report: dict) -> None:
     entity_id = source["entity_id"]
     if source["kind"] != feeds.KIND_JAVDB_ACTOR or not entity_id:
         return
-    hidden = web_settings.hidden_compilations(contract.database)
     with contract.database.read_connection() as connection:
-        feeds.register_functions(connection, hidden)
+        register_listed(contract, connection)
         listed = connection.execute(
             "SELECT count(*) FROM feed_discovery d WHERE d.ignored_at IS NULL"
             f" AND {' AND '.join(LISTED)} AND EXISTS (SELECT 1 FROM feed_discovery_entity de"
@@ -142,10 +249,8 @@ def _backfill_solo_works(contract, transport, source, report: dict) -> None:
     try:
         response = fetch(transport, url)
         if response.status != 200:
-            raise ValueError(f"来源回了 HTTP {response.status}")
-        parsed = feeds.parse(source["kind"], response.body, url)
-        if parsed is None:
-            raise ValueError("这一页解不出任何条目")
+            raise UserValueError("api.feeds.sourceHttpStatus", {"status": response.status})
+        parsed = _parse_source(source["kind"], response.body, url)
     except Exception as error:  # noqa: BLE001 - 主页已经落库，补拉只记原因
         report["backfill_error"] = str(error)
         return
@@ -175,55 +280,140 @@ def _check_sources(contract, body, previous):
 
 def _execute_check(contract, body, job_id: str) -> dict:
     previous = contract.feed_job.snapshot() or {}
+    if 'source_ids' not in previous:
+        # 订阅中的人后来刮到了 DMM 编号的，这一轮前补上她的 DMM 片单源（ADR-0135）。
+        with contract.database.write_transaction() as connection:
+            feeds.sync_dmm_sources(connection)
     rows = _check_sources(contract, body, previous)
     transport = _transport(contract)
     results = list(previous.get('results') or [])
     completed = {row['source'] for row in results if row.get('ok') and not row.get('backfill_error')}
     codes = [code for row in results for code in row.get('codes') or []]
     if not contract.feed_job.checkpoint(job_id, source_ids=[int(row['id']) for row in rows]):
-        raise InterruptedError('订阅检查已停止')
+        raise UserInterruptedError("errors.webFeeds.checkStopped")
+    deferred, held = 0, set()
     try:
         for index, source in enumerate(rows):
-            if int(source['id']) in completed:
+            if int(source['id']) in completed | held:
+                continue
+            until = _cooling_until(contract, source["url"])
+            if until is not None:
+                # 只顺延同一来源的：JavDB 冷却挡不住 DMM 片单，反过来也一样（ADR-0135）。
+                pending = [row for row in rows[index:] if int(row['id']) not in completed | held
+                           and _same_source(row["url"], source["url"])]
+                results, count = _defer_round(contract, pending, until, results)
+                deferred += count
+                held.update(int(row['id']) for row in pending)
+                if not contract.feed_job.checkpoint(job_id, results=results, checked=len(results),
+                                                    total=len(rows), added=len(set(codes))):
+                    raise UserInterruptedError("errors.webFeeds.checkStopped")
                 continue
             if not contract.feed_job.update(job_id, checked=len(results), total=len(rows),
                                             current=source["name"] or source["url"]):
-                raise InterruptedError('订阅检查已停止')
+                raise UserInterruptedError("errors.webFeeds.checkStopped")
             report = poll_source(contract, transport, source)
             results = [row for row in results if row['source'] != report['source']]
             results.append(report)
             codes.extend(report.get("codes") or [])
             if not contract.feed_job.checkpoint(job_id, results=results, checked=len(results),
                                                 total=len(rows), added=len(set(codes))):
-                raise InterruptedError('订阅检查已停止')
+                raise UserInterruptedError("errors.webFeeds.checkStopped")
     finally:
         close = getattr(transport, "close", None)
         if close:
             close()
     contract.cache_bust()
-    # 新发现的先排，余下名额给还缺资料或封面的旧壳：同一批一条后继。定时那一轮只带
-    # 到了重试时间的，手动点的那一轮全带。
-    retry_after = feed_followup.RETRY_AFTER if body.get("automatic") else timedelta(0)
-    hidden = web_settings.hidden_compilations(contract.database)
-    with contract.database.read_connection() as connection:
-        batch = codes + feed_followup.backlog(
-            connection, contract.cover_root, exclude=codes, retry_after=retry_after,
-            limit=max(0, feed_followup.MAX_BATCH - len(codes)), hidden=hidden)
-        planned = feed_followup.plan(batch)
-        # 余下的名额给缺头像的存量女优（ADR-0097）。资料处理收尾也派这一份，但没有新片
-        # 入库的日子它一轮都不跑，存量就一直停在原地；定时拉取每天都跑。
-        planned += avatar_followup.stock(
-            connection, contract.avatar_root, Attempts(attempts_root(contract.candidate_root)),
-            limit=MAX_FOLLOWUPS - len(planned))
-    return {"ok": True, "checked": len(rows), "total": len(rows), "results": results,
-            "added": len(codes),
+    planned, stock = _plan_followups(contract, codes, automatic=bool(body.get("automatic")))
+    return {"ok": True, "checked": len(results), "total": len(rows), "results": results,
+            "added": len(codes), "deferred": deferred, "stock": stock,
             # 后继由结果声明，调度端统一派（ADR-0040）：这里只把清单交出去。
             "followups": [dict(key=item.key, task_key=item.task_key, label=item.label)
                           for item in planned]}
 
 
+def _plan_followups(contract, codes: list[str], *, automatic: bool) -> tuple[list, bool]:
+    """这一轮拉完要派的后继，以及这一轮有没有带上存量。
+
+    取资料：新发现的先排，没取到资料的旧壳留着保底名额，同一批一条后继。不在这一批里的缺封面
+    壳另成一批补封面，还没轮到取资料的也在内。定时那一轮只带到了重试时间的，手动点的那一轮全带；已在队里的番号都不再带。
+    存量部分（旧壳、封面、头像）定时那几轮隔 `STOCK_INTERVAL` 才派一次，新番号每轮都派。
+    """
+    stock = _stock_due(contract) if automatic else True
+    retry_after = feed_followup.RETRY_AFTER if automatic else timedelta(0)
+    hidden = web_settings.hidden_compilations(contract.database)
+    busy = feed_followup.in_flight(contract.task_runs)
+    fresh = [code for code in dict.fromkeys(codes) if normalise_code_key(code) not in busy]
+    with contract.database.read_connection() as connection:
+        if not stock:
+            return feed_followup.plan(fresh[:feed_followup.MAX_BATCH]), False
+        batch = feed_followup.scrape_batch(
+            connection, fresh, exclude=[*codes, *busy], retry_after=retry_after, hidden=hidden,
+            cover_root=contract.cover_root)
+        covers = feed_followup.cover_backlog(
+            connection, contract.cover_root, exclude=[*codes, *batch, *busy],
+            retry_after=retry_after, hidden=hidden)
+        planned = feed_followup.plan(batch) + feed_followup.plan_covers(covers)
+        # 余下的名额给缺头像的存量女优（ADR-0097）。资料处理收尾也派这一份，但没有新片
+        # 入库的日子它一轮都不跑，存量就一直停在原地；定时拉取每天都跑。
+        planned += avatar_followup.stock(
+            connection, contract.avatar_root, Attempts(attempts_root(contract.candidate_root)),
+            limit=MAX_FOLLOWUPS - len(planned))
+    contract.feed_stock_planned_at = time.monotonic()
+    return planned, True
+
+
+def _defer_round(contract, pending, until: datetime, results: list) -> tuple[list, int]:
+    """来源在冷却：这一轮剩下的源都顺延到冷却结束，整轮只记一条失败（ADR-0134）。
+
+    冷却是整个来源的状态，不是哪个订阅的毛病；每个源各记一条「正在冷却」只会把真正的
+    原因淹掉。本轮撞上 403 的那一行已经写了原因，就在它后面补一句顺延了几个；本轮一开始
+    来源就在冷却（别的任务撞出来的），就用第一个源那一行说明，它的上次结论不改。
+    """
+    with contract.database.write_transaction() as connection:
+        for row in pending:
+            feeds.defer(connection, int(row["id"]), until)
+    results = list(results)
+    trigger = next((row for row in reversed(results) if row.get("paused")), None)
+    rest = len(pending)
+    if trigger is None:
+        from .scraping_access import SOURCES, source_for
+        first = pending[0]
+        label = SOURCES.get(source_for(first["url"]) or "", {}).get("label")
+        trigger = {"source": int(first["id"]), "name": first["name"] or first["url"],
+                   "ok": False, "seen": 0, "added": 0, "without_code": 0, "paused": True,
+                   **(_reason("labels.webFeeds.sourceCooling", source=label) if label
+                      else _reason("labels.webFeeds.cooling"))}
+        results.append(trigger)
+        rest -= 1
+    if rest:
+        # 顺延了几个另成一句：前面的原因可能是别处的报错，两句各带各的 code。`error` 仍是连起来的原文，
+        # 读 `error_code` 的界面要把 `deferred_note` 接在后面。
+        note = _reason("labels.webFeeds.deferredRest", count=rest)
+        trigger.update(deferred_note=note["error"], deferred_note_code=note["error_code"],
+                       deferred_note_params=note["error_params"])
+        trigger["error"] = f"{trigger['error']}{interface_text.text('server:outcome.semicolon')}{note['error']}"
+    return results, len(pending)
+
+
+def _stock_due(contract) -> bool:
+    """定时这一轮该不该派存量后继：本进程里还没派过，或上次派过已经满 `STOCK_INTERVAL`。"""
+    last = getattr(contract, "feed_stock_planned_at", None)
+    return last is None or time.monotonic() - last >= STOCK_INTERVAL.total_seconds()
+
+
 def w_feed_check(contract, body) -> dict:
-    """拉一轮订阅。不带参数只拉到期的源，`all` 拉全部启用的源。"""
+    """拉一轮订阅。不带参数只拉到期的源，`all` 拉全部启用的源。
+
+    定时那一跳没有到期的源就什么也不起：每半小时一跳（`feeds.TICK_MINUTES`），任务中心
+    不该每半小时多一行空跑。定时那一跳也顺带给「想要」查资源：有到期的才起一轮，与订阅源到没到期无关。
+    """
+    if body.get("automatic") and not body.get("background"):
+        # 续跑的那一次带 `background`，跑在订阅源任务的恢复上下文里，不顺带起别的任务。
+        web_wants.start_search(contract)
+    if body.get("automatic") and "sources" not in body and not body.get("all"):
+        with contract.database.read_connection() as connection:
+            if not feeds.due_sources(connection):
+                return {"ok": True, "idle": True, "checked": 0, "total": 0, "results": []}
     finished = threading.Event()
     request_id = uuid.uuid4().hex
 
@@ -232,8 +422,9 @@ def w_feed_check(contract, body) -> dict:
             result = _execute_check(contract, body, job_id)
             contract.feed_job.update(job_id, **result, status="complete",
                                      current=None, completed_at=time.time())
-            # 「想要」里取不到资料或封面的，跟着每一轮拉取再试（隔 `web_wants.RETRY_AFTER`）。
-            web_wants.start_scrape(contract, trigger="scheduled" if body.get("automatic") else "manual")
+            # 「想要」里取不到资料或封面的，跟着派存量的那几轮再试（隔 `web_wants.RETRY_AFTER`）。
+            if result["stock"]:
+                web_wants.start_scrape(contract, trigger="scheduled" if body.get("automatic") else "manual")
         finally:
             finished.set()
 
@@ -247,7 +438,8 @@ def w_feed_check(contract, body) -> dict:
         return started
     if started["request_id"] != request_id:
         return {"ok": False, "busy": True, "checked": 0, "results": []}
-    finished.wait()
+    # 到期还没跑完（多半在任务中心被暂停了）就先回现状，`status` 仍是 running；见 `CHECK_WAIT_SECONDS`。
+    finished.wait(CHECK_WAIT_SECONDS)
     return contract.feed_job.snapshot() or started
 
 
@@ -255,11 +447,38 @@ def q_feed_check(contract, args) -> dict:
     return contract.feed_job.snapshot() or {"status": "idle"}
 
 
+def q_feed_schedule(contract, _args) -> dict:
+    """订阅源定时拉取的档位与上次运行状态，形状与 `/api/follow/schedule` 相同。"""
+    scheduler = contract.feed_scheduler
+    if scheduler is None:
+        return {"ok": True, "available": False, "enabled": False,
+                "interval_minutes": feeds.DEFAULT_INTERVAL_MINUTES, "running": False, "next_run_at": None}
+    return scheduler.status()
+
+
+def w_feed_schedule(contract, body) -> dict:
+    """订阅源定时拉取的开关与每个源的间隔，校验与关注那一份同一套（15 分钟到一周）。"""
+    scheduler = contract.feed_scheduler
+    if scheduler is None:
+        raise UserValueError("api.feeds.scheduleDisabled")
+    return scheduler.update(
+        enabled=body.get("enabled", True),
+        interval_minutes=body.get("interval_minutes", feeds.DEFAULT_INTERVAL_MINUTES),
+    )
+
+
+def w_feed_schedule_run(contract, _body) -> dict:
+    """让订阅源定时拉取立刻跑一轮，结果照常记进调度状态。"""
+    scheduler = contract.feed_scheduler
+    if scheduler is None:
+        raise UserValueError("api.feeds.scheduleDisabled")
+    return scheduler.run_now()
+
+
 def q_feeds(contract, args) -> dict:
     """设置页「订阅源」小节的首屏。"""
-    hidden = web_settings.hidden_compilations(contract.database)
     with contract.database.read_connection() as connection:
-        feeds.register_functions(connection, hidden)
+        register_listed(contract, connection)
         rows = feeds.sources(connection)
         # 表里名字前面那个圆框：有图走 `/entity-image`，判据与取景都取自身份引用那一份。
         for row in rows:
@@ -274,10 +493,10 @@ def q_feeds(contract, args) -> dict:
 
 
 def w_feed_source(contract, body) -> dict:
-    """订阅的移除与开关、人物页的「订阅新作」，以及订阅源页签按名字订。
+    """订阅的移除与开关、人物页的「订阅新作」，以及按搜索结果选页订阅。
 
     这里不收页面送来的地址：地址由服务端按这位的 JavDB 身份现拼，按名字订时页面送的也只是
-    她在站上的演员 id（ADR-0047、ADR-0083）。
+    她在站上的演员 ID（ADR-0047、ADR-0083、ADR-0175）。
     """
     action = str(body.get("action") or "")
     if action == "remove":
@@ -298,21 +517,28 @@ def w_feed_source(contract, body) -> dict:
         return _follow_entity(contract, body)
     if action == "follow-name":
         return _follow_by_name(contract, body)
+    if action == "follow-pages":
+        return _follow_by_name(contract, body, selected_only=True)
     raise ValueError(f"unknown feed source action: {action}")
 
 
-def _subscribe(connection, entity_id: int, canonical_name: str) -> list[int]:
-    """这位的每个 JavDB 演员页各订一条，返回源 id。地址按账本里她的编号现拼。"""
-    refs = [dict(ref) for ref in connection.execute(
-        "SELECT provider,external_kind,external_id FROM entity_external_ref"
-        " WHERE entity_id=?", (int(entity_id),))]
-    pages = entry_links.javdb_actor_pages(canonical_name, refs)
+def subscribe_performer(connection, entity_id: int, canonical_name: str) -> list[int]:
+    """这位的每个 JavDB 演员页与 DMM 片单各订一条，返回源 id。地址按账本里她的编号现拼。"""
+    pages = _performer_feed_pages(connection, entity_id, canonical_name)
     if not pages:
-        raise ValueError("这位在 JavDB 上没有演员页编号")
+        raise UserValueError("api.feeds.noSourceIds")
+    feeds.set_manual_pages(connection, entity_id, False)
     return feeds.follow_entity(connection, entity_id, pages)
 
 
-def _fetch_now(contract, ids: list[int]) -> None:
+def _performer_feed_pages(connection, entity_id: int, name: str) -> list[str]:
+    refs = [dict(ref) for ref in connection.execute(
+        "SELECT provider,external_kind,external_id,metadata_json FROM entity_external_ref"
+        " WHERE entity_id=?", (int(entity_id),))]
+    return [*entry_links.javdb_actor_pages(name, refs), *feeds.dmm_actress_pages(connection, entity_id)]
+
+
+def fetch_new_sources(contract, ids: list[int]) -> None:
     """新订的当场在后台拉：订的人要的是马上看到她有哪些新作，不是等下一轮到期扫描。
 
     已有一轮在跑时就交给那一轮之后的到期扫描——新源 `next_fetch_at` 为空，下一轮一定带上它。
@@ -336,13 +562,13 @@ def _follow_entity(contract, body) -> dict:
             "SELECT canonical_name FROM entity WHERE id=? AND kind='performer'",
             (entity_id,)).fetchone()
         if row is None:
-            raise ValueError("找不到这位女优")
+            raise UserValueError("api.feeds.performerMissing")
         if not enabled:
             feeds.unfollow_entity(connection, entity_id)
             ids: list[int] = []
         else:
-            ids = _subscribe(connection, entity_id, row["canonical_name"])
-    _fetch_now(contract, ids)
+            ids = subscribe_performer(connection, entity_id, row["canonical_name"])
+    fetch_new_sources(contract, ids)
     return {"ok": True, "entity_id": entity_id, "following": enabled, "sources": ids}
 
 
@@ -355,44 +581,214 @@ ACTOR_ID = re.compile(r"^[A-Za-z0-9]{1,16}$")
 
 #: 搜索页的超时。它比演员页小，体积上限沿用演员页那一档。
 LOOKUP_TIMEOUT = 20.0
+_DMM_SELECTION = URLSafeTimedSerializer(secrets.token_urlsafe(32), salt="peach-dmm-feed-lookup")
+_DMM_SELECTION_AGE = 30 * 60
 
 
 def q_feed_lookup(contract, args) -> dict:
-    """按女优名到 JavDB 搜演员卡，列出候选；只查不写（ADR-0083）。
-
-    每张卡带站内 id、标题一栏的全部写法与记录类型，再对一遍账本：这个 id 已经在谁名下
-    （`held_by`），卡上哪个写法是账本里某位的正名或别名（`matched`）。名字对得上、又只有
-    一个人的那几张先勾上（`suggested`）；同名不止一位时一张都不替用户挑。
-    """
+    """按艺名查 JavDB、DMM 和账本中的订阅页，保留各来源的失败原因。"""
     name = entities.canonicalize_entity_name("performer", str(args.get("q") or ""))
     if not name:
-        raise ValueError("要先给一个女优名")
+        raise UserValueError("api.feeds.nameRequired")
     url = javdb.SEARCH.format(quote(name))
+    with contract.database.read_connection() as connection:
+        found = entities.resolve_entity(connection, "performer", name)
+        known = _known_performer(contract, connection, found) if found else None
+    result = {"ok": True, "q": name, "url": url, "known": known}
+    try:
+        cards = javdb.search_cards(_search_javdb(contract, url))
+    except UserFacingError as error:
+        result.update(unavailable=error.message, unavailable_code=error.code, unavailable_params=dict(error.params))
+        cards = []
+    wanted = alias.match_key(name)
+    mine = [card for card in cards if any(alias.match_key(written) == wanted for written in card["names"])]
+    unique = mine if javdb.one_person(mine) else []
+    terms = [name, japanese_search_spelling(name)]
+    if known is not None:
+        terms.extend(written for source in known["sources"] if source["provider"] == "dmm" for written in source["names"])
+    terms.extend(written for card in unique for written in card["names"])
+    try:
+        dmm_pages = _search_dmm_actresses(contract, terms)
+    except UserFacingError as error:
+        result["dmm_unavailable"] = _failure(error)
+        dmm_pages = {}
+    with contract.database.read_connection() as connection:
+        subscriptions = _subscription_rows(connection, [
+            *(_actor_page(card["id"]) for card in cards),
+            *(feeds.dmm_actress_url(number) for number in dmm_pages)])
+        candidates = [_describe_card(contract, connection, card, subscriptions.get(_actor_page(card["id"])))
+                      for card in cards]
+        avatar = next((card["avatar_url"] for card in unique if card.get("avatar_url")), None)
+        dmm_candidates = [_describe_dmm_page(contract, connection, number, written, subscriptions, avatar)
+                          for number, written in dmm_pages.items()]
+    result.update(candidates=candidates, suggested=[card["id"] for card in unique], dmm_candidates=dmm_candidates)
+    if dmm_pages:
+        result["dmm_selection"] = _DMM_SELECTION.dumps([name, list(dmm_pages)])
+    return result
+
+
+def q_feed_suggest(contract, args) -> dict:
+    """订阅框的在线联想，返回经过名称匹配的公开来源候选。"""
+    term = str(args.get("q") or "").strip()[:120]
+    key = alias.match_key(term)
+    if len(key) < (3 if key.isascii() else 2):
+        return {"items": []}
+    items = {}
+    first_error = None
+    try:
+        cards = javdb.search_cards(_search_javdb(contract, javdb.SEARCH.format(quote(term)), timeout=5))
+        for card in cards:
+            match = next((name for name in card["names"] if key in alias.match_key(name)), "")
+            if match:
+                items.setdefault(alias.match_key(match), {
+                    "name": match, "provider": "JavDB", "avatar_url": card.get("avatar_url"),
+                })
+    except UserFacingError as error:
+        first_error = error
+    if len(items) < 8:
+        try:
+            for name in _search_dmm_actresses(contract, [term, japanese_search_spelling(term)],
+                                              prefix=True, timeout=5).values():
+                items.setdefault(alias.match_key(name), {"name": name, "provider": "DMM"})
+        except UserFacingError as error:
+            if first_error is None:
+                first_error = error
+    if not items and first_error is not None:
+        raise first_error
+    return {"items": list(items.values())[:8]}
+
+
+def _search_dmm_actresses(contract, terms: list[str], *, prefix: bool = False,
+                          timeout: float = LOOKUP_TIMEOUT) -> dict[str, str]:
+    from .sources.base import Session
+    from .sources.dmm import DmmSource
+
+    site = DmmSource()
+    session = Session(_transport(contract), deadline=time.monotonic() + timeout)
+    try:
+        with site.holding(session):
+            return site.search_actresses(terms, session=session, prefix=prefix)
+    except (OSError, TransportError) as error:
+        raise UserValueError("api.feeds.dmmSearchFailed", {"error": str(error)}) from error
+
+
+def _search_javdb(contract, url: str, *, timeout: float = LOOKUP_TIMEOUT) -> str:
+    """取一页 JavDB 演员搜索结果；冷却、限流、断网、登入页都按原因报 ValueError。"""
+    from .sources.javdb import SEARCH_LIMITER
+    SEARCH_LIMITER.wait(url)
     try:
         response = _transport(contract)(HttpRequest("GET", url, {"Accept": "text/html"}),
-                                        LOOKUP_TIMEOUT, FETCH_MAX_BYTES)
+                                        timeout, FETCH_MAX_BYTES)
     except Exception as error:  # noqa: BLE001 - 冷却、限流还是断网，原因原样交给页面
-        raise ValueError(f"JavDB 没有搜成：{error}") from error
+        raise UserValueError("api.feeds.javdbSearchFailed", {"error": str(error)}) from error
     if response.status != 200:
-        raise ValueError(f"JavDB 回了 HTTP {response.status}")
+        raise UserValueError("api.feeds.javdbHttpStatus", {"status": response.status})
     html = response.body.decode("utf-8", "replace")
-    if javdb.LOGIN.search(html):
-        raise ValueError("JavDB 回的是登入页，这一趟搜不了；稍后再试")
-    cards = javdb.search_cards(html)
-    wanted = alias.match_key(name)
-    with contract.database.read_connection() as connection:
-        candidates = [_describe_card(connection, card) for card in cards]
-        # 账本里按这个名字认得出谁：登记时没人持有所勾的卡就挂到她名下（`_follow_by_name`），
-        # 页面提前把这句话说出来，免得点了才知道挂给了谁。
-        known = entities.resolve_entity(connection, "performer", name)
-    mine = [card for card in cards
-            if any(alias.match_key(written) == wanted for written in card["names"])]
-    suggested = [card["id"] for card in mine] if javdb.one_person(mine) else []
-    return {"ok": True, "q": name, "url": url, "candidates": candidates, "suggested": suggested,
-            "known": {"id": int(known["id"]), "name": str(known["canonical_name"])} if known else None}
+    if javdb.login_page(html):
+        raise UserValueError("api.feeds.javdbSearchLogin")
+    return html
 
 
-def _describe_card(connection, card: dict) -> dict:
+def subscribable(connection, row) -> bool:
+    """这位不经搜索就能订：已有 JavDB 演员页或 DMM 女优编号。"""
+    return bool(_performer_feed_pages(connection, int(row["id"]), str(row["canonical_name"])))
+
+
+def _actor_page(actor_id: str) -> str:
+    return f"{javdb.BASE}actors/{actor_id}"
+
+
+def _subscription_rows(connection, pages: list[str]) -> dict:
+    if not pages:
+        return {}
+    marks = ",".join("?" for _ in pages)
+    return {row["url"]: row for row in connection.execute(
+        f"SELECT url,name,enabled,entity_id FROM feed_source WHERE url IN ({marks})", pages)}
+
+
+def _subscription_state(row) -> str:
+    if row is None:
+        return "missing"
+    return "enabled" if row["enabled"] else "paused"
+
+
+def _dmm_page_names(contract, connection, entity_id: int, missing: set[str]) -> dict[str, str]:
+    """用当地保存的刮削证据核对编号与页名。查询时只读本部署的来源快照。"""
+    if not missing:
+        return {}
+    evidence = (contract.follow_sources_root / "library-metadata").resolve()
+    found = {}
+    for ref in connection.execute(
+            "SELECT provider,external_id,CASE WHEN json_valid(metadata_json)"
+            " THEN json_extract(metadata_json,'$.raw_snapshot') END AS snapshot"
+            " FROM entity_external_ref WHERE entity_id=? AND external_kind='performer'"
+            " AND provider IN ('dmm','r18dev') ORDER BY provider", (entity_id,)):
+        provider, number, snapshot = ref
+        if number not in missing or number in found or not isinstance(snapshot, str):
+            continue
+        filename = PureWindowsPath(snapshot).name
+        if not filename.endswith(f"-{provider}.json"):
+            continue
+        try:
+            path = (evidence / filename).resolve()
+            if not path.is_relative_to(evidence):
+                continue
+            with path.open("rb") as handle:
+                raw = handle.read(FETCH_MAX_BYTES + 1)
+            if len(raw) > FETCH_MAX_BYTES:
+                continue
+            payload = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        document = payload.get("result", payload)
+        cast = document.get("actresses") if isinstance(document, dict) else None
+        if not isinstance(cast, list):
+            continue
+        for person in cast:
+            if isinstance(person, dict) and str(person.get("dmm_id")) == number:
+                if (name := person.get("japanese_name")) and isinstance(name, str):
+                    found[number] = name
+                break
+    return found
+
+
+def _known_performer(contract, connection, row) -> dict:
+    """库里认出的这位：能不能直接订、订没订着。"""
+    entity_id = int(row["id"])
+    name = str(row["canonical_name"])
+    pages = _performer_feed_pages(connection, entity_id, name)
+    subscriptions = _subscription_rows(connection, pages)
+    dmm_names = _dmm_page_names(contract, connection, entity_id, {
+        number for url in pages if (number := feeds.dmm_actress_id(url))
+        and not (url in subscriptions and subscriptions[url]["name"])})
+    sources = []
+    for url in pages:
+        subscription = subscriptions.get(url)
+        page_name = subscription["name"] if subscription is not None else ""
+        number = feeds.dmm_actress_id(url)
+        sources.append({"provider": "dmm" if number else "javdb", "url": url,
+                        "id": number or url.rsplit("/", 1)[-1],
+                        "names": javdb.split_names(page_name or dmm_names.get(number, "")),
+                        "subscription": _subscription_state(subscription)})
+    return {"id": entity_id, "name": name, "sources": sources,
+            "portrait": web_catalog.entity_ref(contract, "performer", entity_id, name),
+            "subscribable": bool(sources),
+            "following": feeds.entity_following(connection, entity_id)}
+
+
+def create_followed_performer(connection, name: str) -> int:
+    """为订阅新建一位零作品的女优，来源记 `FOLLOW_SOURCE`。"""
+    stamp = feeds.stamp()
+    return int(connection.execute(
+        "INSERT INTO entity(kind,canonical_name,normalized_name,metadata_json,"
+        "created_at,updated_at) VALUES('performer',?,?,?,?,?)",
+        (name, entities.normalize_entity_name(name),
+         json.dumps({"source": FOLLOW_SOURCE}, ensure_ascii=False), stamp, stamp)).lastrowid)
+
+
+def _describe_card(contract, connection, card: dict, subscription) -> dict:
     held = connection.execute(
         "SELECT e.id,e.canonical_name FROM entity_external_ref r JOIN entity e ON e.id=r.entity_id"
         " WHERE r.provider='javdb' AND r.external_kind='performer' AND r.external_id=?",
@@ -409,13 +805,80 @@ def _describe_card(connection, card: dict) -> dict:
                 " WHERE e.kind='performer' AND a.normalized_alias=? ORDER BY 1", (key, key)):
             if all(int(row[0]) != found["id"] for found in matched):
                 matched.append({"id": int(row[0]), "name": str(row[1])})
+    portrait = web_catalog.entity_ref(contract, "performer", held[0], held[1]) if held else None
     return {"id": card["id"], "names": card["names"], "record": card["record"],
-            "url": f"{javdb.BASE}actors/{card['id']}",
+            "url": _actor_page(card["id"]), "subscription": _subscription_state(subscription),
+            "avatar_url": card.get("avatar_url"), "portrait": portrait,
             "held_by": {"id": int(held[0]), "name": str(held[1])} if held else None,
             "matched": matched}
 
 
-def _follow_by_name(contract, body) -> dict:
+def _dmm_holders(connection, number: str, subscription) -> dict[int, str]:
+    holders = {int(row[0]): str(row[1]) for row in connection.execute(
+        "SELECT e.id,e.canonical_name FROM entity_external_ref r JOIN entity e ON e.id=r.entity_id"
+        " WHERE r.provider IN ('dmm','r18dev') AND r.external_kind='performer' AND r.external_id=?",
+        (number,))}
+    if subscription is not None and subscription["entity_id"] is not None:
+        owner = connection.execute("SELECT id,canonical_name FROM entity WHERE id=?",
+                                   (subscription["entity_id"],)).fetchone()
+        if owner is not None:
+            holders[int(owner[0])] = str(owner[1])
+    return holders
+
+
+def _describe_dmm_page(contract, connection, number: str, name: str, subscriptions, avatar: str | None) -> dict:
+    url = feeds.dmm_actress_url(number)
+    subscription = subscriptions.get(url)
+    holders = _dmm_holders(connection, number, subscription)
+    owner = portrait = None
+    if len(holders) == 1:
+        [(entity_id, canonical)] = holders.items()
+        owner = {"id": entity_id, "name": canonical}
+        portrait = web_catalog.entity_ref(contract, "performer", entity_id, canonical)
+    return {"id": number, "url": url, "names": [name], "held_by": owner, "portrait": portrait,
+            "avatar_url": avatar, "subscription": _subscription_state(subscription)}
+
+
+def _dmm_offered_ids(name: str, token) -> set[str]:
+    if not isinstance(token, str) or len(token) > 8192:
+        return set()
+    try:
+        query, numbers = _DMM_SELECTION.loads(token, max_age=_DMM_SELECTION_AGE)
+    except BadData:
+        return set()
+    return set(numbers) if query == name else set()
+
+
+def _selected_follow_ids(body, selected_only):
+    raw = body.get("ids")
+    if selected_only and (not isinstance(raw, list) or any(
+            not isinstance(value, str) or not ACTOR_ID.fullmatch(value) for value in raw)):
+        raise UserValueError("api.feeds.invalidActorId")
+    ids = list(dict.fromkeys(value for value in (raw if isinstance(raw, list) else [])
+                            if isinstance(value, str) and ACTOR_ID.fullmatch(value)))
+    dmm_ids = body.get("dmm_ids", []) if selected_only else []
+    if not isinstance(dmm_ids, list) or any(
+            not isinstance(number, str) or not re.fullmatch(r"[0-9]{1,10}", number) for number in dmm_ids):
+        raise UserValueError("errors.feeds.dmmActressIdDigits")
+    if not ids and not dmm_ids:
+        raise UserValueError("api.feeds.cardRequired")
+    return ids, dmm_ids
+
+
+def _selected_dmm_holders(connection, name, numbers, offered):
+    known = entities.resolve_entity(connection, "performer", name)
+    linked = set(feeds.dmm_actress_ids(connection, int(known["id"]))) if known is not None else set()
+    urls = {number: feeds.dmm_actress_url(number) for number in numbers}
+    subscriptions = _subscription_rows(connection, list(urls.values()))
+    holders = {}
+    for number, url in urls.items():
+        if number not in linked and number not in offered:
+            raise UserValueError("api.feeds.dmmPagesNotLinked")
+        holders.update(_dmm_holders(connection, number, subscriptions.get(url)))
+    return holders
+
+
+def _follow_by_name(contract, body, *, selected_only: bool = False) -> dict:
     """订阅源页签「添加 JAV 订阅」：勾选的演员卡登记到这位名下，再订上她的演员页（ADR-0083）。
 
     这位是谁按这个顺序定：卡上的 id 已经在账本里谁名下就是谁；都没主时按名字认账本里
@@ -424,12 +887,9 @@ def _follow_by_name(contract, body) -> dict:
     """
     name = entities.canonicalize_entity_name("performer", str(body.get("name") or ""))
     if not name:
-        raise ValueError("女优名不能为空")
-    raw = body.get("ids")
-    ids = [value for value in (raw if isinstance(raw, list) else [])
-           if isinstance(value, str) and ACTOR_ID.match(value)]
-    if not ids:
-        raise ValueError("要先勾选至少一张演员卡")
+        raise UserValueError("api.feeds.nameEmpty")
+    ids, dmm_ids = _selected_follow_ids(body, selected_only)
+    offered = _dmm_offered_ids(name, body.get("dmm_selection")) if dmm_ids else set()
     with contract.database.write_transaction() as connection:
         holders: dict[int, str] = {}
         for actor_id in ids:
@@ -439,8 +899,10 @@ def _follow_by_name(contract, body) -> dict:
                 " AND r.external_kind='performer' AND r.external_id=?", (actor_id,)).fetchone()
             if held is not None:
                 holders[int(held[0])] = str(held[1])
+        if dmm_ids:
+            holders.update(_selected_dmm_holders(connection, name, dmm_ids, offered))
         if len(holders) > 1:
-            raise ValueError("这几张卡分属数据库里不同的人：" + "、".join(holders.values()))
+            raise UserValueError("api.feeds.cardsSpanPeople", {"names": "、".join(holders.values())})
         created = False
         if holders:
             [(entity_id, canonical)] = holders.items()
@@ -449,19 +911,27 @@ def _follow_by_name(contract, body) -> dict:
             if found is not None:
                 entity_id, canonical = int(found["id"]), str(found["canonical_name"])
             else:
-                stamp = feeds.stamp()
-                entity_id = int(connection.execute(
-                    "INSERT INTO entity(kind,canonical_name,normalized_name,metadata_json,"
-                    "created_at,updated_at) VALUES('performer',?,?,?,?,?)",
-                    (name, entities.normalize_entity_name(name),
-                     json.dumps({"source": FOLLOW_SOURCE}, ensure_ascii=False), stamp, stamp),
-                ).lastrowid)
+                entity_id = create_followed_performer(connection, name)
                 canonical, created = name, True
+        if selected_only:
+            pages = [_actor_page(actor_id) for actor_id in ids] + [
+                feeds.dmm_actress_url(number) for number in dict.fromkeys(dmm_ids)]
+            for subscription in _subscription_rows(connection, pages).values():
+                if subscription["entity_id"] not in (None, entity_id):
+                    raise UserValueError("api.feeds.pageLinkedElsewhere")
         for actor_id in ids:
             performer_profile_followup.bind(connection, entity_id, "javdb", actor_id,
                                             {"source": FOLLOW_SOURCE})
-        sources = _subscribe(connection, entity_id, canonical)
-    _fetch_now(contract, sources)
+        if selected_only:
+            linked = set(feeds.dmm_actress_ids(connection, entity_id)) if dmm_ids else set()
+            for number in dict.fromkeys(dmm_ids):
+                if number not in linked:
+                    performer_profile_followup.bind(connection, entity_id, "dmm", number, {"source": FOLLOW_SOURCE})
+            feeds.set_manual_pages(connection, entity_id, True)
+            sources = feeds.follow_entity(connection, entity_id, pages)
+        else:
+            sources = subscribe_performer(connection, entity_id, canonical)
+    fetch_new_sources(contract, sources)
     return {"ok": True, "entity_id": entity_id, "entity_name": canonical, "created": created,
             "sources": sources}
 
@@ -470,8 +940,9 @@ def _follow_by_name(contract, body) -> dict:
 DISCOVERY_LIMIT = 24
 
 #: 哪些壳算「新作」。已经入库的不算——那条新作的使命已经完成了；设置里收起的那几类
-#: 合集不算（`feeds.compilation_kind`）。两条都是读的时候现算。
-#: 用到它的连接要先按设置 `feeds.register_functions`。
+#: 合集不算（`feeds.compilation_kind`）；还没发售、官方只回占位图的不算
+#: （`feed_followup.awaiting_official_cover`）。三条都是读的时候现算。
+#: 用到它的连接要先 `register_listed`。
 #: 已入库那一条写成不相关子查询：库里的番号键只算一遍、建成临时索引，每条壳再去查它。
 #: 相关子查询的写法要给每条壳把整张 `asset` 的番号重算一遍（60 条壳 × 2881 部是 486ms），
 #: 资料页的形状名单和新作列表都等在它上面。判空与 `=` 一致：键算不出来的壳照常列出。
@@ -479,9 +950,46 @@ DISCOVERY_LIMIT = 24
 LISTED = (
     "(normalise_code_key(d.code) IS NULL OR normalise_code_key(d.code) NOT IN"
     " (SELECT key FROM (SELECT normalise_code_key(a.code) AS key FROM asset a"
-    " WHERE a.code IS NOT NULL AND COALESCE(a.disposal,'')<>'vanished') WHERE key IS NOT NULL))",
+    " WHERE a.medium='video' AND a.code IS NOT NULL AND COALESCE(a.disposal,'')<>'vanished') WHERE key IS NOT NULL))",
     "NOT is_feed_hidden(d.title,d.performers,d.studio)",
+    "NOT is_cover_pending(d.code,d.release_date)",
 )
+
+
+def register_listed(contract, connection, *, filter_tags=False) -> tuple[str, ...]:
+    """挂上 `LISTED` 用到的两个函数：合集收起按设置，「官方还没出图」按本机封面与取图记录。"""
+    feeds.register_functions(connection, web_settings.hidden_compilations(contract.database))
+    connection.create_function("is_cover_pending", 2, lambda code, release_date:
+        feed_followup.awaiting_official_cover(contract, code, release_date))
+    if filter_tags and _register_release_tag_filter(contract, connection):
+        return (*LISTED, "NOT is_release_tag_blocked(d.code,d.title)")
+    return LISTED
+
+
+def _register_release_tag_filter(contract, connection) -> bool:
+    from functools import lru_cache
+    from .genre_decisions import load_genre_decisions
+    from .genre_taxonomy import resolve_genre
+    from .online_tag_management import OnlineTagPolicy, tag_key
+
+    names = OnlineTagPolicy(connection).blocked_names('jav_releases')
+    if not names:
+        return False
+
+    from .web_jav_detail import source_tags
+    from .web_jav_discovery import _cached_movie
+    decisions = load_genre_decisions(connection)
+    blocked = {tag_key(resolve_genre(name, decisions) or name) for name in names}
+
+    @lru_cache(maxsize=None)
+    def is_blocked(code, title):
+        movie = _cached_movie(code, contract, remember=False) if code else {}
+        if not movie.get('tags'):
+            return 'vr' in blocked and feeds.has_vr_release_prefix(title)
+        return any(tag_key(tag['name']) in blocked for tag in source_tags(movie, decisions)[1])
+
+    connection.create_function("is_release_tag_blocked", 2, is_blocked)
+    return True
 
 
 def _discovery_performers(connection, contract, rows) -> dict[int, list[dict]]:
@@ -520,6 +1028,12 @@ def _discovery_performers(connection, contract, rows) -> dict[int, list[dict]]:
     return performers
 
 
+def cover_state_fields(states: dict, code: str) -> dict:
+    """新作卡封面格的字段：`cover_state`（`fetching`／`queued`／`missing`，有封面时为 None）与原因
+    （`feed_followup.cover_state_fields`）。首页这一行和 JAV 页「新作」「发现」两个分区共用同一份口径。"""
+    return feed_followup.cover_state_fields(states, code)
+
+
 def q_feed_discoveries(contract, args) -> dict:
     """未入库的新作。`entity` 限定到某个人，`state` 切换忽略视图。
 
@@ -531,7 +1045,7 @@ def q_feed_discoveries(contract, args) -> dict:
         limit = min(int(args.get("limit") or DISCOVERY_LIMIT), 100)
     except (TypeError, ValueError):
         limit = DISCOVERY_LIMIT
-    where = list(LISTED)
+    where = []
     params: list[object] = []
     if state == "ignored":
         where.append("d.ignored_at IS NOT NULL")
@@ -542,13 +1056,12 @@ def q_feed_discoveries(contract, args) -> dict:
                      " WHERE de.discovery_id=d.id AND de.entity_id=?)")
         with contract.database.read_connection() as connection:
             params.append(entities.resolve_entity_id(connection, int(entity_id)) or int(entity_id))
-    hidden = web_settings.hidden_compilations(contract.database)
     with contract.database.read_connection() as connection:
-        feeds.register_functions(connection, hidden)
+        listed = register_listed(contract, connection, filter_tags=True)
         rows = [dict(row) for row in connection.execute(
             "SELECT d.*, s.name AS source_name, s.kind AS source_kind"
             " FROM feed_discovery d LEFT JOIN feed_source s ON s.id=d.source_id"
-            f" WHERE {' AND '.join(where)}"
+            f" WHERE {' AND '.join((*listed, *where))}"
             " ORDER BY COALESCE(d.release_date,d.discovered_at) DESC, d.id DESC"
             " LIMIT ?", (*params, limit + 1)).fetchall()]
         studios = {name: _studio_name(connection, name)
@@ -556,16 +1069,14 @@ def q_feed_discoveries(contract, args) -> dict:
         wanted = wants.wanted_keys(connection, (normalise_code_key(row["code"]) for row in rows[:limit]))
         performers = _discovery_performers(connection, contract, rows[:limit])
     more = len(rows) > limit
-    # 最近一轮取新作资料里封面断在连接上的部数。只看最近这一轮：换了线路之后下一轮取到，
-    # 提示就该跟着消失，而不是让一次旧故障一直挂在页面上。
-    last = contract.task_runs.query(status="succeeded", task_key=feed_followup.TASK_KEY, limit=1)
-    cover_network = int(last[0].result_summary.get("cover_network") or 0) if last else 0
-    fetching = set()
-    for run in contract.task_runs.query(status="active", task_key=feed_followup.TASK_KEY, limit=500):
-        try:
-            fetching.update(normalise_code_key(code) for code in feed_followup.parse_key(run.followup_key))
-        except ValueError:
-            continue
+    # 最近一轮新作资料采集或新作封面采集里封面断在连接上的部数。只看最近这一轮：换了线路之后
+    # 下一轮取到，提示就该跟着消失，而不是让一次旧故障一直挂在页面上。
+    last = [run for task_key in (feed_followup.TASK_KEY, feed_followup.COVER_TASK_KEY)
+            for run in contract.task_runs.query(status="succeeded", task_key=task_key, limit=1)]
+    latest = max(last, key=lambda run: run.finished_at or "", default=None)
+    cover_network = int(latest.result_summary.get("cover_network") or 0) if latest else 0
+    # 还没有封面的那几部，封面格说清在等什么、为什么没有（`cover_states`）。
+    states = feed_followup.cover_states(contract, rows[:limit])
     return {"ok": True, "more": more, "cover_network": cover_network, "items": [{
         "id": int(row["id"]),
         "code": row["code"],
@@ -574,7 +1085,7 @@ def q_feed_discoveries(contract, args) -> dict:
         "cover_url": row["cover_url"],
         # 本机封面与它的两份边车，形状和资产卡的同名字段一致，页面按同一套取景。
         "has_cover": contract.has_cover(row["code"]),
-        "cover_fetching": normalise_code_key(row["code"]) in fetching,
+        **cover_state_fields(states, row["code"]),
         "cover_frame": contract.cover_frame(row["code"]),
         "cover_version": contract.cover_version(row["code"]),
         "poster_box": contract.poster_box(row["code"]),
@@ -591,20 +1102,20 @@ def q_feed_discoveries(contract, args) -> dict:
 
 
 def home_has_feed(contract, connection) -> bool:
-    """首页新作行是否有内容，与新作列表共用未入库、未忽略和合集筛选条件。"""
-    feeds.register_functions(connection, web_settings.hidden_compilations(contract.database))
+    """首页新作行是否有内容，与新作列表共用 `LISTED` 与未忽略。"""
+    listed = register_listed(contract, connection, filter_tags=True)
     return bool(connection.execute(
         "SELECT EXISTS(SELECT 1 FROM feed_discovery d"
-        f" WHERE d.ignored_at IS NULL AND {' AND '.join(LISTED)})").fetchone()[0])
+        f" WHERE d.ignored_at IS NULL AND {' AND '.join(listed)})").fetchone()[0])
 
 
 def feed_row_entity_ids(contract, connection) -> set[int]:
     """资料页上会出现新作那一行的实体：判据和按人取新作的那一份同一套（`LISTED`、未忽略）。"""
-    feeds.register_functions(connection, web_settings.hidden_compilations(contract.database))
+    listed = register_listed(contract, connection, filter_tags=True)
     return {int(row[0]) for row in connection.execute(
         "SELECT DISTINCT de.entity_id FROM feed_discovery_entity de"
         " JOIN feed_discovery d ON d.id=de.discovery_id"
-        f" WHERE d.ignored_at IS NULL AND {' AND '.join(LISTED)}")}
+        f" WHERE d.ignored_at IS NULL AND {' AND '.join(listed)}")}
 
 
 def _studio_name(connection, name: str) -> str:
@@ -625,9 +1136,7 @@ ACTIONS = {"read": ("read_at", True), "unread": ("read_at", False),
 WANT_ACTIONS = ("want", "unwant")
 
 
-def _want(connection, action: str, ids: list[int]) -> int:
-    if action == "want":
-        return sum(int(wants.add_feed(connection, value)["created"]) for value in ids)
+def _unwant(connection, ids: list[int]) -> int:
     marks = ",".join("?" for _ in ids)
     codes = [row[0] for row in connection.execute(
         f"SELECT code FROM feed_discovery WHERE id IN ({marks})", ids)]
@@ -646,19 +1155,36 @@ def w_feed_discovery(contract, body) -> dict:
         raise ValueError("ids must be a nonempty list of feed discovery ids")
     if action in WANT_ACTIONS:
         with contract.database.write_transaction() as connection:
-            affected = _want(connection, action, ids)
+            if action == "want":
+                if body.get("only_new") is True:
+                    marks = ",".join("?" for _ in ids)
+                    ids = [row[0] for row in connection.execute(
+                        f"SELECT d.id FROM feed_discovery d WHERE d.id IN ({marks}) AND d.ignored_at IS NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM want_item w WHERE w.code_key=normalise_code_key(d.code))", ids)]
+                changed = [item for item in ids if wants.add_feed(connection, item)["created"]]
+                affected = len(changed)
+            else:
+                affected = _unwant(connection, ids)
         contract.cache_bust()
         if action == "want":
             web_wants.start_scrape(contract)
-        return {"ok": True, "action": action, "affected": affected}
+        return {"ok": True, "action": action, "affected": affected,
+                **({"changed_ids": changed} if action == "want" else {})}
     column, setting = ACTIONS[action]
     value = feeds.stamp() if setting else None
     marks = ",".join("?" for _ in ids)
     with contract.database.write_transaction() as connection:
-        cursor = connection.execute(
-            f"UPDATE feed_discovery SET {column}=? WHERE id IN ({marks})",
-            (value, *ids))
+        if action == "read":
+            changed = [row[0] for row in connection.execute(
+                f"UPDATE feed_discovery SET read_at=? WHERE id IN ({marks}) AND read_at IS NULL RETURNING id",
+                (value, *ids))]
+            affected = len(changed)
+        else:
+            affected = connection.execute(
+                f"UPDATE feed_discovery SET {column}=? WHERE id IN ({marks})",
+                (value, *ids)).rowcount
         if action == "ignore":
-            _want(connection, "unwant", ids)
+            _unwant(connection, ids)
     contract.cache_bust()
-    return {"ok": True, "action": action, "affected": int(cursor.rowcount or 0)}
+    return {"ok": True, "action": action, "affected": affected,
+            **({"changed_ids": changed} if action == "read" else {})}

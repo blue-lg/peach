@@ -13,5 +13,17 @@
 !web/**
 !resources/
 !resources/**
+!tools/amane-bridge/bridge.py
+!tools/amane-bridge/pyproject.toml
+!tools/amane-bridge/uv.lock
+!scripts/write_reporting_config.py
+!scripts/locales/
+!scripts/locales/**
+!scripts/build_amane_runtime.py
+!scripts/amane_bridge.spec
+!scripts/build_untrunc_linux.sh
+!scripts/fetch_untrunc_sources.py
+!scripts/fetch_ffmpeg_sources.py
+!scripts/untrunc-sources.json
 **/__pycache__/
 **/*.pyc

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { playbackKey, playbackPosition, stopPlaybackPosition, trackPlaybackPosition } from '../src/player/progress';
+import { playbackKey, playbackPosition, resolvePlaybackPosition, stopPlaybackPosition, trackPlaybackPosition } from '../src/player/progress';
 import { disposePlayer } from '../src/player/dispose';
 import { stopTelemetry, wireFollowTelemetry } from '../src/player/telemetry';
 import type { VjsPlayer } from '../src/player/types';
@@ -8,6 +8,7 @@ import { mountDetailPlayer } from '../src/player/detail-player';
 import { configurePlayer } from '../src/player/host';
 import { setDetailPlayer } from '../src/player/registry';
 import * as videojsLoader from '../src/player/videojs';
+import { toast } from 'sonner';
 
 const item = { id: 12, duration: 300, leave_ratio: .4 };
 const key = playbackKey('item', item);
@@ -17,6 +18,40 @@ beforeEach(() => { localStorage.clear(); video = document.createElement('video')
 afterEach(() => { stopPlaybackPosition(video); stopTelemetry(video); vi.useRealTimers(); vi.unstubAllGlobals() });
 
 describe('视频续播位置', () => {
+  it('实例写入失败时显示续播同步提示，重试只发送浏览器中最新的待确认位置', async () => {
+    const errorToast = vi.spyOn(toast, 'error').mockReturnValue('resume-sync:item:987');
+    const resumeKey = 'item:987';
+    let recovered = false;
+    const fetcher = vi.fn(async (_path: string, init?: RequestInit) => {
+      if (!recovered) return Response.json({ detail: '实例不可写' }, { status: 503 });
+      return Response.json(JSON.parse(String(init?.body)));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    trackPlaybackPosition(resumeKey, video);
+    video.dispatchEvent(new Event('loadedmetadata'));
+    video.dispatchEvent(new Event('play'));
+    video.currentTime = 32;
+    video.dispatchEvent(new Event('pause'));
+    await vi.waitFor(() => expect(errorToast).toHaveBeenCalledWith(expect.stringContaining('续播位置尚未同步'),
+      expect.objectContaining({ id: `resume-sync:${resumeKey}` })));
+    expect(playbackPosition(resumeKey, item)).toBe(32);
+    const attempt = errorToast.mock.calls.at(-1)![1];
+    recovered = true;
+    const action = attempt?.action;
+    if (!action || typeof action !== 'object' || !('onClick' in action)) throw new Error('缺少重试操作');
+    action.onClick({ preventDefault() {}, currentTarget: document.createElement('button') } as React.MouseEvent<HTMLButtonElement>);
+    errorToast.mockRestore();
+    await vi.waitFor(() => expect(localStorage.getItem(`peach.playback-position.v1:${resumeKey}`)).toBeNull());
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body)).position.seconds).toBe(32);
+  });
+
+  it('读取实例位置后清除浏览器的旧记录', async () => {
+    localStorage.setItem(`peach.playback-position.v1:${key}`, '32');
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ position: { seconds: 91, updated_at: 12000 } })));
+    expect(await resolvePlaybackPosition(key, item)).toBe(91);
+    expect(localStorage.getItem(`peach.playback-position.v1:${key}`)).toBeNull();
+  });
+
   it('关注片段的实际时长独立于帖子时长，恢复到该片段的保存位置', async () => {
     configurePlayer({ settings: () => ({ ambientMode: false, theaterMode: false, seekSeconds: 10,
       miniplayer: true, detailAutoplay: false, javImage: 'cover' }), saveSettings: () => {}, toast: () => {},
@@ -48,6 +83,7 @@ describe('视频续播位置', () => {
   it('暂停、关闭和页面退出保留当前秒数，存储读取独立于条目的旧比例', () => {
     trackPlaybackPosition(key, video);
     video.dispatchEvent(new Event('loadedmetadata'));
+    video.dispatchEvent(new Event('play'));
     video.currentTime = 53.25;
     video.dispatchEvent(new Event('seeked'));
     expect(playbackPosition(key, item)).toBe(53.25);
@@ -62,9 +98,20 @@ describe('视频续播位置', () => {
     expect(playbackPosition(key, item)).toBe(8);
   });
 
+  it('离片尾不到设定比例的位置算看完，从头播；比例为 0 或时长未知时照原位置接', () => {
+    localStorage.setItem(`peach.playback-position.v1:${key}`, '290');
+    expect(playbackPosition(key, item, 5)).toBe(0);
+    expect(playbackPosition(key, item, 0)).toBe(290);
+    expect(playbackPosition(key, item, 2)).toBe(290);
+    expect(playbackPosition(key, { id: 12 }, 5)).toBe(290);
+    localStorage.clear();
+    expect(playbackPosition(key, { id: 12, duration: 300, leave_ratio: .97 }, 5)).toBe(0);
+  });
+
   it('未加载元数据与换源时的零位置不会覆盖已保存秒数', () => {
     trackPlaybackPosition(key, video);
     video.dispatchEvent(new Event('loadedmetadata'));
+    video.dispatchEvent(new Event('play'));
     video.currentTime = 91;
     video.dispatchEvent(new Event('pause'));
     video.dispatchEvent(new Event('emptied'));
@@ -83,6 +130,7 @@ describe('视频续播位置', () => {
     expect(playbackPosition(key, { ...item, leave_ratio: 1 })).toBe(0);
     trackPlaybackPosition(key, video);
     video.dispatchEvent(new Event('loadedmetadata'));
+    video.dispatchEvent(new Event('play'));
     video.currentTime = 300;
     Object.defineProperty(video, 'ended', { value: true });
     video.dispatchEvent(new Event('ended'));

@@ -3,7 +3,7 @@
  *
  * 写：壳在决定打开详情的那一刻调 `holdOverlayBackground` 记下背景，push 详情地址时用 `overlayState` 带上；
  * 队列地址要等取完数才 push，背景仍是决定那一刻的，不是 push 那一刻的地址。详情之间换条沿用上一条的
- * 背景、不嵌套；只存路径与查询串，不存 DOM、对象或条目 `key`（刷新后对不上任何活条目）。
+ * 背景、不嵌套；只存路径、查询串与锚点，不存 DOM、对象或条目 `key`（刷新后对不上任何活条目）。
  *
  * 读：后退前进落到详情条目上时，路由树的覆盖元素（`react/router/pages/overlay.tsx`）调 `adoptOverlayState`
  * 接上这一条记的背景，壳打开详情的那一处再用 `takeOverlayReturn` 取来处，关掉回到那一页。冷启动（刷新、
@@ -27,9 +27,10 @@ export type OverlayKind = 'item' | 'follow' | 'jav';
 export type OverlayTarget =
   | { kind: 'jav'; code: string }
   | { kind: 'item' | 'follow'; id: number }
-  | { kind: 'queue'; queue: 'mix' | 'parts' | 'editions' | 'playlist'; key: number; item: number };
+  | { kind: 'queue'; queue: 'mix' | 'parts' | 'editions' | 'playlist'; key: number; item: number }
+  | { kind: 'queue'; queue: 'filter'; key: string; item: number };
 
-const QUEUES = ['mix', 'parts', 'editions', 'playlist'] as const;
+const QUEUES = ['mix', 'parts', 'editions', 'playlist', 'filter'] as const;
 
 /** 地址匹配哪一条覆盖路径；本地条目使用数字，库外作品使用有效番号。 */
 export function overlayMatch(pathname: string, search = ''): { path: OverlayPath; target: OverlayTarget } | null {
@@ -52,8 +53,11 @@ export function overlayMatch(pathname: string, search = ''): { path: OverlayPath
       const contexts = QUEUES.filter(queue => params.has(queue));
       if (contexts.length === 1) {
         const queue = contexts[0]!, value = params.get(queue)!;
+        if (queue === 'filter' && /^[0-9a-f]{32}$/.test(value)) {
+          return { path, target: { kind: 'queue', queue, key: value, item: first } };
+        }
         const key = Number(value);
-        if (/^[1-9]\d*$/.test(value) && Number.isSafeInteger(key)) {
+        if (queue !== 'filter' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(key)) {
           return { path, target: { kind: 'queue', queue, key, item: first } };
         }
       }
@@ -69,6 +73,7 @@ export const overlayTarget = (pathname: string, search = ''): OverlayTarget | nu
 export interface BackgroundLocation {
   pathname: string;
   search: string;
+  hash?: string;
 }
 
 /** 详情条目的 `usr`：压在哪一页上，压着的是哪一种详情。 */
@@ -85,7 +90,8 @@ export const isOverlayPath = (pathname: string): boolean => (
 export function backgroundOf(state: unknown): BackgroundLocation | null {
   const background = (state as { backgroundLocation?: Partial<BackgroundLocation> } | null)?.backgroundLocation;
   if (typeof background?.pathname !== 'string') return null;
-  return { pathname: background.pathname, search: typeof background.search === 'string' ? background.search : '' };
+  return { pathname: background.pathname, search: typeof background.search === 'string' ? background.search : '',
+    ...(typeof background.hash === 'string' && background.hash ? { hash: background.hash } : {}) };
 }
 
 let held: BackgroundLocation | null = null;
@@ -96,8 +102,8 @@ let pendingReturn: string | null = null;
 /** 决定打开详情的那一刻：当前在页面上就记下这一页；已经在详情地址上（同队列换条、关注组内换条、
  * 从详情点开另一条）沿用已记的背景，没有就不记，不把详情地址当背景。 */
 export function holdOverlayBackground(): void {
-  const { pathname, search } = window.location;
-  if (!isOverlayPath(pathname)) held = { pathname, search };
+  const { pathname, search, hash } = window.location;
+  if (!isOverlayPath(pathname)) held = { pathname, search, ...(hash ? { hash } : {}) };
 }
 
 /** 真正离开详情时清掉：关掉详情、删掉当前条目、后退前进与启动。 */
@@ -112,10 +118,10 @@ export function adoptOverlayState(state: unknown): void {
   const background = backgroundOf(state);
   if (!background) return;
   held = background;
-  pendingReturn = background.pathname + background.search;
+  pendingReturn = background.pathname + background.search + (background.hash || '');
 }
 
-/** 打开详情时取后退前进接上的来处（路径加查询串），取一次就清；没有就是 null，壳用自己的缺省。 */
+/** 打开详情时取后退前进接上的来处（路径、查询串与锚点），取一次就清；没有就是 null，壳用自己的缺省。 */
 export function takeOverlayReturn(): string | null {
   const path = pendingReturn;
   pendingReturn = null;

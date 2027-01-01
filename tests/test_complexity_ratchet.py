@@ -36,30 +36,25 @@ LIMIT = 30
 
 #: 键是 `<仓库相对路径>:<限定名>`，值是当前的分支数，只能往下改。
 BASELINE: dict[str, int] = {
-    "src/peach/web_batch.py:_scored_junk": 62,
+    "src/peach/junk.py:_scored_candidates": 42,
     "scripts/localize_performer_names.py:collect": 63,
     "src/peach/web_resource_sync.py:_resource_orphan_plan": 50,
-    "src/peach/web_review.py:_review_rows": 43,
+    "src/peach/web_review.py:_review_rows": 38,
     "src/peach/fanbox.py:normalize_fanbox_post": 59,
-    "src/peach/web_follow.py:q_follow": 35,
     "scripts/merge_duplicate_identities.py:collect": 50,
     "src/peach/web_review.py:_attach_review_asset_context": 46,
-    "src/peach/web_review.py:w_review_decision": 44,
+    "src/peach/web_review.py:w_review_decision": 41,
     "scripts/harvest_social_avatars.py:run": 45,
     "scripts/fetch_studio_avatar_candidates.py:main": 44,
-    "src/peach/web_catalog.py:q_item": 44,
-    "src/peach/web_follow.py:q_follow_authors": 40,
-    "scripts/sheets.py:run": 40,
-    "src/peach/taste_history.py:_taste_analysis": 40,
-    "src/peach/web_catalog.py:catalog_filter": 40,
+    "src/peach/web_catalog.py:q_item": 38,
+    "src/peach/web_follow.py:_follow_author_rows": 30,
+    "src/peach/taste_history.py:_taste_analysis": 34,
     "scripts/audit_domain_codes.py:collect": 39,
-    "src/peach/web_catalog.py:q_items": 37,
-    "scripts/harvest_social_avatars.py:harvest_entity": 37,
-    "scripts/probe.py:run": 36,
+    "scripts/harvest_social_avatars.py:harvest_entity": 36,
     "scripts/merge_duplicate_identities.py:collect_repeated_projections": 34,
     "src/peach/fc2_similarity.py:media_evidence": 34,
     "scripts/clean_names.py:run": 33,
-    "src/peach/studio_icons.py:icon_row": 32,
+    "src/peach/studio_icons.py:icon_row": 31,
     "scripts/find_ads.py:find_candidates": 31,
     "scripts/rehome_unknown_jav.py:build_plan": 31,
     "src/peach/resource_identification.py:ingest_results": 30,
@@ -67,16 +62,20 @@ BASELINE: dict[str, int] = {
 
 #: 判过就该这么长的函数：`(分支数, 为什么拆开更差)`。键与 `BASELINE` 同形、不重叠。
 ACCEPTED: dict[str, tuple[int, str]] = {
-    "src/peach/api.py:create_app": (
-        42, "应用工厂：按启动顺序构造数据库、各项后台服务（含可选分享）与路由并接成一个 app，每个可注入的"
-            "依赖各带一个缺省；挂载探测按配置状态启动。拆开会把同一条构造顺序分散到几处"),
     "src/peach/library_processing.py:process_library": (
-        47, "顺序流水线：本地资料、本地预览、联网采集、写候选、收尾共用一份进度状态"
+        49, "顺序流水线：垃圾检查、媒体属性、本地资料、本地预览、联网采集、写候选、收尾共用一份进度状态"
             "与问题记录；来源扫描、资产查询与外部会话分别归 `_scan_sources`、"
-            "`_collection_rows`、`_RemoteSession`，剩下的是任务编排与逐项目资料处理"),
+            "`_collection_rows`、`_RemoteSession`，剩下的是任务编排、逐项目资料处理与指定范围的存量重新核查；"
+            "「只补封面」走同一条流水线，只在人物收尾与新入库结算两处按阶段跳过，另起一条会复制整套收尾"),
     "src/peach/jav_cover_fetch.py:run": (
-        50, "批处理的主循环：每个番号依次量本机尺寸、择优、比较、落盘、记日志，统计、日志行"
-            "和出错后换新的连接池在整轮里共用，逐段拆开只是把这几样来回传"),
+        49, "批处理的主循环：逐片校验磁盘、建立有界来源会话、调用封面比较、登记成功或失败。"
+            "任务进度、日志行与停止状态贯穿整批，单片失败后继续并保留已取得记录"),
+    "scripts/probe.py:run": (
+        41, "媒体批处理：选择允许读取的资产、检查垃圾、并行探测、串行提交与重判共用日志、"
+            "停止标志和磁盘闸门；提交后的资产列表必须跨缓冲批次保留，拆散会割裂中止时的收尾"),
+    "scripts/sheets.py:run": (
+        43, "媒体批处理：按来源选择资产并检查垃圾、并行抽帧、串行登记共用日志、计数和停止标志；"
+            "已有产物复用与磁盘闸门属于同一工作循环，拆开会把退出与失败统计分散到多处"),
 }
 
 #: 一句理由至少要说清「是哪种形状、拆开差在哪」，短于这个长度的多半只是占位。

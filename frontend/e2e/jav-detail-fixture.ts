@@ -16,8 +16,8 @@ export async function mockJavDetail(page: Page) {
     preview_video_url: `/stream?id=${process.env.PEACH_E2E_ITEM}` } }));
   await page.route(/\/logo\?/, route => route.fulfill({ contentType: 'image/svg+xml', body:
     '<svg xmlns="http://www.w3.org/2000/svg" width="46" height="46"><rect width="46" height="46" fill="#ccc"/></svg>' }));
-  await page.route(/\/api\/jav\/image\?/, route => route.fulfill({ json: { ok: true,
-    image: 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#777"/></svg>') } }));
+  await page.route(/\/jav-image\?/, route => route.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#777"/></svg>' }));
   await page.route(/\/api\/jav\/reviews\?/, route => {
     const pageNumber = Number(new URL(route.request().url()).searchParams.get('page'));
     const count = pageNumber === 1 ? 10 : 2;
@@ -29,7 +29,7 @@ export async function mockJavDetail(page: Page) {
     checked_at: '2026-10-12T00:00:00Z', items: Array.from({ length: 6 }, (_, index) => ({
       id: `example:${index}`, protocol: 'magnet', info_hash: String(index).repeat(40),
       uri: `magnet:?xt=urn:btih:${String(index).repeat(40)}`, name: `EXM-001 示例资源 ${index + 1}` + (index === 0 ? ' · MIDA-361-UC.高清资源.very-long-filename.torrent' : ''),
-      size: '3 GB', files: '2', date: '2026-10-12', attributes: ['高清'], source: 'JavDB',
+      size: '3 GB', files: '2', date: '2026-10-12', attributes: ['high-definition'], source: 'JavDB',
       source_url: 'https://javdb.com/v/example', origins: ['JavDB'],
     })) } }));
   await page.route(/\/api\/downloads\?/, route => route.fulfill({ json: { available: false, providers: [], tasks: [] } }));

@@ -15,14 +15,18 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import stat
 import tempfile
+from threading import Lock
 import time
 from pathlib import Path
 
 from .frame_capture import capture_with_retry, tile_frames
 from .fsutil import atomic_path
+from .coded_text import Said
 from .jobs import DiskSpaceDenied
-from .media import resolve_case_insensitive
+from .media_io import file_stat, resolve_case_insensitive
+from .migrations import readonly_uri
 
 #: 两档密度，值就是秒数。名字进接口也进设置页，改这里就是改契约。
 INTERVALS = {"precise": 10, "coarse": 30}
@@ -102,20 +106,34 @@ def is_current(root: Path, asset_id: int, interval: int) -> bool:
     页面上则是一片取不到的图。
     """
     meta = read_meta(root, asset_id)
-    if not meta or int(meta.get("interval") or 0) != int(interval):
+    if not meta or meta.get('invalidated_by') or int(meta.get("interval") or 0) != int(interval):
         return False
     return all(sheet_path(root, asset_id, index).is_file()
                for index in range(int(meta.get("sheets") or 0)))
 
 
 def build(ffmpeg: str, source: str, duration: float, root: Path, asset_id: int,
-          interval: int, *, active=lambda: True) -> dict:
+          interval: int, *, active=lambda: True, keep_current: bool = False) -> dict:
     """给一部片子生成整套时间轴图，返回写进 `meta.json` 的那份。
 
     `active` 每帧问一次：一部三小时的片子有上千帧，中途按停就该停在这里，而不是
     等这一部跑完。半路停下不写 meta——没有 meta 就是没做过，下一趟从头来，不会
     留下一份「说有 700 帧、实际只有 300 帧」的索引。
     """
+    with _build_lock:
+        if not active():
+            return {}
+        if keep_current:
+            meta = read_meta(root, asset_id)
+            if meta and meta.get("interval") and is_current(root, asset_id, meta["interval"]):
+                return meta
+        return _build(ffmpeg, source, duration, root, asset_id, interval, active=active)
+
+
+_build_lock = Lock()
+
+
+def _build(ffmpeg, source, duration, root, asset_id, interval, *, active):
     total = frame_count(duration, interval)
     if total < 2:
         return {}
@@ -181,7 +199,7 @@ LOCAL_LOCATIONS = ("local",)
 
 #: 用户按停时写进 `stopped` 的那句话。调用方按它区分「人停的」和「机器停的」：
 #: 前者不是故障，后者要把原因摆到页面上。
-STOPPED_BY_USER = "已按停"
+STOPPED_BY_USER = Said("labels.timelineSheets.stoppedByUser")
 
 
 def pending(db_path: Path | str, interval: int, *, limit: int = 0) -> list[tuple]:
@@ -200,7 +218,7 @@ def pending(db_path: Path | str, interval: int, *, limit: int = 0) -> list[tuple
     if limit:
         sql += " LIMIT ?"
         parameters += (int(limit),)
-    connection = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    connection = sqlite3.connect(readonly_uri(db_path), uri=True)
     try:
         return connection.execute(sql, parameters).fetchall()
     finally:
@@ -242,7 +260,7 @@ def generate_library(db_path: Path | str, root: Path, interval: int, *, ffmpeg: 
             try:
                 guard.check()
             except DiskSpaceDenied as exc:
-                state["stopped"] = str(exc)
+                state["stopped"] = Said(exc.code, exc.params)
                 break
         state["done"] += 1
         if is_current(root, asset_id, interval):
@@ -251,14 +269,38 @@ def generate_library(db_path: Path | str, root: Path, interval: int, *, ffmpeg: 
             report(**state)
             continue
         # 账本路径是 Windows 形态，而挂载层可能是大小写敏感的：这一步同时管翻译和
-        # 大小写救回，和抽帧脚本走的是同一份判据。
-        source = Path(resolve_case_insensitive(path))
-        if not source.is_file():
+        # 大小写救回，和抽帧脚本走的是同一份判据。两步都在带期限的读取子进程里做，
+        # 挂死的盘只让这一部记失败。
+        try:
+            source = Path(resolve_case_insensitive(path))
+            regular = stat.S_ISREG(file_stat(source).st_mode)
+        except OSError:
+            regular = False
+        if not regular:
             state["failed"] += 1
             report(**state)
             continue
-        if build(ffmpeg, str(source), float(duration or 0), root, int(asset_id),
-                 interval, active=active):
+        from .timeline_sources import discover
+        if discover(source, float(duration or 0)) is not None:
+            state['skipped'] += 1
+            save(asset_id)
+            report(**state)
+            continue
+        def frame_active():
+            if not active():
+                return False
+            if guard is not None:
+                guard.check()
+            return True
+        try:
+            made = build(ffmpeg, str(source), float(duration or 0), root, int(asset_id),
+                         interval, active=frame_active)
+        except DiskSpaceDenied as exc:
+            state['done'] -= 1
+            state['stopped'] = Said(exc.code, exc.params)
+            report(**state)
+            break
+        if made:
             state["made"] += 1
             save(asset_id)
         else:

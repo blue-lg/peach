@@ -1,6 +1,6 @@
 # Vercel Geist Fieldset／Scroller／Empty State 证据
 
-> 本文是 Peach 的人工取证笔记，不在 `reference-sources.json` 里登记；同 id 来源的上游 Markdown 原文锁定在 `upstream/vercel-geist-fieldset.md`，`accept` 只覆盖那个文件。
+> 本文是 Peach 的人工取证笔记；上游 Markdown 由 `reference-sources.json` 的 `vercel-geist-fieldset-scroller-empty-state` 登记哈希，`accept` 只更新登记与本机缓存，不改本文。
 
 
 - 取证日期：2026-08-30

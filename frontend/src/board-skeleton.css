@@ -22,8 +22,7 @@
 
 /* 统计页与口味页：口味页的页头、主详情，两页共用的数据面板。 */
 .ui-tastehead{min-height:40px;display:flex;align-items:center;justify-content:space-between;gap:10px 14px;flex-wrap:wrap}
-.ui-tastesummaries{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(140px,1fr);overflow-x:auto;overscroll-behavior-x:contain;border:1px solid var(--line-soft);border-radius:var(--floating-radius);background:var(--ground)}
-.ui-tastestate{min-height:20px;color:var(--meter);font-size:var(--fs-xs);margin:8px 0}.ui-tastesummaries{margin-bottom:16px}
+.ui-tastestate{min-height:20px;color:var(--meter);font-size:var(--fs-xs);margin:8px 0}
 .ui-tastehero{overflow:hidden;border:1px solid var(--line-soft);border-radius:var(--floating-radius);background:var(--ground);min-height:330px;display:grid;grid-template-columns:minmax(260px,36%) minmax(0,1fr);margin-bottom:16px}
 .ui-tastebars{min-width:0;padding:24px;align-self:center}
 .ui-insightpanel{overflow:hidden;border:1px solid var(--line-soft);border-radius:var(--floating-radius);background:var(--ground)}
@@ -34,7 +33,6 @@
 @media(max-width:900px){.ui-tastehero{grid-template-columns:minmax(220px,40%) minmax(0,1fr)}}
 @media(max-width:640px){
   .ui-tastehead{align-items:stretch}
-  .ui-tastesummaries{grid-auto-columns:minmax(168px,82%)}
   .ui-tastehero{min-height:0;grid-template-columns:minmax(0,1fr)}
   .ui-tastebars{padding:18px}
   .ui-insightpanel>header{padding:0 14px}
@@ -43,18 +41,18 @@
 /* Board 的那一层：指标格不描边、面板圆角 16。 */
 .ui-tastehead{gap:16px}
 /* 底色拆成两条 longhand：打包会把 `background:none` 压成 `background:0 0`，背景位置跟着变成 0px。 */
-.ui-tastesummaries{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-flow:row;gap:16px;overflow:visible;border:0;background-color:transparent;background-image:none}
 .ui-insightpanel,.ui-tastehero{border:0;border-radius:16px;background:var(--ground);overflow:clip}
 .ui-insightpanel>header{border:0;padding-top:8px}
-@media(max-width:1000px){.ui-tastesummaries{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}}
 /* 口味页三个面板的标题同一档：Heading 20/26、上 24 左 24 下 12。 */
 .ui-insightpanel>header:not(:has([role="tablist"])){display:block;min-height:0;padding:24px 24px 12px}
 .ui-insightpanel>header h3{margin:0;font:var(--board-heading);color:var(--color-text-primary)}
 /* 关注列表骨架的容器与按键都是 React 那侧的类名，这里只补一件 Tailwind 表达不了的事：
    工具行窄于 740px 时带字的键收成纯图标。React 按工具行自己的宽度量，骨架拿关注列表那张卡
-   做容器，它的内容宽度就是工具行的宽度，按同一条线收。 */
+   做容器，它的内容宽度就是工具行的宽度，按同一条线收。收起后的图标取纯图标那一档（Button `iconOnly`
+   的 20px），不再按行内字号缩放，宽度才与接管后一致。 */
 .ui-follow-skeleton-surface{container:follow-list/inline-size}
-@container follow-list (max-width:739.98px){.ui-follow-skeleton-toolbar [data-compact-label]{display:none}}
+@container follow-list (max-width:739.98px){.ui-follow-skeleton-toolbar [data-compact-label]{display:none}
+  .ui-follow-skeleton-toolbar button:has(>[data-compact-label])>svg{width:1.25rem;height:1.25rem}}
 
 /* 骨架里的几样通用件：一列文字条、口味页的雷达、舞台详情的画面格与活跃图那一格。雷达与画面格同时挂着
    web/css/09-skeleton.css 的 `.skeleton`（`height:18px`），播放列表新建那一行同时挂着 04-manage.css 的

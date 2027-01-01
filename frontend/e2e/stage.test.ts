@@ -10,7 +10,7 @@ import { after, before, describe, it } from 'node:test';
 import type { Browser, Page } from 'playwright-core';
 
 import { DETAIL, openFollowFeed } from './follow-fixture.ts';
-import { layout, launch, VIEWPORTS } from './harness.ts';
+import { layout, launch, stubTimelineSheets, VIEWPORTS } from './harness.ts';
 import { ITEM, openItemPage } from './item-fixture.ts';
 
 const DESKTOP = VIEWPORTS.find((viewport) => !viewport.mobile)!;
@@ -34,6 +34,35 @@ const stageShape = (page: Page) => page.evaluate(() => {
     hosts: document.querySelectorAll('[data-stage-host]').length,
   };
 });
+
+async function checkStageCorners(page: Page): Promise<void> {
+  await page.waitForFunction(() => {
+    const stage = document.querySelector('#stage[open]');
+    return stage?.querySelector('[data-feedback-launcher]:popover-open') && getComputedStyle(stage).transform === 'none';
+  });
+  const corners = await page.evaluate(() => {
+    const stage = document.querySelector('#stage[open]')!;
+    const drawer = document.querySelector('#drawer')!;
+    const media = stage.querySelector('[data-stage-media]')!;
+    const feedback = stage.querySelector('[data-feedback-launcher] button')!;
+    const frame = stage.getBoundingClientRect(), sidebar = drawer.getBoundingClientRect(), button = feedback.getBoundingClientRect();
+    const css = getComputedStyle(stage);
+    return {
+      frameRadius: parseFloat(css.borderTopLeftRadius), border: parseFloat(css.borderTopWidth),
+      sidebarRadius: parseFloat(getComputedStyle(drawer).borderTopLeftRadius),
+      mediaRadius: parseFloat(getComputedStyle(media).borderTopLeftRadius),
+      feedbackRadius: parseFloat(getComputedStyle(feedback).borderBottomRightRadius),
+      topDifference: frame.top - sidebar.top, bottomDifference: frame.bottom - sidebar.bottom,
+      feedbackRightGap: frame.right - button.right, feedbackBottomGap: frame.bottom - button.bottom,
+    };
+  });
+  assert.equal(corners.frameRadius, corners.sidebarRadius, '详情和侧栏外框圆角不一致');
+  assert.equal(corners.mediaRadius + corners.border, corners.frameRadius, '媒体和详情外框的圆角不同心');
+  assert.ok(Math.abs(corners.topDifference) < 1 && Math.abs(corners.bottomDifference) < 1, '详情与侧栏上下边缘未对齐');
+  const inset = corners.frameRadius - corners.feedbackRadius;
+  assert.ok(inset > 0 && Math.abs(corners.feedbackRightGap - inset) < 1 && Math.abs(corners.feedbackBottomGap - inset) < 1,
+    `反馈按钮未与详情右下角同心：${JSON.stringify(corners)}`);
+}
 
 /** 给舞台上此刻那个播放器做记号：之后找得到同一个记号，就是同一个实例。 */
 const markPlayer = (page: Page, selector: string) => page.evaluate((scope) => {
@@ -61,13 +90,25 @@ describe('舞台岛', () => {
   });
 
   it('目录卡与关注卡走同一个舞台：宿主常驻 body，关掉回来处，列表不重取', { timeout: 90_000 }, async () => {
-    const catalog = await openItemPage(browser, '/', DESKTOP, { ready: card(ITEM.plain) });
+    const catalog = await openItemPage(browser, '/', { ...DESKTOP, width: 1600 }, { ready: card(ITEM.plain) });
     try {
       const page = catalog.page;
       const listed = catalog.stub.reads.get('/api/items') || 0;
       await page.locator(card(ITEM.plain)).first().click();
       await page.locator(ITEM_READY).waitFor();
       assert.deepEqual(await stageShape(page), { host: true, modal: true, stages: 1, hosts: 1 });
+      const feedback = page.locator('#stage [data-feedback-launcher] button');
+      await feedback.waitFor();
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('#stage [data-feedback-launcher] button');
+        if (!trigger) return false;
+        const box = trigger.getBoundingClientRect();
+        const middle = box.left + box.width / 2;
+        return box.top > innerHeight / 2 && box.bottom <= innerHeight &&
+          trigger.contains(document.elementFromPoint(middle, box.top + 2)) &&
+          trigger.contains(document.elementFromPoint(middle, box.bottom - 2));
+      });
+      await checkStageCorners(page);
       await page.evaluate(() => { (window as unknown as { stageHost: Element }).stageHost = document.querySelector('[data-stage-host]')! });
       await page.locator('#closeStage').click();
       await pathIs(page, '/');
@@ -209,6 +250,18 @@ describe('舞台岛', () => {
       assert.equal(await page.locator('#stage[data-theater]').count(), 0, 'T 键没切回来');
       assert.equal(await theater.getAttribute('aria-pressed'), 'false');
 
+      for (const size of [{ width: 1074, height: 884 }, { width: 390, height: 844 }, { width: 1320, height: 1088 }]) {
+        await page.setViewportSize(size);
+        await page.waitForFunction(() => {
+          const media = document.querySelector('#stage [data-stage-media]')?.getBoundingClientRect();
+          const controls = document.querySelector('#stage .vjs-control-bar')?.getBoundingClientRect();
+          const timeline = document.querySelector('#stage .vjs-progress-control')?.getBoundingClientRect();
+          return media && controls && timeline && controls.bottom <= media.bottom + 1
+            && timeline.top >= media.top - 1 && timeline.right <= media.right + 1;
+        });
+      }
+      await page.setViewportSize({ width: DESKTOP.width, height: DESKTOP.height });
+
       /* 桩里的片源放不出来，Video.js 停在错误态、控件条不接指针，悬停量不到；只量提示的内容。 */
       const tip = page.locator('#stage [data-player-theater] > .vjs-peach-tooltip');
       assert.equal(await theater.getAttribute('title'), null, '原生 title 与自绘提示会叠在一起');
@@ -220,32 +273,140 @@ describe('舞台岛', () => {
     }
   });
 
-  it('右键菜单逐项：Escape 只关菜单；「迷你播放器」进小窗，小窗里的菜单换成「展开」', { timeout: 60_000 }, async () => {
+  it('进度条画面预览：按时刻取格、靠边整块留在进度条里、每页拼图只取一次；小窗与触屏拖动同一块', { timeout: 60_000 }, async () => {
+    let requested = new Map<number, number>();
+    const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
+    try {
+      const page = opened.page;
+      // 桩条目 3600 秒，10 秒一帧共 360 帧、4 张拼图。挂上之后再进详情，播放器挂载时取索引。
+      requested = await stubTimelineSheets(page, { frames: 360, interval: 10 });
+      await page.reload({ waitUntil: 'load' });
+      await page.locator(PLAYER).waitFor({ state: 'attached' });
+      /* 桩片源放不出来，控件条不接指针：指针事件直接派到进度条上，量的是接线与几何。 */
+      const point = (scope: string, type: string, at: number, pointerType = 'mouse') => page.evaluate(
+        ([selector, kind, ratio, pointer]) => {
+          const bar = document.querySelector<HTMLElement>(selector)!, box = bar.getBoundingClientRect();
+          bar.dispatchEvent(new PointerEvent(kind, { bubbles: true, pointerType: pointer, clientX: box.left + box.width * ratio, clientY: box.top + 2 }));
+        }, [scope, type, at, pointerType] as const);
+      const measure = (scope: string) => page.evaluate((selector) => {
+        const bar = document.querySelector<HTMLElement>(selector)!, preview = bar.querySelector<HTMLElement>('[data-player-seek-preview]')!;
+        const image = preview.querySelector('img'), box = bar.getBoundingClientRect(), shown = preview.getBoundingClientRect();
+        const frame = preview.querySelector('.vjs-peach-seek-frame')?.getBoundingClientRect();
+        return { hidden: preview.hidden, left: shown.left - box.left, right: box.right - shown.right, width: shown.width,
+          time: preview.querySelector('span')!.textContent, src: image?.getAttribute('src') ?? '', offset: image?.style.top ?? '',
+          scale: image && frame?.width ? image.getBoundingClientRect().width / frame.width : 0,
+          transition: getComputedStyle(preview).transitionDuration };
+      }, scope);
+      const progress = '#stage .vjs-progress-control';
+      await point(progress, 'pointermove', .5);
+      await page.waitForFunction(() => document.querySelector<HTMLImageElement>('#stage [data-player-seek-preview] img')?.complete);
+      const middle = await measure(progress);
+      assert.equal(middle.hidden, false);
+      assert.equal(middle.time, '30:00');
+      assert.equal(middle.src, `/timeline?id=${ITEM.plain}&s=1&source=peach`, '30 分钟是第 180 帧，落在第 2 张拼图');
+      assert.equal(middle.offset, '-800%', '第 180 帧是第 2 张的第 80 格，第 9 行');
+      assert.ok(Math.abs(middle.scale - 10) < .3, `拼图要放大到取景框的 10 倍才能只露一格：${middle.scale}`);
+      assert.equal(middle.transition, '0s', '减少动态效果时预览不做位移动画');
+      for (const at of [0, .01, .99, 1]) {
+        await point(progress, 'pointermove', at);
+        const edge = await measure(progress);
+        assert.ok(edge.left >= -0.5 && edge.right >= -0.5, `靠边被裁：${JSON.stringify({ at, ...edge })}`);
+      }
+      for (let at = 0; at <= 1; at += .05) await point(progress, 'pointermove', at);
+      assert.deepEqual([...requested.entries()].sort(), [[0, 1], [1, 1], [2, 1], [3, 1]], '拼图预热一次后不该随指针重取');
+      await point(progress, 'pointerleave', 1);
+      assert.equal((await measure(progress)).hidden, true);
+
+      await toMiniplayer(page);
+      const mini = '#miniplayer .vjs-progress-control';
+      await point(mini, 'pointermove', .02);
+      const inMini = await page.evaluate(() => {
+        const frame = document.querySelector('[data-miniplayer-frame]')!.getBoundingClientRect();
+        const preview = document.querySelector<HTMLElement>('#miniplayer [data-player-seek-preview]')!;
+        const box = preview.getBoundingClientRect();
+        const clock = document.querySelector('#miniplayer [data-miniplayer-time]');
+        return { hidden: preview.hidden, display: getComputedStyle(preview).display,
+          inside: box.left >= frame.left - .5 && box.right <= frame.right + .5 && box.top >= frame.top - .5, width: box.width,
+          clock: clock ? getComputedStyle(clock).visibility : 'hidden' };
+      });
+      assert.deepEqual(inMini, { hidden: false, display: 'flex', inside: true, width: inMini.width, clock: 'hidden' }, JSON.stringify(inMini));
+      assert.ok(inMini.width <= 170, `小窗里的预览没收到窄档：${inMini.width}`);
+
+      await point(mini, 'pointerdown', .75, 'touch');
+      assert.equal((await measure(mini)).time, '45:00');
+      await point(mini, 'pointermove', .8, 'touch');
+      assert.equal((await measure(mini)).time, '48:00');
+      await point(mini, 'pointerup', .8, 'touch');
+      assert.equal((await measure(mini)).hidden, true, '触屏抬手预览没收起');
+      assert.deepEqual(withoutPlayer(opened.problems), []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('右键菜单有一个画中画入口，浏览器画中画不可用时转到站内小窗', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
       await page.locator('#stage #playerStatsBtn').waitFor();
+      await page.evaluate(() => Object.defineProperty(document, 'pictureInPictureEnabled', { value: false }));
       const labels = () => page.locator('#playerMenu [data-player-menu] span').allInnerTexts();
       await page.locator('#stage .video-js').click({ button: 'right' });
       await page.locator('#stage #playerMenu:popover-open').waitFor();
-      assert.deepEqual((await labels()).filter((label) => label !== '画中画'),
-        ['循环播放', '迷你播放器', '复制视频网址', '复制当前时间的视频网址', '播放统计']);
+      assert.deepEqual(await labels(), ['循环播放', '画中画', '复制视频网址', '复制当前时间的视频网址', '播放统计']);
       await page.keyboard.press('Escape');
       await page.locator('#playerMenu:popover-open').waitFor({ state: 'detached' }).catch(() => {});
       assert.equal(await page.locator('#playerMenu:popover-open').count(), 0, 'Escape 没关掉菜单');
       assert.equal(await page.locator('#stage[open]').count(), 1, 'Escape 连舞台一起关了');
 
       await page.locator('#stage .video-js').click({ button: 'right' });
-      await page.locator('#playerMenu [data-player-menu]', { hasText: '迷你播放器' }).click();
+      await page.locator('#playerMenu [data-player-menu]', { hasText: '画中画' }).click();
       await page.locator('#miniplayer:not([hidden]) .video-js').waitFor({ timeout: 10_000 });
       await pathIs(page, '/');
       /* 小窗的按键层盖在画面上，右键直接派给播放器。 */
       await page.locator('#miniplayer .video-js').dispatchEvent('contextmenu', { clientX: 1000, clientY: 600 });
       await page.locator('#playerMenu:popover-open').waitFor();
-      const mini = (await labels()).filter((label) => label !== '画中画');
-      assert.deepEqual(mini, ['循环播放', '展开', '复制视频网址', '复制当前时间的视频网址'], '小窗里的菜单不对');
+      assert.deepEqual(await labels(), ['循环播放', '展开', '画中画', '复制视频网址', '复制当前时间的视频网址']);
       await page.keyboard.press('Escape');
       assert.deepEqual(withoutPlayer(opened.problems), []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('浏览器画中画收起详情，退出后同一播放器在页面小窗接续', async () => {
+    const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
+    try {
+      const { page } = opened;
+      await page.locator(PLAYER).waitFor({ state: 'attached' });
+      await markPlayer(page, '#stage');
+      const video = await page.locator('#stage .video-js video.vjs-tech').elementHandle();
+      assert.ok(video);
+      await video.evaluate(node => node.dispatchEvent(new Event('enterpictureinpicture')));
+      await pathIs(page, `/assets/${ITEM.plain}`);
+      // 无窗口的浏览器只模拟原生画中画状态和事件，详情退场、导航和播放器卸载走真实路径。
+      await video.evaluate(node => {
+        Object.defineProperty(document, 'pictureInPictureEnabled', { configurable: true, value: true });
+        Object.defineProperties(node, {
+          readyState: { configurable: true, value: 4 },
+          videoWidth: { configurable: true, value: 320 },
+          requestPictureInPicture: { configurable: true, value: async () => {
+            Object.defineProperty(document, 'pictureInPictureElement', { configurable: true, value: node });
+            node.dispatchEvent(new Event('enterpictureinpicture'));
+          } },
+        });
+      });
+      await page.locator('#stage .vjs-picture-in-picture-control').click();
+      await pathIs(page, '/');
+      await page.locator('#stage[open]').waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#miniplayer').isHidden(), true);
+      assert.equal(await video.evaluate(node => node.isConnected && node === document.pictureInPictureElement
+        && !!node.closest('#miniplayer [data-probe="kept"]')), true);
+      await video.evaluate(node => {
+        Reflect.deleteProperty(document, 'pictureInPictureElement');
+        node.dispatchEvent(new Event('leavepictureinpicture'));
+      });
+      await page.locator('#miniplayer:not([hidden]) [data-probe="kept"]').waitFor();
     } finally {
       await opened.close();
     }
@@ -264,11 +425,20 @@ describe('舞台岛', () => {
 
       const info = await page.locator('#miniplayerInfo').boundingBox();
       assert.ok(info);
+      await page.evaluate(() => {
+        const notice = document.createElement('div');
+        notice.id = 'miniplayer-layer-probe';
+        Object.assign(notice.style, { position: 'fixed', left: '100px', top: '140px', width: '40px', height: '40px',
+          zIndex: 'var(--layer-popover)', background: 'var(--surface)' });
+        document.body.append(notice);
+      });
       await page.mouse.move(info.x + info.width / 2, info.y + info.height / 2);
       await page.mouse.down();
       await page.mouse.move(info.x - 200, info.y - 200, { steps: 6 });
       await page.mouse.move(120, 160, { steps: 6 });
+      assert.equal(await page.evaluate(() => document.elementFromPoint(120, 160)?.closest('#miniplayer')?.id), 'miniplayer');
       await page.mouse.up();
+      await page.locator('#miniplayer-layer-probe').evaluate(node => node.remove());
       await page.waitForFunction(() => document.getElementById('miniplayer')?.dataset.corner === 'tl', null, { timeout: 5_000 });
       assert.equal(await page.locator('#miniplayer').evaluate((node) => (node as HTMLElement).style.transform), '');
       await pathIs(page, '/');
@@ -329,19 +499,23 @@ describe('舞台岛', () => {
     }
   });
 
-  it('标签搜索框里按 Escape 只收起选择器，舞台留着；再按一下才关舞台', { timeout: 60_000 }, async () => {
+  it('编辑框的标签搜索框里按 Escape 只收起选择器；再按一下关编辑框，舞台始终留着', { timeout: 60_000 }, async () => {
     const opened = await openItemPage(browser, `/assets/${ITEM.plain}`, DESKTOP);
     try {
       const page = opened.page;
-      await page.locator('#tagPlus').click();
-      await page.locator('#tagPicker:not([hidden])').waitFor();
-      await page.locator('#tagPickSearch').focus();
+      const editor = page.locator('[data-item-edit-dialog]');
+      await page.locator('#stage [data-item-edit-open]').click();
+      await editor.waitFor();
+      await editor.locator('#tagPlus').click();
+      await editor.locator('#tagPicker:not([hidden])').waitFor();
+      await editor.locator('#tagPickSearch').focus();
       await page.keyboard.press('Escape');
-      await page.locator('#tagPicker').waitFor({ state: 'hidden' });
-      assert.equal(await page.locator('#stage[open]').count(), 1, 'Escape 连舞台一起关了');
+      await editor.locator('#tagPicker').waitFor({ state: 'hidden' });
+      assert.equal(await editor.count(), 1, 'Escape 连编辑框一起关了');
+      await page.keyboard.press('Escape');
+      await editor.waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#stage[open]').count(), 1, 'Escape 关编辑框时把舞台也关了');
       assert.equal(await page.evaluate(() => location.pathname), `/assets/${ITEM.plain}`);
-      await page.keyboard.press('Escape');
-      await pathIs(page, '/');
       assert.deepEqual(withoutPlayer(opened.problems), []);
     } finally {
       await opened.close();
@@ -379,6 +553,7 @@ describe('舞台岛', () => {
         null, { timeout: 5_000 });
       const measured = await layout(page);
       assert.equal(measured.scrollWidth, measured.viewportWidth, `横向溢出：${measured.offenders.join(', ')}`);
+      await checkStageCorners(page);
       await toMiniplayer(page);
       const box = await page.locator('#miniplayerCard').boundingBox();
       assert.ok(box);

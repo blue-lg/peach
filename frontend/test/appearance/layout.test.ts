@@ -7,7 +7,7 @@ import {
   storeVideoLayout,
 } from '../../src/appearance/layout';
 import { normalizeAppSettings, SETTINGS_KEY } from '../../src/appearance/settings';
-import { applyTheme, THEME_OPTIONS } from '../../src/appearance/theme';
+import { applyTheme, subscribeTheme, THEME_OPTIONS } from '../../src/appearance/theme';
 import { createSettingsStore } from '../../src/settings-store';
 
 const settingsWith = (patch: Record<string, unknown> = {}) => ({ ...normalizeAppSettings({}).settings, ...patch });
@@ -94,8 +94,6 @@ describe('主题', () => {
       addEventListener: () => {}, removeEventListener: () => {},
     }));
     document.head.innerHTML = '<meta name="theme-color" data-theme-color="light"><meta name="theme-color" data-theme-color="dark">';
-    document.body.innerHTML = `<div class="board-theme-toggle"><button data-board-theme="light"></button>
-      <button data-board-theme="dark"></button></div>`;
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -103,17 +101,20 @@ describe('主题', () => {
     const root = document.documentElement;
     return {
       theme: root.dataset.theme ?? null, dark: root.classList.contains('dark'),
-      pressed: [...document.querySelectorAll('[data-board-theme]')].map((button) => button.getAttribute('aria-pressed')),
-      thumb: document.querySelector('.board-theme-toggle')!.classList.contains('is-dark'),
       meta: [...document.querySelectorAll<HTMLMetaElement>('meta[data-theme-color]')].map((meta) => meta.media),
     };
   };
 
-  it('选一档写 data-theme、dark 类、明暗键与地址栏色块', () => {
+  it('选一档写 data-theme、dark 类与地址栏色块，写完同步通知明暗键', () => {
+    const seen: boolean[] = [];
+    const stop = subscribeTheme(() => seen.push(document.documentElement.classList.contains('dark')));
     applyTheme('dark');
-    expect(snapshot()).toEqual({ theme: 'dark', dark: true, pressed: ['false', 'true'], thumb: true, meta: ['not all', 'all'] });
+    expect(snapshot()).toEqual({ theme: 'dark', dark: true, meta: ['not all', 'all'] });
     applyTheme('light');
-    expect(snapshot()).toEqual({ theme: 'light', dark: false, pressed: ['true', 'false'], thumb: false, meta: ['all', 'not all'] });
+    expect(snapshot()).toEqual({ theme: 'light', dark: false, meta: ['all', 'not all'] });
+    stop();
+    applyTheme('dark');
+    expect(seen).toEqual([true, false]);
   });
 
   it('三档各一枚字形：跟随系统说的是设备，所以是显示器', () => {

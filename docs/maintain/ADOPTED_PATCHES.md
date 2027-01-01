@@ -1,0 +1,28 @@
+<!-- translated-from: docs/zh-CN/maintain/ADOPTED_PATCHES.md sha256:e3c3c3bcae16 -->
+
+# Adopted community patches
+
+**English** · [简体中文](../zh-CN/maintain/ADOPTED_PATCHES.md)
+
+This record is for maintainers. It lists only the community adoptions that the Git author field doesn't show: partial adoptions, adoptions after rewriting, test-only adoptions, and changes reimplemented on the main line after the PR was closed. PRs merged in full are credited through Git commit authors and GitHub contributor statistics and are not repeated here. For how to handle community PRs, see [Handling issues and PRs as a maintainer](TRIAGE.md). Takeovers of dependency update PRs (Dependabot) are recorded in Git history and are not listed here either.
+
+When you add a row, fill in all five columns: write the full SHA for the pinned commit; when the PR was closed without a merge commit, write the PR head and say so.
+
+| PR | Contributor | Pinned commit | Adopted | Not adopted or rewritten |
+| --- | --- | --- | --- | --- |
+| [#205](https://github.com/peach-mitao/peach/pull/205) | bbingz | `bbf5aac8e9562211c324c2019bff35888266df84` | Home filter aggregation: the filtered set of works is computed in a separate subquery, and creators, tags, and actresses are aggregated through existing relations | — |
+| [#298](https://github.com/peach-mitao/peach/pull/298) | kevin552216 | `65ebedf32189c191020d0eb00fc7b399a1b949e5` (PR head) | The backend query and parsing difference: pure classification callbacks reuse bounded results per database instance; library totals, size, and work counts are cached per filtered set and media root | Card display order, statistics loading timing, and frontend layout follow the main-line implementation |
+| [#151](https://github.com/peach-mitao/peach/pull/151) | RAAMENN | `eb5f6b49210ed330c767166ea204103a8193250a` | Parent-task and root-task links in task history are maintained with SQLite `SET NULL` and a delete trigger (migration `0049`) | — |
+| [#172](https://github.com/peach-mitao/peach/pull/172) | kevin552216 | `d1803c28e0b1a2a086d9756a67b0ec313387db29` | The paginated JSON download approach in `issue-export.ts` | Single-item refetching, field protection, and source policy changes were not adopted; the main line adds a log content digest, plus total-count and page-offset checks |
+| [#120](https://github.com/peach-mitao/peach/pull/120) | FriendlyPasser | `b586ff907aa01b48432e51b6101b7ce4bc7f8126` | Windows read-handle verification; regressions for transient denials, persistent denials, and concurrent integrity when saving state | No separate save policy was added; writes keep using `fsutil.atomic_write_text` |
+| [#155](https://github.com/peach-mitao/peach/pull/155) | simon1561 | `7ee5f2d6e0da03983fe943cb8179bee69c4f5639` | Full-screen video aspect ratio (`object-fit: contain`) and the community browser test | — |
+| [#177](https://github.com/peach-mitao/peach/pull/177) | peach-patcher | `62927d4b975bdad3420ef214bc9330382a4233d6` | Leaf certificates are signed with SKI/AKI extensions, and existing leaf certificates without AKI are re-signed | The community tests were adapted to the issuing behavior of OpenSSL and LibreSSL |
+| [#123](https://github.com/peach-mitao/peach/pull/123) | simon1561 | `edde1fffb2c4690b7b78224dbd70dd7dfed786b3` | Forum URL wrappers and explicit trailing BD Remux codes | Rewritten: only one wrapper layer is unwrapped, and the inner part reuses the existing file-name and user recognition rules |
+| [#119](https://github.com/peach-mitao/peach/pull/119) | FriendlyPasser | `90d4972f9edf8b84dd866869a1a562cc7d1d24eb` | Browser and component regressions over plain HTTP | Tests only |
+| [#122](https://github.com/peach-mitao/peach/pull/122) | FriendlyPasser | `b49806a8685e128088a3c4825891fd425e279db1` | HLS request disconnect listening and child-process regressions | Tests only; session checks, hardware backends, and transcoding error handling keep the main-line implementation |
+| [#158](https://github.com/peach-mitao/peach/pull/158) | simon1561 | `cade12900c368daec9933e491c73c8c661ce7057` (PR head, PR closed) | Tiered strategy for MKV keyframe indexes | PR closed; the implementation was recommitted on the main line |
+| [#175](https://github.com/peach-mitao/peach/pull/175) | peach-patcher | `4106d30cc740863cd1d44a207f80c5f75291141f` | Half-frame rounding rule for MP4 edit lists | — |
+| [#157](https://github.com/peach-mitao/peach/pull/157) | simon1561 | `e67ead5a35a63fc36aa8153e5d62998a001779db` | MP4 trailing index layout: extended box headers, a single media box, and index read bounds | — |
+| [#190](https://github.com/peach-mitao/peach/pull/190) | ww123cqrt-prog | `e41222e312443b5d0fc7be87d2f7eca9c1d61055` | Shared segments are reference-counted per consumer; generation is canceled and the child process reclaimed only after the last consumer leaves | Interface, dependency, and test scheduling changes were not adopted; the response header middleware, SMB input, and image preprocessing keep the main-line implementation |
+| [#150](https://github.com/peach-mitao/peach/pull/150) | simon1561 | `219803c2b644f529efeb49592f4accd119e8c3f4` (PR head, PR closed) | A single entry point for anonymous signature checks, the timestamp expression, and string constraints | Rewritten: adapted to the main line's existing dynamic variable parsing interface |
+| [#131](https://github.com/peach-mitao/peach/pull/131) | kcinzgg | `e4b9de85a47909ad000264fe26ec5ab294f7c179` (PR head, PR closed) | Passive type checks for media responses, CSP `sandbox` and `nosniff`; `public_http` connection pinning for outbound site icon requests | PR closed; the implementation was recommitted on the main line |

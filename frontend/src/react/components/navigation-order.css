@@ -1,0 +1,33 @@
+[data-navigation-frame]{display:flex;align-items:flex-start;gap:4px;min-width:0;max-width:100%}
+[data-navigation-frame]>[data-board-tab-list]{flex:1;min-width:0;margin-bottom:0}
+[data-navigation-frame][data-navigation-axis=y]{flex-direction:column;align-items:stretch}
+[data-navigation-menu]{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;flex:none;width:32px;height:32px;min-height:32px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink-2);font-size:22px;line-height:1;cursor:pointer}
+[data-navigation-menu]:is(:hover,[aria-expanded=true]){background:var(--navigation-menu-hover,var(--hover));color:var(--ink)}
+[data-navigation-menu]:focus-visible{outline:2px solid var(--tungsten);outline-offset:-2px}
+button[data-navigation-menu] svg{width:16px;height:16px;flex:none}
+[data-navigation-frame][data-navigation-axis=y]>[data-navigation-menu]{align-self:flex-end}
+[data-navigation-order][data-settings-nav]>button[data-navigation-menu],[data-sidebar-nav]>button[data-navigation-menu]{align-self:flex-end;justify-content:center;padding:0}
+[data-navigation-rows]{display:flex;flex-direction:column;gap:4px}
+[data-navigation-rows]>:is([data-tab],[data-navigation-drag-preview]){display:flex;align-items:center;gap:8px;padding:4px 8px;min-height:40px;border-radius:var(--control-radius);background:var(--hover);cursor:grab}
+[data-navigation-rows]>:is([data-tab],[data-navigation-drag-preview]):not([data-sidebar-row])>span{flex:1;min-width:0;overflow-wrap:anywhere}
+[data-order-step]{display:flex;align-items:center;justify-content:center;width:32px;height:32px;flex:none;border:0;border-radius:var(--control-radius);background:transparent;color:var(--ink-2);cursor:pointer}
+[data-order-step]:hover{background:var(--hover);color:var(--ink)}
+[data-order-step]:disabled{opacity:.3;cursor:default}
+[data-order-step]:focus-visible{outline:2px solid var(--tungsten);outline-offset:-2px}
+[data-navigation-order]{position:relative;--sidebar-reorder-ms:250;overflow-y:hidden}
+[data-navigation-order][data-navigation-rows]{overflow:clip}
+[data-navigation-order]>[data-tab]{--navigation-nudge-x:var(--sidebar-nudge,0px)}
+[data-navigation-order][data-navigation-axis=y]>[data-tab]{--navigation-nudge-x:0px;--navigation-nudge-y:var(--sidebar-nudge,0px)}
+[data-navigation-order][data-reordering]>[data-tab][data-dragging]{position:fixed;left:var(--navigation-picked-left);top:var(--navigation-picked-top);width:var(--navigation-picked-width)}
+[data-navigation-order][data-navigation-axis=y][data-reordering]>[data-tab][data-dragging]{position:absolute;left:0;top:var(--navigation-picked-offset);width:100%}
+[data-navigation-order][data-drop-on-row][data-reordering]>[data-tab][data-dragging]{position:relative;left:auto;top:auto;width:auto}
+/* 放手即呈现最终位置，接着拖动时命中位置与看到的行一致。 */
+[data-navigation-order][data-drop-on-row]:not([data-reordering])>[data-tab]{transition-property:scale}
+[data-navigation-order][data-reordering]>:is([data-pill-thumb],[data-view-glide],[data-settings-glide]){opacity:0}
+[data-navigation-drop-line]{left:0;top:6px;bottom:6px;width:2px;transform:translateX(var(--navigation-line))}
+[data-navigation-order][data-navigation-axis=y]>[data-navigation-drop-line]{left:10px;right:10px;top:0;bottom:auto;height:2px;width:auto;transform:translateY(var(--navigation-line))}
+[data-navigation-drop-line]>span{transform:scaleY(1)}
+[data-navigation-order][data-navigation-axis=y]>[data-navigation-drop-line]>span{transform:scaleX(1)}
+@starting-style{[data-navigation-drop-line]>span{transform:scaleY(0)}}
+@starting-style{[data-navigation-order][data-navigation-axis=y]>[data-navigation-drop-line]>span{transform:scaleX(0)}}
+@media(prefers-reduced-motion:reduce){[data-navigation-order][data-navigation-axis][data-reordering]>[data-tab][data-dragging]{position:static;width:auto}}

@@ -9,37 +9,35 @@
  * 写完让列表键重取，不重挂整页。壳在这一页上要求重读时把 `revision` 加一，页面同样只重取。 */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Heading, Popover } from 'react-aria-components';
-import { MenuDialog as Dialog } from '../components/menu-dialog';
 import { confirmModal } from '@peach/legacy/ui';
 
 import { Button } from '@/components/base/buttons/button';
-import {
-  MENU_ITEM, MENU_ITEM_INTERACTIVE, MENU_POPOVER_SURFACE,
-} from '@/components/base/dropdown/menu-styles';
 import { Input } from '@/components/base/input/input';
-import { cx } from '@/utils/cx';
 
 import { errorMessage } from '../../api';
 import type { PlaylistsProps } from '../bundle';
-import { EmptyState } from '../components/empty-state';
+import { EmptyState, EmptyFocusButton } from '../components/empty-state';
 import { RetryNote } from '../components/grid-reveal';
+import { ActionMenu, ActionMenuItem } from '../components/action-menu';
 import { MixCard } from '../components/mix-card';
-import { ModalFrame } from '../components/modal-frame';
+import type { WorkContextOperation } from '../components/work-context-menu';
+import { ModalFrame, ModalHeader } from '../components/modal-frame';
+import { ObjectOrderDialog } from '../components/object-order-dialog';
 import { spriteGlyph } from '../components/sprite-glyph';
 import { busyProps } from '../settings/use-action';
+import { IndexSearch } from '../index/index-search';
 import {
   createPlaylist, deletePlaylist, fetchPlaylists, keepPlaylist, PLAYLISTS_KEY, posterUrl, recreatePlaylist,
-  refreshPlaylists, renamePlaylist, resumeAssetId, type PlaylistRow,
+  refreshPlaylists, renamePlaylist, resumeAssetId, fetchPlaylist, reorderPlaylist, type PlaylistRow,
 } from './playlists';
+import { t } from '../../i18n';
 
 const ELLIPSIS = spriteGlyph('ellipsis');
 const PENCIL = spriteGlyph('pencil');
 const TRASH = spriteGlyph('trash');
 const PLAYLIST = spriteGlyph('playlist');
 
-const MENU_ROW = cx(MENU_ITEM, MENU_ITEM_INTERACTIVE, 'text-body-2-medium');
-const EMPTY_NAME = '播放列表名称不能为空';
+const EMPTY_NAME = t('catalog:playlistsPage.nameRequired');
 
 type Toast = PlaylistsProps['toast'];
 
@@ -61,9 +59,9 @@ function CreateForm({ toast }: { toast: Toast }) {
       setName('');
       setProblem('');
       void refreshPlaylists();
-      toast('已新建播放列表', { undo: undoing(() => deletePlaylist(result.playlist.id)) });
+      toast(t('catalog:playlistsPage.created'), { undo: undoing(() => deletePlaylist(result.playlist.id)) });
     },
-    onError: (cause) => setProblem(errorMessage(cause) || '新建失败'),
+    onError: (cause) => setProblem(errorMessage(cause) || t('catalog:playlistsPage.createFailed')),
   });
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -72,14 +70,14 @@ function CreateForm({ toast }: { toast: Toast }) {
     create.mutate(name);
   };
   return (
-    <form data-playlist-create="" aria-label="新建播放列表" onSubmit={submit}
+    <form data-playlist-create="" aria-label={t('catalog:playlistsPage.create')} onSubmit={submit}
       className="flex flex-wrap items-end gap-2">
       <div className="min-w-50 max-w-80 flex-1 basis-50 max-board-narrow:min-w-0 max-board-narrow:max-w-none">
-        <Input label="新播放列表" placeholder="输入名称" maxLength={80} value={name}
+        <Input label={t('catalog:playlistsPage.newPlaylistLabel')} placeholder={t('catalog:playlistsPage.enterName')} maxLength={80} value={name}
           onChange={(value) => { setName(value); setProblem('') }}
           validationBehavior="aria" isInvalid={Boolean(problem)} hint={problem || undefined} />
       </div>
-      <Button type="submit" {...busyProps(create.isPending)}>新建</Button>
+      <Button type="submit" {...busyProps(create.isPending)}>{t('catalog:playlistsPage.createButton')}</Button>
     </form>
   );
 }
@@ -101,7 +99,7 @@ function RenameDialog({ target, close, toast }: { target: PlaylistRow | null; cl
     onSuccess: (_result, { row }) => {
       close();
       void refreshPlaylists();
-      toast('已重命名播放列表', { undo: undoing(() => renamePlaylist(row.id, row.name)) });
+      toast(t('catalog:playlistsPage.renamed'), { undo: undoing(() => renamePlaylist(row.id, row.name)) });
     },
     onError: (cause) => setProblem(errorMessage(cause)),
   });
@@ -115,16 +113,16 @@ function RenameDialog({ target, close, toast }: { target: PlaylistRow | null; cl
   return (
     <ModalFrame isOpen={Boolean(target)} onOpenChange={(open) => { if (!open) close() }} width="form">
       <form data-playlist-rename="" onSubmit={submit} className="flex min-h-0 flex-col">
-        <div className="flex flex-col gap-4 p-5">
-          <Heading slot="title" className="text-title-2-semibold text-text-primary">编辑名称</Heading>
-          <Input ref={input} label="名称" placeholder="输入名称" maxLength={80} value={name}
+        <ModalHeader title={t('catalog:playlistsPage.editName')} onClose={close} />
+        <div data-modal-body="footer" data-modal-content="" className="overflow-y-auto">
+          <Input ref={input} label={t('catalog:catalogList.sortName')} placeholder={t('catalog:playlistsPage.enterName')} maxLength={80} value={name}
             onChange={(value) => { setName(value); setProblem('') }}
             validationBehavior="aria" isInvalid={Boolean(problem)} hint={problem || undefined} />
         </div>
-        <div className="flex justify-between gap-4 p-3">
-          <Button variant="secondary" onClick={close}>取消</Button>
-          <Button type="submit" {...busyProps(rename.isPending)}>保存名称</Button>
-        </div>
+        <footer data-modal-footer="actions">
+          <Button variant="secondary" onClick={close}>{t('catalog:shared.cancel')}</Button>
+          <Button type="submit" {...busyProps(rename.isPending)}>{t('catalog:playlistsPage.saveName')}</Button>
+        </footer>
       </form>
     </ModalFrame>
   );
@@ -135,36 +133,33 @@ function RenameDialog({ target, close, toast }: { target: PlaylistRow | null; cl
  *  触发键静止时是透明的一枚字形，指上或展开才铺一块面，和裁剪封面那枚同一副
  *  （`../cover-crop/cover-crop-page.tsx`）。BoardUI 的图标钮静止态都有面：`ghost` 是一块
  *  浅蓝，`IconButton` 是白底描边，每张卡都顶着一块，署名行就不再只是头像与标题。 */
-function PlaylistMenu({ name, onRename, onDelete }: { name: string; onRename(): void; onDelete(): void }) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const run = (action: () => void) => { setOpen(false); action() };
+function PlaylistMenu({ name, onRename, onDelete, onSort }: { name: string; onRename(): void; onDelete(): void; onSort(): void }) {
+  const icon = 'size-(--icon-inline) shrink-0';
   return (
-    <>
-      <button ref={trigger} type="button" title="更多操作" aria-label={`播放列表操作：${name}`}
-        aria-haspopup="dialog" aria-expanded={open} data-playlist-menu="" onClick={() => setOpen(true)}
+    /* 面板外宽 172px，同旧卡片菜单：外框再加 10px 内边距与 1px 描边。 */
+    <ActionMenu label={t('catalog:playlistsPage.menuLabel', { name })} className="w-37.5 gap-0.5" trigger={
+      <button type="button" title={t('catalog:playlistsPage.moreActions')} aria-label={t('catalog:playlistsPage.menuLabel', { name })}
+        data-playlist-menu=""
         className="flex size-7.5 flex-none cursor-pointer items-center justify-center rounded-2lg text-foreground-icon-secondary outline-none transition-colors hover:bg-background-primary-hover hover:text-foreground-icon-primary aria-expanded:bg-background-primary-hover aria-expanded:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring">
         <ELLIPSIS aria-hidden className="size-4.5" />
-      </button>
-      <Popover triggerRef={trigger} isOpen={open} onOpenChange={setOpen}
-        placement="bottom end" offset={4} className={MENU_POPOVER_SURFACE}>
-        {/* 面板外宽 172px，同旧卡片菜单：外框再加 10px 内边距与 1px 描边。 */}
-        <Dialog aria-label={`播放列表操作：${name}`} className="flex w-37.5 flex-col gap-0.5 outline-none">
-          <button type="button" className={MENU_ROW} onClick={() => run(onRename)}>
-            <PENCIL aria-hidden className="size-4 shrink-0" />编辑名称
-          </button>
-          <button type="button" className={MENU_ROW} onClick={() => run(onDelete)}>
-            <TRASH aria-hidden className="size-4 shrink-0" />删除播放列表
-          </button>
-        </Dialog>
-      </Popover>
-    </>
+      </button>}>
+      <ActionMenuItem id="rename" icon={<PENCIL aria-hidden className={icon} />} onAction={onRename}>
+        {t('catalog:playlistsPage.editName')}
+      </ActionMenuItem>
+      <ActionMenuItem id="sort" icon={<PLAYLIST aria-hidden className={icon} />} onAction={onSort}>
+        {t('catalog:playlistOrder.reorder')}
+      </ActionMenuItem>
+      <ActionMenuItem id="delete" icon={<TRASH aria-hidden className={icon} />} onAction={onDelete}>
+        {t('catalog:playlistsPage.delete')}
+      </ActionMenuItem>
+    </ActionMenu>
   );
 }
 
 export function PlaylistsPage({ openPlaylist, openEntity, canFlip, toast, revision }: PlaylistsProps) {
   const playlists = useQuery({ queryKey: PLAYLISTS_KEY, queryFn: ({ signal }) => fetchPlaylists(signal) });
   const [renaming, setRenaming] = useState<PlaylistRow | null>(null);
+  const [sorting, setSorting] = useState<PlaylistRow | null>(null);
   /* 壳要求重读：首帧那一代已经由 `prefetch` 取过，之后每加一次重取一次。 */
   const seen = useRef(revision);
   useEffect(() => {
@@ -175,15 +170,19 @@ export function PlaylistsPage({ openPlaylist, openEntity, canFlip, toast, revisi
 
   const data = playlists.data;
   const items = data?.items ?? [];
+  /* 名字筛选在本页做：清单一次取全。 */
+  const [query, setQuery] = useState('');
+  const shown = query ? items.filter(row => row.name.toLocaleLowerCase().includes(query.toLocaleLowerCase())) : items;
 
   const remove = (row: PlaylistRow) => {
     void confirmModal({
-      title: '删除播放列表', body: '这个播放列表将被删除，视频文件保留。', confirmLabel: '删除播放列表', danger: true,
+      title: t('catalog:playlistsPage.delete'), body: t('catalog:playlistsPage.deleteConfirmBody'), confirmLabel: t('catalog:playlistsPage.delete'), danger: true,
+      holdToConfirm: true,
       onConfirm: async () => {
         const kept = await keepPlaylist(row.id);
         await deletePlaylist(row.id);
         void refreshPlaylists();
-        toast('已删除播放列表', kept ? { undo: undoing(() => recreatePlaylist(kept)) } : undefined);
+        toast(t('catalog:playlistsPage.deleted'), kept ? { undo: undoing(() => recreatePlaylist(kept)) } : undefined);
       },
     });
   };
@@ -194,8 +193,8 @@ export function PlaylistsPage({ openPlaylist, openEntity, canFlip, toast, revisi
         <div>
           {/* 遗留样式表那条 `.stats h2` 不在层里，把二级标题定成 24px（窄屏 20px），工具类压不过，
               字形带 `!`；它给的 4px 底距与这里的 `mb-1` 相同。 */}
-          <h2 className="mb-1 text-display-4-medium! text-text-primary">播放列表</h2>
-          <p className="text-body-2-regular text-text-secondary">保存 Mix，按自己的顺序继续播放。</p>
+          <h2 className="mb-1 text-display-4-medium! text-text-primary">{t('catalog:shared.playlists')}</h2>
+          <p className="text-body-2-regular text-text-secondary">{t('catalog:playlistsPage.description')}</p>
         </div>
         <CreateForm toast={toast} />
       </header>
@@ -203,35 +202,67 @@ export function PlaylistsPage({ openPlaylist, openEntity, canFlip, toast, revisi
       {/* 读取失败时页头与新建框照常在，提示与重试键落在列表的位置上。 */}
       {!data
         ? (playlists.isError
-          ? <RetryNote message={errorMessage(playlists.error) || '播放列表读取失败'} onRetry={() => void playlists.refetch()} />
+          ? <RetryNote message={errorMessage(playlists.error) || t('catalog:playlistsPage.loadFailed')} onRetry={() => void playlists.refetch()} />
           : null)
         : items.length
-        ? (
+        ? (<>
+          <div className="mb-4 flex"><IndexSearch label={t('catalog:playlistsPage.search')} value={query} onQuery={setQuery} /></div>
+          {shown.length ? null : <EmptyState size="compact" icon={PLAYLIST} title={t('catalog:playlistsPage.noMatches')}
+            actions={<Button size="small" onClick={() => setQuery('')}>{t('catalog:shared.clearFilters')}</Button>}>{null}</EmptyState>}
           <div data-playlist-grid="" className="card-grid-cover gap-4.5">
-            {items.map((row) => {
+            {shown.map((row) => {
               const resume = resumeAssetId(row);
-              const name = row.name.trim() || '未命名播放列表';
+              const name = row.name.trim() || t('catalog:playlistsPage.untitled');
+              const onRename = () => setRenaming(row);
+              const onSort = () => setSorting(row);
+              const onDelete = () => remove(row);
+              const contextOperations: WorkContextOperation[] = [
+                { id: 'rename', label: t('catalog:playlistsPage.editName'), icon: PENCIL, run: onRename },
+                { id: 'sort', label: t('catalog:playlistOrder.reorder'), icon: PLAYLIST, run: onSort },
+                { id: 'delete', label: t('catalog:playlistsPage.delete'), icon: TRASH, danger: true, run: onDelete },
+              ];
+              if (resume) contextOperations.unshift({ id: 'open', label: t('catalog:playlistsPage.open', { name }),
+                icon: spriteGlyph('play'), run: () => openPlaylist(row.id, resume) });
               return (
                 <MixCard key={row.id} data-playlist-card={String(row.id)} name={name}
-                  caption={row.source_kind === 'mix' ? '由 Mix 保存' : '手动播放列表'}
+                  caption={row.source_kind === 'mix' ? t('catalog:playlistsPage.savedFromMix') : t('catalog:playlistsPage.manual')}
                   count={row.item_count}
                   poster={row.preview_asset_id ? posterUrl(row.preview_asset_id) : null}
                   flipImages={async () => (row.preview_ids || []).map(posterUrl)}
                   canFlip={canFlip} faces={row.faces || []} onOpenEntity={openEntity}
                   {...(resume ? { onOpen: () => openPlaylist(row.id, resume) } : {})}
-                  openLabel={`打开播放列表 ${name}`}
-                  menu={<PlaylistMenu name={name} onRename={() => setRenaming(row)} onDelete={() => remove(row)} />} />
+                  openLabel={t('catalog:playlistsPage.open', { name })}
+                  contextOperations={contextOperations}
+                  menu={<PlaylistMenu name={name} onRename={onRename} onDelete={onDelete} onSort={onSort} />} />
               );
             })}
           </div>
-        )
+        </>)
         : (
-          <EmptyState icon={PLAYLIST} title="还没有播放列表">
-            保存 Mix 或新建列表后，会在这里按自己的顺序继续播放。
+          <EmptyState icon={PLAYLIST} title={t('catalog:playlistsPage.emptyTitle')}
+            actions={<EmptyFocusButton target='[data-playlist-create] input'>{t('catalog:playlistsPage.create')}</EmptyFocusButton>}>
+            {t('catalog:playlistsPage.emptyHint')}
           </EmptyState>
         )}
       </div>
       <RenameDialog target={renaming} close={() => setRenaming(null)} toast={toast} />
+      {sorting ? <PlaylistOrder key={sorting.id} row={sorting} close={() => setSorting(null)} toast={toast} /> : null}
     </div>
   );
+}
+
+function PlaylistOrder({ row, close, toast }: { row: PlaylistRow; close(): void; toast: Toast }) {
+  const query = useQuery({ queryKey: ['playlist-order', row.id], queryFn: ({ signal }) => fetchPlaylist(row.id, signal),
+    staleTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false });
+  const data = query.data;
+  return <ObjectOrderDialog dropOnRow title={t('catalog:playlistOrder.dialogTitle', { name: row.name })} close={close}
+    pending={query.isFetching || query.isPending}
+    loadFailure={query.isError ? <RetryNote message={errorMessage(query.error)} onRetry={() => void query.refetch()} /> : null}
+    items={(data?.items || []).map(item => ({ id: String(item.id), name: item.title || item.name || t('catalog:playlistOrder.fallbackName', { id: item.id }) }))}
+    save={async keys => {
+      if (!data) return;
+      await reorderPlaylist(row.id, keys.map(Number));
+      void refreshPlaylists();
+      toast(t('catalog:playlistOrder.saved'), { undo: undoing(() => reorderPlaylist(row.id, data.items.map(item => item.id))) });
+    }} />;
 }

@@ -11,11 +11,21 @@ export interface QualityLevelList {
   on?(events: PlayerEvents, handler: () => void): void;
 }
 
-export interface PlayerSource { src: string; type: string }
+export interface PlayerSource {
+  src: string;
+  type: string;
+  /** 起播计划报给服务端的解码能力（`decode=`）；有它说明片子是按浏览器能力直放的，解不出来要回退。 */
+  decode?: string;
+  /** 原文件试播：浏览器可能放不了，要盯着首帧。 */
+  trial?: boolean;
+  /** 媒体不兼容时的下一条片源，按链顺序尝试。 */
+  fallback?: PlayerSource | undefined;
+}
 
 export interface VjsPlayer {
   /** 挂载时记下的条目：右键菜单复制网址按它取 id。 */
   peachItem?: PlayerItem;
+  peachPlaybackKey?: string;
   on(events: PlayerEvents, handler: (...args: unknown[]) => void): void;
   off(events: PlayerEvents, handler: (...args: unknown[]) => void): void;
   one(events: PlayerEvents, handler: (...args: unknown[]) => void): void;
@@ -55,6 +65,8 @@ export type VideojsFactory = (video: HTMLVideoElement, options: Record<string, u
 /** 作品与关注条目共有的那几样。作品来自 `/api/item`，关注来自 `/api/follow/item`。 */
 export interface PlayerItem {
   id: number;
+  root_id?: string;
+  library_id?: string;
   name?: string;
   title?: string;
   location?: string;

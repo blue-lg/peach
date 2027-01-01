@@ -1,5 +1,5 @@
-/* 目录网格与垃圾队列由路由树画进 `#grid`（`CATALOG_ROUTES`）：冷启动的骨架经 `revealSkeleton` 抬成淡出层，与整页
- * 落在同一批变化里；壳认领表面只收 `#stats` 与 `#index`，`#grid` 上那一页留着；停在目录时壳经 `updateManagedRoute`
+/* 目录网格与垃圾队列由路由树画进 `#grid`（`CATALOG_ROUTES`）：页面挂载即取数，骨架与内容在变化区交叉淡化。
+ * 壳认领表面只收 `#stats` 与 `#index`，`#grid` 上那一页留着；停在目录时壳经 `updateManagedRoute`
  * 推选择态、版式与筛选，页面不重挂、代次不变，换筛选只按新键重取一次；垃圾队列一次清空骨架，收起时计数行那一格
  * 同步撤掉；壳那一份助手与动作原样交给页面；这些路径不交给 React Router。
  *
@@ -40,9 +40,10 @@ afterEach(async () => {
 function shellActions(): ShellActions {
   return {
     openItem: vi.fn(), openEntity: vi.fn(), openTag: vi.fn(), openTasteSignal: vi.fn(), navigate: vi.fn(),
+    playSavedFilter: vi.fn(),
     openManage: vi.fn(), managePath: vi.fn(() => ''), openFollow: vi.fn(), receipt: vi.fn(), toast: vi.fn(),
     failure: vi.fn(), revealSource: vi.fn(async () => ''), reopenTutorial: vi.fn(async () => {}),
-    requestConfigurationSection: vi.fn(), routeReview: vi.fn(),
+    routeReview: vi.fn(),
     routeFollowManage: vi.fn(), saveFollowPreference: vi.fn(), srcBadge: () => '', routeIndex: vi.fn(),
     savePeopleLayout: vi.fn(), exitSelectMode: vi.fn(), personAvatar: vi.fn(() => ({ html: '', face: '' })),
     authorAvatar: vi.fn(() => ''), showIndexTags: vi.fn(), openFollowAuthor: vi.fn(), openFollowTag: vi.fn(),
@@ -79,10 +80,12 @@ function catalogFetch({ deferred = false } = {}) {
   const pending: Array<() => void> = [];
   const fetched = vi.fn((input: string, init?: RequestInit) => {
     const url = new URL(String(input), 'http://peach.test');
-    const body = url.pathname === '/api/playlists' ? playlistPage
+    const summary = url.pathname === '/api/items' && url.searchParams.get('summary_only') === '1';
+    const body = summary ? { total: 3, bytes: 0, work_total: 3 }
+      : url.pathname === '/api/playlists' ? playlistPage
       : url.pathname === '/api/ads' ? junkPage(url.searchParams.get('kind') || '')
         : catalogPage(url.searchParams.get('sort') || '');
-    if (!deferred || url.pathname !== '/api/items') return Promise.resolve(reply(body));
+    if (!deferred || url.pathname !== '/api/items' || summary) return Promise.resolve(reply(body));
     return new Promise<Reply>((resolve, reject) => {
       pending.push(() => resolve(reply(body)));
       init?.signal?.addEventListener('abort', () => { reject(new DOMException('已中止', 'AbortError')) });
@@ -91,7 +94,10 @@ function catalogFetch({ deferred = false } = {}) {
   vi.stubGlobal('fetch', fetched);
   const calls = (path: string) => fetched.mock.calls
     .map(([input]) => new URL(String(input), 'http://peach.test')).filter((url) => url.pathname === path);
-  return { fetched, calls, resolve: () => { for (const settle of pending.splice(0)) settle() } };
+  return { fetched, calls,
+    pages: () => calls('/api/items').filter(url => url.searchParams.get('summary_only') !== '1'),
+    summaries: () => calls('/api/items').filter(url => url.searchParams.get('summary_only') === '1'),
+    resolve: () => { for (const settle of pending.splice(0)) settle() } };
 }
 
 const helpers: MediaCardHelpers = {
@@ -101,7 +107,7 @@ function cardActions(): MediaCardActions {
   return {
     open: vi.fn(), openResource: vi.fn(), openShort: vi.fn(), openShorts: vi.fn(), openMix: vi.fn(),
     openEntity: vi.fn(), openUnowned: vi.fn(), toggleTag: vi.fn(), toggleSelection: vi.fn(),
-    watchLater: vi.fn(async () => {}), resourceOperation: vi.fn(async () => {}), mixRelated: vi.fn(async () => []),
+    watchLater: vi.fn(async () => {}), rate: vi.fn(async () => {}), resourceOperation: vi.fn(async () => {}), mixRelated: vi.fn(async () => []),
     canFlip: () => true,
   };
 }
@@ -109,7 +115,7 @@ const catalogOpen = (patch: Partial<CatalogGridProps> = {}): CatalogGridProps =>
   mode: 'catalog', helpers, actions: cardActions(), layout: { active: false, size: 'small', portrait: false, javImage: 'cover' },
   selectMode: false, selected: new Set(), seekSeconds: 10, revision: 0, skeletonHtml: () => '', wireDrag: vi.fn(),
   settled: vi.fn(), filters: { sort: 'seed' }, batchSize: 60, groupCollapse: true, excludeVertical: false,
-  mix: false, shorts: false, onCount: vi.fn(), emptyHtml: () => '', canLoadMore: () => true, ...patch,
+  mix: false, shorts: false, onCount: vi.fn(), empty: () => null, canLoadMore: () => true, ...patch,
 });
 
 /** 垃圾队列那一页的打开：计数行是壳的 `#count`，壳往里铺着骨架那一版。 */
@@ -120,7 +126,7 @@ function junkOpen(patch: Partial<JunkQueueProps> = {}): JunkQueueProps {
   document.body.append(countRow);
   return {
     kind: '', view: 'pending', helpers: { badgeHtml: () => '' },
-    actions: { navigate: vi.fn(), toggleSelection: vi.fn(), open: vi.fn(), reveal: vi.fn(async () => ''), operate: vi.fn(async () => {}) },
+    actions: { navigate: vi.fn(), toggleSelection: vi.fn(), selectAll: vi.fn(), open: vi.fn(), reveal: vi.fn(async () => ''), operate: vi.fn(async () => {}), disposeAll: vi.fn() },
     batchSize: 60, revision: 0, selectMode: false, selected: new Set(), countRow,
     skeletonHtml: () => '<div class="grid"><div class="skeletoncard"></div></div>', settled: vi.fn(), ...patch,
   };
@@ -168,33 +174,37 @@ const cards = (grid: Element) => grid.querySelectorAll('.peach-react [data-media
 /** 页面画出来的那一块（宿主里的第一个元素）：重挂之后就换成另一个。 */
 const painted = (grid: Element) => grid.querySelector(':scope > .peach-react > *');
 
-it('冷启动深链首页：骨架淡出与整页在同一批变化里交接，中间没有空帧', async () => {
+it('冷启动深链首页取齐首屏再挂，壳的骨架一直留到数据到，挂上就是内容', async () => {
   const r = await load('/');
   const { grid, skeleton } = gridSurface();
   await mount(r);
   const fetch = catalogFetch({ deferred: true });
-  const open = catalogOpen();
+  const open = catalogOpen({ skeletonHtml: () => GRID_SKELETON });
   const opened = r.openManagedRoute('/', open, { container: grid, isCurrent: () => true, place: revealRoutedPage });
   await until(() => fetch.calls('/api/items').length > 0, '首屏取数发出去');
-  expect(grid.firstElementChild, '取齐之前骨架原样留着').toBe(skeleton);
-  const batches: Array<{ bare: boolean; fading: boolean; painted: boolean; revealing: boolean }> = [];
+  expect(skeleton.isConnected, '取数在途时壳的骨架原样留着').toBe(true);
+  expect(r.managedEntry(grid), '页面还没挂').toBeFalsy();
+  const batches: Array<{ pageSkeleton: boolean; shell: boolean; painted: boolean }> = [];
   const observer = new MutationObserver(() => {
     batches.push({
-      bare: Boolean(grid.querySelector(':scope > .grid > [data-skeleton]')),
-      fading: Boolean(grid.querySelector(':scope > .skelfade [data-skeleton]')),
+      pageSkeleton: Boolean(grid.querySelector('[data-content-transition][aria-busy="true"] [data-skeleton]')),
+      shell: skeleton.isConnected,
       painted: cards(grid).length === 3,
-      revealing: grid.classList.contains('skelreveal') && grid.classList.contains('revealing'),
     });
   });
-  observer.observe(grid, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  observer.observe(grid, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-busy'] });
   unmounts.push(() => observer.disconnect());
   fetch.resolve();
   await act(async () => { expect(await opened).toBe(true) });
-  expect(batches[0], '撤下骨架的那一批里，骨架已在淡出层、整页已经画好').toEqual(
-    { bare: false, fading: true, painted: true, revealing: true });
-  expect(batches.every((batch) => batch.bare || batch.fading || batch.painted), '任何一批都不是空的').toBe(true);
-  expect(grid.querySelector('.skelfade')?.firstElementChild, '淡出层里是原来那张骨架').toBe(skeleton);
-  expect(fetch.calls('/api/items'), '首屏只取一次').toHaveLength(1);
+  await until(() => cards(grid).length === 3, '首屏内容就绪');
+  expect(batches.length).toBeGreaterThan(0);
+  expect(batches.some((batch) => batch.pageSkeleton), '页面挂上时不再铺第二份骨架').toBe(false);
+  expect(batches.every((batch) => batch.shell || batch.painted), '每一批变化都有占位或内容').toBe(true);
+  expect(grid.querySelector('.skelfade')?.contains(skeleton), '壳的骨架抬成淡出层与内容交叉').toBe(true);
+  expect(grid.querySelector('[data-content-transition]')?.getAttribute('aria-busy')).toBe('false');
+  expect(grid.querySelector('[data-content-skeleton]')?.getAttribute('aria-hidden')).toBe('true');
+  expect(fetch.pages(), '首屏列表只取一次').toHaveLength(1);
+  expect(fetch.summaries(), '统计单独取一次').toHaveLength(1);
   expect(open.settled).toHaveBeenCalledWith(0);
   expect(r.managedEntry(grid)).toMatchObject({ path: '/', props: { filters: { sort: 'seed' } } });
   // jsdom 不发 transitionend，淡出层靠 `revealSkeleton` 的兜底定时器收掉。
@@ -221,7 +231,8 @@ it('`#grid` 上画着网格时，收 `#stats` 与 `#index` 不动它；点名 `#
   expect(painted(grid), '收别的容器不许卸网格').toBe(page);
   expect(r.managedEntry(grid)?.revision).toBe(revision);
   expect(cards(grid)).toHaveLength(3);
-  expect(fetch.calls('/api/items'), '网格不重取').toHaveLength(1);
+  expect(fetch.pages(), '网格不重取').toHaveLength(1);
+  expect(fetch.summaries(), '统计不重取').toHaveLength(1);
   act(() => { r.releaseManagedRoute(grid) });
   expect([grid.querySelector('.peach-react'), r.managedEntries().length]).toEqual([null, 0]);
 });
@@ -243,7 +254,8 @@ it('就地推选择态与版式：代次不变、不重挂、不重取', async (
   });
   expect(painted(grid), '推选择态与版式不许重挂').toBe(page);
   expect(r.managedEntry(grid)?.revision).toBe(revision);
-  expect(fetch.calls('/api/items'), '不重取').toHaveLength(1);
+  expect(fetch.pages(), '列表不重取').toHaveLength(1);
+  expect(fetch.summaries(), '统计不重取').toHaveLength(1);
   expect(r.managedEntry(grid)?.props).toMatchObject({ selectMode: true, seekSeconds: 30, layout: { size: 'big' } });
   expect((r.managedEntry(grid)!.props as CatalogGridProps).actions, '壳那一份动作原样留着').toBe(open.actions);
 });
@@ -260,7 +272,8 @@ it('就地推筛选与刷新代次：宿主与代次不变，只按新键重取�
   const revision = r.managedEntry(grid)?.revision;
   await act(async () => { r.updateManagedRoute(grid, { filters: { sort: 'new' }, revision: 1 }) });
   await until(() => Boolean(grid.textContent?.includes('作品 1 new')), '按新键重取回来的那一份画上');
-  expect(fetch.calls('/api/items').map((url) => url.searchParams.get('sort')), '只按新键重取一次').toEqual(['seed', 'new']);
+  expect(fetch.pages().map((url) => url.searchParams.get('sort')), '列表只按新键重取一次').toEqual(['seed', 'new']);
+  expect(fetch.summaries().map((url) => url.searchParams.get('sort')), '统计按相同筛选各取一次').toEqual(['seed', 'new']);
   expect(grid.querySelectorAll(':scope > .peach-react'), '宿主只有一个').toHaveLength(1);
   expect(r.managedEntry(grid)?.host).toBe(host);
   expect(r.managedEntry(grid)?.revision).toBe(revision);
@@ -275,6 +288,7 @@ it('垃圾队列：换掉 `#grid` 上的网格，一次清空骨架，首屏由�
   await mount(r);
   const fetch = catalogFetch();
   await act(async () => { await r.openManagedRoute('/', catalogOpen(), { container: grid, isCurrent: () => true }) });
+  await until(() => cards(grid).length === 3, '目录首屏画上');
   expect(grid.querySelector('[data-media-sections]'), '先画着目录网格').not.toBeNull();
   const open = junkOpen();
   await act(async () => { expect(await r.openManagedRoute('/junk-files', open, { container: grid, isCurrent: () => true })).toBe(true) });

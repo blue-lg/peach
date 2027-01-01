@@ -241,6 +241,19 @@ class DiscoverTests(_DiscoveryCase):
         kemono = next(c for c in found.candidates if c.provider == "kemono")
         self.assertEqual(kemono.evidence, "创作者名精确匹配")
 
+    def test_why_a_candidate_matched_reads_in_the_interface_language(self):
+        """依据与没标题的线程名都是带 code 的一句，英文界面拿到英文（ADR-0159）。"""
+        from peach import interface_text
+        found = self._discover("LazyProcrastinator", self.ROUTES, providers=("kemono",))
+        reason = found.candidates[0].reason
+        self.assertEqual(interface_text.text(f"server:{reason['code']}", reason["params"], language="en"),
+                         "Exact match on the creator name")
+        routes = {**self.ROUTES, "f95zone.to/threads/50685/": HttpResponse(200, {}, b"<html/>")}
+        thread = self._discover("50685", routes, providers=("f95zone",)).candidates[0]
+        self.assertEqual(thread.label, "线程 50685")
+        self.assertEqual(interface_text.text(f"server:{thread.label_phrase['code']}", thread.label_phrase["params"],
+                                             language="en"), "Thread 50685")
+
     def test_archive_identity_resolves_to_the_official_fanbox_page(self):
         found = self._discover("LazyProcrastinator", self.ROUTES,
                                providers=("kemono", "fanbox"))
@@ -423,6 +436,24 @@ class DiscoverTests(_DiscoveryCase):
                          "Ria Collection [2026-08-03] [Ria_neearts]")
         self.assertEqual(found.external_searches, ())
 
+    def test_f95_index_rejection_preserves_the_google_link_without_a_no_match_claim(self):
+        found = self._discover("Ria_neearts", {"latest_data.php": HttpResponse(403, {}, b"")},
+                               providers=("f95zone",))
+        self.assertIn("403", found.failures["f95zone"])
+        self.assertEqual(found.candidates, ())
+        self.assertEqual(len(found.external_searches), 1)
+        self.assertEqual(found.external_searches[0].evidence, "")
+
+    def test_f95_index_rejection_still_allows_searching_the_forum_with_a_session(self):
+        self._write_credential("f95zone", {"cookie": "xf_user=1"})
+        routes = {"latest_data.php": HttpResponse(403, {}, b""),
+                  "/search/search": HttpResponse(200, {}, F95_SEARCH_RESULTS),
+                  "f95zone.to/search/": HttpResponse(200, {}, F95_SEARCH_FORM)}
+        found = self._discover("Ria_neearts", routes, providers=("f95zone",))
+        self.assertEqual([candidate.ref for candidate in found.candidates], ["146348"])
+        self.assertEqual(found.failures, {})
+        self.assertEqual(found.external_searches, ())
+
     def test_half_a_name_is_retried_as_a_prefix(self):
         """站内搜索按整词匹配，半个名字要靠尾部通配才找得到。
 
@@ -514,7 +545,7 @@ class DiscoverTests(_DiscoveryCase):
         self.assertIn("simpcity", {c.provider for c in found.candidates})
 
     def test_without_a_simpcity_cookie_the_site_is_skipped_silently(self):
-        # 来源筛选菜单里已经标着「需要配置凭据」，每查一个名字都再报一次只是噪音。
+        # 来源筛选菜单里缺凭据的站已经挂着「打开凭据设置」，每查一个名字都再报一次只是噪音。
         calls = []
         found = self._discover("solazola", self.SIMPCITY_ROUTES, providers=("simpcity",), calls=calls)
         self.assertEqual(found.candidates, ())

@@ -5,9 +5,12 @@
  * 页面把什么交了出去。 */
 import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { act, useState } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerResponseEntities } from '../../src/core/entity-links';
+import { registerNameWritings, setNameLanguage } from '../../src/core/entity-names';
 
 import { refitNativeImages } from '@peach/card-art';
+import { tagLabel } from '@peach/legacy/tags';
 
 import { indexKey, indexRoute, type IndexProps, type IndexRoute } from '../../src/react/index/index-data';
 import { IndexPage } from '../../src/react/index/index-page';
@@ -21,6 +24,7 @@ vi.mock('@peach/card-art', async (importOriginal) => ({
 }));
 
 afterEach(() => { queryClient.clear() });
+beforeEach(() => { registerNameWritings([]); setNameLanguage('zh-CN') });
 notifyManager.setScheduler((notify) => notify());
 
 const person = (k: string, patch: Record<string, unknown> = {}) => ({ k, n: 3, entity_id: 1, ...patch });
@@ -49,7 +53,7 @@ function props(route: Partial<IndexRoute> = {}, patch: Partial<IndexProps> = {})
     route: vi.fn(), savePreference: vi.fn(), exitSelectMode: vi.fn(),
     personAvatar: vi.fn(() => ({ html: '<span class="ini">A</span>', face: '' })),
     authorAvatar: vi.fn(() => '<span class="ini">B</span>'),
-    tagLabel: (value: string) => value,
+    tagLabel,
     openEntity: vi.fn(), showTags: vi.fn(), openFollowAuthor: vi.fn(), openFollowTag: vi.fn(),
     configurable: true, ...patch,
   };
@@ -67,11 +71,59 @@ const open = (given: IndexProps) =>
   mount(<QueryClientProvider client={queryClient}><Shell {...given} /></QueryClientProvider>);
 
 const cells = (host: ParentNode) => [...host.querySelectorAll('[data-index-cell]')];
-const search = (host: ParentNode) => host.querySelector<HTMLInputElement>('[data-index-search] input')!;
-const tab = (host: ParentNode, value: string) => host.querySelector(`[role="tab"][data-tab="${value}"]`);
+/** 名册的筛选框在页头；标签页有筛选浮层，查找在浮层下排。 */
+const search = (host: ParentNode) => host.querySelector<HTMLInputElement>('[data-index-search] input, [data-filter-search] input')!;
+const tab = (host: ParentNode, value: string) => host.querySelector(`[data-tab="${value}"]:is(a,[role="tab"])`);
 const alphaTag = (host: ParentNode, k: string) => host.querySelector(`[data-alpha-tag][data-k="${k}"]`);
 
 describe('地址栏上的类型', () => {
+  it('名称接口的共享字形覆盖名册标签，切换语言不改资料页的原始参数', async () => {
+    registerResponseEntities('/api/entity/shapes', { entities: [], name_variants: [], name_glyphs: { 鈴: '铃' } });
+    const given = props();
+    seed(indexKey('performers', ''), [person('山田鈴奈')]);
+    const host = await open(given); await settle();
+    expect(cells(host)[0]?.textContent).toContain('山田铃奈');
+    await click(cells(host)[0]);
+    expect(given.openEntity).toHaveBeenCalledWith('performer', '山田鈴奈');
+    await act(async () => setNameLanguage('ja'));
+    expect(cells(host)[0]?.textContent).toContain('山田鈴奈');
+  });
+  it('标签分页只显示当前页，搜索条件变化回到首页', async () => {
+    const all = Array.from({ length:230 }, (_, index) => tag(`tag-${index}`));
+    const fetcher = serve(url => {
+      const params = new URL(url, 'http://localhost').searchParams;
+      const offset = Number(params.get('offset')), limit = Number(params.get('limit'));
+      const rows = all.filter(row => row.k.includes(params.get('q') || ''));
+      return { items:rows.slice(offset, offset+limit), total:rows.length, has_more:offset+limit < rows.length, categories:{ role:rows.length } };
+    });
+    const host = await open(props({ kind:'tags', view:'cloud' })); await settle();
+    expect(host.querySelectorAll('[data-tag-chip]')).toHaveLength(100);
+    await click(buttonNamed('下一页', host)); await settle();
+    expect(host.querySelectorAll('[data-tag-chip]')).toHaveLength(100);
+    expect(host.querySelector('[data-tag-chip][data-k="tag-0"]')).toBeNull();
+    expect(host.querySelector('[data-tag-chip][data-k="tag-100"]')).not.toBeNull();
+    await type(search(host), 'tag-229');
+    await act(async () => search(host).dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', bubbles:true })));
+    await settle();
+    expect(host.querySelectorAll('[data-tag-chip]')).toHaveLength(1);
+    const last = new URL(urls(fetcher).at(-1)!, 'http://localhost');
+    expect(last.searchParams.get('offset')).toBe('0');
+    expect(last.searchParams.get('limit')).toBe('100');
+    expect(host.querySelector('[data-index-more]')).toBeNull();
+  });
+
+  it('筛选无结果时清除条件并保留当前在线索引和版式', async () => {
+    seed(onlineTagsKey('missing', 'artist'), []);
+    serve(() => ({ items: [], has_more: false }));
+    const given = props({ kind: 'tags', scope: 'online', q: 'missing', category: 'artist', view: 'alphabet' });
+    const host = await open(given);
+    await settle();
+    await click(buttonNamed('清除筛选', host));
+    expect(given.route).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: 'tags', scope: 'online', view: 'alphabet', q: '', category: 'all',
+    }), { replace: false });
+    expect(search(host).value).toBe('');
+  });
   it('认不出的类型回到「全部」，名册页不带词表那一档', () => {
     expect(indexRoute({ kind: 'tags', q: '', scope: 'local', view: 'alphabet', category: 'bogus' }).category).toBe('all');
     expect(indexRoute({ kind: 'tags', q: '', scope: 'local', view: 'alphabet', category: 'role' }).category).toBe('role');
@@ -128,7 +180,7 @@ describe('名册', () => {
     await click(buttonNamed('素人', host));
     await settle();
     expect(row()).toBe('全部女优素人西方');
-    expect(buttonNamed('素人', host)?.getAttribute('aria-pressed')).toBe('true');
+    expect(buttonNamed('素人', host)?.getAttribute('aria-checked')).toBe('true');
     await answer.release({ items: [person('素人')], categories: { japanese_av:1, amateur:2 }, has_more: false });
     await settle();
     expect(row()).toBe('全部女优素人');
@@ -155,8 +207,9 @@ describe('名册', () => {
     serve(() => ({items:[],has_more:false}));
     const given = props();
     const host = await open(given);
-    expect([...host.querySelectorAll('[role="tab"]')].map(item => item.textContent?.trim())).toEqual(['艺人','卖家','在线']);
-    expect(host.querySelectorAll('[role="tablist"]')).toHaveLength(1);
+    expect([...host.querySelectorAll('nav a[data-tab]')].map(item => item.textContent?.trim())).toEqual(['艺人','卖家','在线']);
+    expect(tab(host, 'performers')?.getAttribute('aria-current')).toBe('page');
+    expect(tab(host, 'online')?.getAttribute('href')).toBe('/performers?scope=online');
     await click(tab(host,'creators'));
     await settle();
     expect(host.querySelector('[data-index-title]')?.textContent).toBe('卖家');
@@ -230,7 +283,8 @@ describe('名册', () => {
     const host = await open(props());
     const more = host.querySelector<HTMLButtonElement>('[data-index-more]')!;
     await click(more);
-    expect(more.disabled).toBe(true);
+    expect(more.disabled).toBe(false);
+    expect(more.getAttribute('aria-disabled')).toBe('true');
     expect(more.getAttribute('aria-busy')).toBe('true');
     expect(urls(fetcher)[0]).toContain('offset=1');
     await next.release({ items: [person('乙')], has_more: false });
@@ -307,12 +361,14 @@ describe('过滤框', () => {
     await act(async () => { vi.advanceTimersByTime(300) });
     expect(given.route).toHaveBeenCalledWith(expect.objectContaining({ q: '甲' }), { replace: true });
     expect(urls(fetcher)[0]).toContain('q=%E7%94%B2');
-    // 这一问还在路上：上一份名单照旧摆着，没有骨架盖上来，也没有「载入更多」。
+    // 这一问还在路上，上一份名单保留尺寸但不可操作，变化区显示忙态。
     expect(cells(host)).toHaveLength(2);
-    expect(host.querySelector('[data-index-body] [aria-busy="true"]')).toBeNull();
+    expect(host.querySelector('[data-index-body] [aria-busy="true"]')).not.toBeNull();
+    expect(host.querySelector('[data-index-body] [data-content-current]')?.hasAttribute('inert')).toBe(true);
     await answer.release({ items: [person('甲')], has_more: false });
     await settle();
     expect(cells(host)).toHaveLength(1);
+    expect(host.querySelector('[data-index-body] [aria-busy="true"]')).toBeNull();
     expect(search(host)).toBe(input);
   });
 
@@ -323,6 +379,7 @@ describe('过滤框', () => {
     const given = props();
     const host = await open(given);
     const input = search(host);
+    await type(input, 'z');
     await act(async () => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })) });
     await type(input, 'zhon');
     await act(async () => {
@@ -341,14 +398,50 @@ describe('过滤框', () => {
 });
 
 describe('标签', () => {
+  it('在线标签浏览页可直接添加标签规则，本地标签不显示该入口', async () => {
+    seed(indexKey('tags', '', 'all'), [tag('眼镜')]);
+    seed(onlineTagsKey('', 'all'), [tag('glasses', 'general')]);
+    serve(() => ({ items: [], total: 0, categories: {}, duplicate_groups: [] }));
+    const host = await open(props({ kind: 'tags', scope: 'local' }));
+    await settle();
+    expect(buttonNamed('添加标签规则', host)).toBeNull();
+    await click(tab(host, 'online'));
+    await settle();
+    expect(buttonNamed('添加标签规则', host)).not.toBeNull();
+    expect(host.querySelector('[data-tag-manager]')).toBeNull();
+  });
+
+  for (const scope of ['local', 'online'] as const) for (const view of ['alphabet', 'cloud'] as const) {
+    it(`${scope} ${view} 浏览使用当前名称且仅管理模式提供编辑`, async () => {
+      const row = { ...tag('眼镜', 'appearance'), entity_id: 4472, id: 'glasses', aliases: ['眼镜娘'], hidden: false };
+      seed(indexKey('tags', '', 'all'), [row]);
+      seed(onlineTagsKey('', 'all'), [row]);
+      serve(() => ({ items: [row], total:1, categories:{ appearance:1 }, duplicate_groups: [], favorites: [], filters: [], has_more: false }));
+      const host = await open(props({ kind: 'tags', scope, view }));
+      await settle();
+      expect(host.querySelector('[data-alpha-tag], [data-tag-chip]')?.textContent).toContain('眼镜');
+      expect(host.querySelector('[data-alpha-tag], [data-tag-chip]')?.textContent).not.toContain('眼镜娘');
+      expect(host.querySelector('[aria-label="收藏眼镜"]')).not.toBeNull();
+      expect(host.querySelector('[aria-label="编辑标签 眼镜"]')).toBeNull();
+      expect(host.querySelector('[data-tag-mode] use')?.getAttribute('href')).toBe('#i-pencil');
+      await click(host.querySelector('[aria-label="管理标签"]'));
+      await settle();
+      expect(host.querySelector('[data-tag-manager] [aria-label="编辑标签 眼镜"]')).not.toBeNull();
+      await click(host.querySelector('[aria-label="返回标签浏览"]'));
+      expect(host.querySelector('[aria-label="编辑标签 眼镜"]')).toBeNull();
+    });
+  }
+
   it('浮层只摆数得到的类型；点一类写回地址', async () => {
     seed(indexKey('tags', '', 'all'), [tag('痴女'), tag('秘书OL', 'scene')], false, { role: 1, scene: 1 });
     serve(() => ({ items: [tag('痴女')], has_more: false, categories: { role: 1 } }));
     const given = props({ kind: 'tags' });
     const host = await open(given);
-    const pills = [...host.querySelectorAll('[data-tag-pill]')].map((pill) => pill.textContent);
-    expect(pills).toEqual(['全部', '角色设定', '情境场所']);
-    await click([...host.querySelectorAll('[data-tag-pill]')][1]);
+    expect([...host.querySelectorAll('[data-tag-status]')].map((pill) => pill.textContent)).toEqual(['使用中', '已隐藏']);
+    await click(host.querySelector('[data-table-column-filter="index-tag-category"]'));
+    expect([...document.querySelectorAll('[data-filter-option]')].map(option => option.getAttribute('data-filter-option')))
+      .toEqual(['all', 'role', 'scene']);
+    await click(document.querySelector('[data-filter-option="role"]'));
     expect(given.route).toHaveBeenLastCalledWith(expect.objectContaining({ category: 'role' }), { replace: false });
   });
 
@@ -383,7 +476,7 @@ describe('标签', () => {
     expect(host.textContent).not.toContain('已选');
   });
 
-  it('切到在线词表直接给字母表，点开去关注页', async () => {
+  it('切到在线词表直接给字母表；选择模式下点选，退出选择后点开去关注页', async () => {
     seed(indexKey('tags', '', 'all'), [tag('痴女')]);
     seed(onlineTagsKey('', 'all'), [tag('long_hair', 'general')]);
     const fetcher = serve(() => ({ items: [tag('long_hair', 'general')], has_more: false }));
@@ -394,11 +487,15 @@ describe('标签', () => {
     await settle();
     expect(given.route).toHaveBeenLastCalledWith(
       expect.objectContaining({ scope: 'online', view: 'alphabet', category: 'all' }), { replace: false });
-    expect(urls(fetcher)[0]).toContain('/api/follow/tags?types=all');
+    // 状态药丸的计数另走 `/api/tag-management`，词表本身的第一次读取是在线标签。
+    expect(urls(fetcher).filter((url) => !url.includes('/api/tag-management?'))[0]).toContain('/api/follow/tags?types=all');
+    // 选择模式下在线标签也是点选，浮条给隐藏与屏蔽内容；退出选择后点开才去关注页。
+    await click(alphaTag(host, 'long_hair'));
+    expect(given.openFollowTag).not.toHaveBeenCalled();
+    expect(host.querySelector('[aria-label="所选标签操作"]')?.textContent).toContain('已选 1 个标签');
+    await act(async () => setSelectMode(false));
     await click(alphaTag(host, 'long_hair'));
     expect(given.openFollowTag).toHaveBeenCalledWith('long_hair');
     expect(given.showTags).not.toHaveBeenCalled();
-    // 多选是本地目录语义：在线那一套不给操作条。
-    expect(host.querySelector('[aria-label="所选标签操作"]')).toBeNull();
   });
 });

@@ -21,12 +21,17 @@
 .iconswap>[data-icon]{grid-area:1/1;display:grid;place-items:center;
   transition:opacity var(--motion-swap),filter var(--motion-swap),transform var(--motion-swap)}
 .iconswap[data-icon-state="a"]>[data-icon="a"],
-.iconswap[data-icon-state="b"]>[data-icon="b"]{opacity:1;filter:blur(0);transform:scale(1)}
+.iconswap[data-icon-state="b"]>[data-icon="b"],
+[data-icon-state="a"]>.iconswap:not([data-icon-state])>[data-icon="a"],
+[data-icon-state="b"]>.iconswap:not([data-icon-state])>[data-icon="b"]{opacity:1;filter:blur(0);transform:scale(1)}
 /* 退场那一枚要收掉指针和读屏：它还占着同一个格子，不收的话按钮上有两个可点区域，
    读屏也会把两枚字形的名称连着念出来。 */
 .iconswap[data-icon-state="a"]>[data-icon="b"],
-.iconswap[data-icon-state="b"]>[data-icon="a"]{opacity:0;filter:blur(2px);transform:scale(.25);
+.iconswap[data-icon-state="b"]>[data-icon="a"],
+[data-icon-state="a"]>.iconswap:not([data-icon-state])>[data-icon="b"],
+[data-icon-state="b"]>.iconswap:not([data-icon-state])>[data-icon="a"]{opacity:0;filter:blur(2px);transform:scale(.25);
   pointer-events:none}
+.iconswap[data-motion-instant]>[data-icon]{transition:none}
 
 /* ── 读数按位错峰 ──
    每一位从下方 8px 处带模糊长上来，相邻两位差一个 `--motion-stagger`。缓动那条超出
@@ -83,18 +88,16 @@
   animation:clear-dissolve var(--motion-reveal) forwards}
 .cleardissolve>[data-dissolve-value]{display:block;min-width:max-content;will-change:transform}
 
-/* ── 计数徽标弹出来 ──
-   从零长到原大小，同时从模糊里清晰起来。整枚一起弹，不按位拆：这一枚说的是「这里有
-   几条」，读的是有没有变多，不是变成了哪几个数字——按位拆是读数那一条的事。
-   `--motion-pop` 的缓动过一点再收住，落位才读成「弹出来的」。
+/* ── 占位字换一句 ──
+   同一层摆法（`rollPlaceholder`），里面那行走「一行字换一行字」（`.textswap`），颜色由脚本照
+   占位字取。换的这段时间框里自己的占位字收起，见 `web/css/25-motion.css`。 */
+.placeholderroll{position:absolute;z-index:2;display:flex;align-items:center;overflow:hidden;
+  white-space:nowrap;pointer-events:none}
+.placeholderroll>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 
-   `.popped` 是起点帧，摘掉就往原位走。它自己那一帧不带过渡：带的话，挂上去这一枚就
-   开始朝零缩，同一次调用里紧接着摘掉时它才走了零点几个像素，回程于是无处可走——屏幕上
-   什么也没发生。首屏那一批不挂这个类：整排计数一起弹是一屏烟花，而它要说的是
-   「这一枚刚变了」。 */
-.countbadge{display:inline-block;transition:transform var(--motion-pop),
-  opacity var(--motion-pop),filter var(--motion-pop)}
-.countbadge.popped{transform:scale(0);opacity:0;filter:blur(2px);transition:none}
+/* 筛选、侧栏与回收分类的计数变化只淡入一次，徽标始终保持原尺寸。 */
+.countbadge{display:inline-block;transition:opacity var(--motion-content)}
+.countbadge.fading{opacity:.55;transition:none}
 
 /* ── 标题从模糊里揭示出来 ──
    每一行从下方 12px 处带模糊长上来，相邻两行差一个 `--motion-stagger`。按行不按词：

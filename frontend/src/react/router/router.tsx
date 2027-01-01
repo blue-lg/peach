@@ -26,6 +26,8 @@ import {
 import { createPortal, flushSync } from 'react-dom';
 import type { RootOptions } from 'react-dom/client';
 import { Route, Router, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
+import { esc } from '../../core';
+import { t } from '../../i18n';
 
 import {
   failManagedRoute, listenManagedEntry, managedEntries, navigationBackground, OVERLAY_PATHS, peachHistory,
@@ -35,7 +37,14 @@ import {
 
 import { Providers } from '../providers';
 import { LibraryProcessingDock } from '../library-processing/library-processing-dock';
+import { NetworkBanner } from '../network-banner';
+import { TutorialCenter } from '../onboarding/tutorial-center';
+import { ClientUpdateBanner } from '../client-updates';
+import { ReleaseNotice } from '../release-notice';
+import { showToast } from '../toaster';
 import { SettingsMatch } from './pages/settings';
+import { CatalogChrome } from './pages/catalog';
+import { MediaDirectoryBrowser } from '../catalog-folders/media-directory';
 import {
   BROWSE_ROUTES, CATALOG_PATHS, CATALOG_ROUTES, ENTITY_ROUTES, IMMERSE_ROUTES, INDEX_ROUTES, MANAGED_ROUTES, REDIRECT_ROUTES,
   isManagedPath, isRoutedPath, managedPage,
@@ -129,6 +138,11 @@ class SurfaceBoundary extends Component<{ entry: ManagedEntry; children: ReactNo
 
   override componentDidCatch(): void {
     failManagedRoute(this.props.entry.container, this.props.entry.revision);
+    showToast('managed-surface-error', {
+      html: `<span data-copy-key="shell.errorPage.surfaceFailed">${esc(t('shell:errorPage.surfaceFailed'))}</span>`,
+      alert: true, timeout: Infinity,
+      action: { label: t('shell:errorPage.surfaceReload'), run: () => window.location.reload() },
+    });
   }
 
   override render(): ReactNode {
@@ -157,7 +171,7 @@ function RouteGroups({ children }: { children?: ReactNode }) {
       <Routes location={background ?? location}>
         {/* ── 管理区 ── */}
         {Object.entries(MANAGED_ROUTES).map(([path, route]) => <Route key={path} path={path} element={route.element} />)}
-        {/* 旧直达地址：元素把它改写成 `/data-cleanup#resource-sync`，由数据管理页的元素打开。 */}
+        {/* 资源同步的旧直达地址转到数据管理下的二级页。 */}
         {Object.entries(REDIRECT_ROUTES).map(([path, route]) => <Route key={path} path={path} element={route.element} />)}
 
 
@@ -224,8 +238,14 @@ export function RouterRoot({ children, actions = null, background, processing = 
       <ShellActionsContext.Provider value={actions}>
         <PeachRouter>
           <ManagedSurface />
+          <CatalogChrome />
+          <MediaDirectoryBrowser />
           <QueueRequests />
           {processing && actions ? <LibraryProcessingDock toast={actions.toast} /> : null}
+          {processing && actions ? <NetworkBanner /> : null}
+          {processing && actions ? <ClientUpdateBanner navigate={actions.navigate} /> : null}
+          {processing && actions ? <TutorialCenter actions={actions} /> : null}
+          {processing && actions ? <ReleaseNotice navigate={actions.navigate} /> : null}
           <RouteGroups>{children}</RouteGroups>
         </PeachRouter>
       </ShellActionsContext.Provider>

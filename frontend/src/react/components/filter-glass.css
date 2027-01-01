@@ -1,0 +1,145 @@
+.peach-react [data-filter-row="bottom"][aria-busy="true"] [data-entity-batch] svg,
+.peach-react [data-entity-batch][aria-busy="true"] svg {
+  --strand-dash: 100;
+  --strand-cycle: 2.2s;
+}
+.peach-react [data-filter-glass] > [data-filter-row="bottom"] {
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-inline: contain;
+}
+.peach-react [data-filter-glass] > [data-filter-row] > :is(button, a, [role="button"], [role="combobox"]) {
+  flex-shrink: 0;
+}
+
+.peach-react [data-filter-tag]:not([aria-pressed="true"]):is(:hover, :focus-visible) {
+  background: var(--metadata-hover-fill);
+  color: var(--ink);
+}
+
+.peach-react [data-filter-tag][aria-pressed="true"] {
+  background: var(--glass-control-selected);
+  border-color: var(--field-ring);
+  border-style: solid;
+  color: var(--glass-text);
+}
+
+.peach-react [data-filter-tag] [data-count-badge] {
+  color: var(--glass-text-secondary);
+}
+.peach-react [data-filter-tag-strip] {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 7px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.peach-react [data-filter-tags-skeleton] { overflow: hidden; pointer-events: none; }
+@media (max-width: 760px) {
+  .peach-react [data-catalog-scroll] > [data-filter-tag-strip],
+  .peach-react [data-entity-tags] > [data-filter-tag-strip] { flex: none; overflow: visible; }
+}
+.peach-react [data-filter-glass] [data-filter-tag-strip][data-skeleton] {
+  flex: 1 1 auto;
+  overflow: clip;
+}
+/* 查找框聚焦或包含搜索词时使用高亮玻璃，其他筛选输入框只在聚焦时高亮。查找框是 Board 的 SearchField：
+   外层 `[data-filter-search]` 管它在下排里占多宽，玻璃面画在 SearchField 的外壳（`role="group"`）上。 */
+.peach-react :is([data-filter-search] [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]):where(:not([data-invalid])) {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  outline: 0;
+  background: color-mix(in srgb, var(--glass-pick-fill) 42%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glass-rim) 46%, transparent);
+  color: var(--glass-text);
+  cursor: text;
+  transition: background-color .12s ease, box-shadow .12s ease;
+}
+.peach-react [data-filter-search] {
+  display: flex;
+  flex: 0 1 176px;
+  min-width: 112px;
+  transition: flex-basis .26s cubic-bezier(.22, 1, .36, 1), min-width .26s cubic-bezier(.22, 1, .36, 1);
+}
+.peach-react [data-filter-search] [role="group"] {
+  padding: 0 6px 0 4px;
+  transition: background-color .12s ease, box-shadow .12s ease, padding .26s cubic-bezier(.22, 1, .36, 1);
+}
+.peach-react [data-filter-search] [role="group"]:where(:not([data-invalid])) { border-radius: var(--pill-radius); }
+/* 点进去变长：聚焦时放到 248px，下排挤的时候也至少撑到 176px，离开且没词再收回去。`data-open` 比失焦晚
+   0.2s 摘掉：点旁边的键时框在按下那一刻就失焦，立刻收会把那枚键从指针下挪走，这一下点空。 */
+.peach-react [data-filter-search]:is(:focus-within, [data-open]) { flex-basis: 248px; min-width: 176px; }
+.peach-react :is([data-filter-search] [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]):not([data-invalid]):hover {
+  background: color-mix(in srgb, var(--glass-pick-fill) 70%, transparent);
+}
+.peach-react :is([data-filter-search]:is(:focus-within, [data-filled]) [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]:focus-within):not([data-invalid]) {
+  background: linear-gradient(180deg, var(--glass-sheen), transparent 62%), var(--glass-pick-fill);
+  box-shadow: inset 0 0 0 1px var(--glass-rim), var(--glass-pick-shadow);
+}
+.peach-react :is([data-filter-search] [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]):focus-within { outline: 2px solid var(--color-border-focus-ring); outline-offset: 1px; }
+.peach-react [data-filter-search] [role="group"] svg { color: var(--glass-text-secondary); }
+.peach-react :is([data-filter-search] input, :where([data-glass-filter-fields] [data-input-size]) > [data-rac] input) {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+}
+/* 框里的两枚图标与下排图标键同一套：放大镜 16px 描边字形，起点离框边 10px，与文字隔 6px；清除键是
+   20px 的透明方键，细 ×（7px 宽、1.17px 线），悬停才垫底色。SearchField 自带的是 20px 放大镜和 16px
+   实心圆底 ×，尺寸在这里改回，Board 副本不动。筛选条把条里的按钮统一撑到紧凑档高度（`styles.css`），
+   清除键要单独钉住 20px。 */
+.peach-react [data-filter-search] [role="group"] > * { gap: 6px; }
+.peach-react [data-filter-search] [role="group"] > * > * > span:first-child { width: 16px; height: 16px; margin-inline: 6px 4px; }
+.peach-react [data-filter-search] [role="group"] > * > * > span:first-child > svg { width: 16px; height: 16px; }
+.peach-react [data-filter-search] [role="group"] button {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  margin: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--glass-text-secondary);
+}
+.peach-react [data-filter-search] [role="group"] button:hover { background: var(--glass-control-hover); color: var(--glass-text); }
+/* CloseButton 的 × 画在 6.8 单位的 viewBox 里：放到 8.4px 显示时两笔跨 7px，线宽按比例折成 0.95 单位。 */
+.peach-react [data-filter-search] [role="group"] button svg { width: 8.4px; height: 8.4px; color: inherit; }
+.peach-react [data-filter-search] [role="group"] button path { stroke-width: .95; }
+/* 收起的那一档：只剩放大镜，框本身不占地方但仍可聚焦，点这枚键或 Tab 到它就展开。收起时一定没词，
+   SearchField 的清除键不占位。 */
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) { flex-basis: 32px; min-width: 32px; }
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) [role="group"] { padding: 0; cursor: pointer; }
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) [role="group"] > * > * { justify-content: center; gap: 0; }
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) [role="group"] > * > * > span { margin: 0; }
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) [role="group"] button { display: none; }
+.peach-react [data-filter-search][data-compact]:not(:focus-within, [data-open], [data-filled]) input { flex: 0 0 0; width: 0; opacity: 0; }
+.peach-react :is([data-filter-search] input, :where([data-glass-filter-fields] [data-input-size]) > [data-rac] input):not([aria-invalid="true"])::placeholder {
+  color: var(--glass-text-secondary); opacity: 1;
+}
+:root:not(.dark) .peach-react :is([data-filter-search]:not([data-filled]) [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]):not([data-invalid], :focus-within) {
+  background: var(--glass-control-subtle);
+  box-shadow: inset 0 0 0 1px var(--field-ring);
+}
+:root:not(.dark) .peach-react :is([data-filter-search]:not([data-filled]) [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]):not([data-invalid], :focus-within):hover {
+  background: var(--glass-control-hover);
+}
+@media (width < 761px) {
+  /* 小于 16px 的输入框聚焦时手机浏览器会把整页放大。 */
+  .peach-react [data-filter-search] { flex-basis: 148px; }
+  .peach-react [data-filter-search]:is(:focus-within, [data-open]) { flex-basis: 200px; min-width: 148px; }
+  .peach-react :is([data-filter-search] input, :where([data-glass-filter-fields] [data-input-size]) > [data-rac] input) { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .peach-react :is([data-filter-search], [data-filter-search] [role="group"], :where([data-glass-filter-fields] [data-input-size]) > [data-rac]) { transition: none; }
+}

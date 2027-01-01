@@ -7,28 +7,42 @@
  * 地址、密钥不单独列成读数：它们只在那段配置里有用，抄两处只会抄漏一处。整段由服务端
  * 拼（`peach.push_discovery.clouddrive_config`）。
  *
- * 前缀怎么算合法、根是不是已声明过，同样由服务端判；这一页只把那句原因显示出来。
- *
  * 整块只有一种行：读数写在它所属那个开关的说明里，配置通过共用代码块展示与复制，
  * 前缀表排在最后。读数与配置跟着各自的开关收起：网盘通道关着时那段配置指向一件不会
  * 发生的事；本机监视在总开关关着时读作「没有运行」，分不出是没开还是坏了。 */
-import { useState, type FormEvent } from 'react';
-import { RiDeleteBinLine } from '@remixicon/react';
+import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { DeleteIcon } from '../components/action-icons';
 
-import { SettingsRow } from '@/components/application/settings/settings-rows';
+import { SettingsRow } from '../components/settings-row';
 import { Button } from '@/components/base/buttons/button';
 import { Input } from '@/components/base/input/input';
-import { Select, SelectItem } from '@/components/base/select/select';
+import { Select, SelectItem } from '../components/select';
 import { Switch } from '@/components/base/switch/switch';
+import { StatusLabel } from '../components/status-label';
 
 import { apiSend, errorMessage } from '../../api';
 import type { PushDiscoveryPrefix, PushDiscoveryState } from '../bundle';
 import { CodeBlock } from '../components/code-block';
+import { FieldErrorText } from '../components/configuration-fields';
+import { Note } from '../components/note';
 import { Disclosure, ErrorText, FieldLabel, Footer, Help, Rows, Section, Stack } from './section';
 import { busyProps, useAction } from './use-action';
+import { codedText, serverLabel } from '../../core/server-text';
+import { joinList, t } from '../../i18n';
+import { normaliseCloudPrefix, useFieldValidation } from './field-validation';
 
 const SAVE_URL = '/api/configuration/push-discovery';
 const SECRET_URL = '/api/configuration/push-discovery/secret';
+
+function DiscoveryStatusRow({ label, help, status, children }: {
+  label: string; help: string; status?: string; children: ReactNode;
+}) {
+  return (
+    <SettingsRow label={label} description={<><span>{help}</span>{status ? <span className="block">{status}</span> : null}</>}>
+      {children}
+    </SettingsRow>
+  );
+}
 
 export function PushDiscoveryForm({ initial, receipt }: {
   initial: PushDiscoveryState;
@@ -39,6 +53,8 @@ export function PushDiscoveryForm({ initial, receipt }: {
   const [failure, setFailure] = useState('');
   const action = useAction();
   const roots = state.media_roots;
+  const validation = useFieldValidation<string>();
+  const errorId = useId();
   /* 读数说的是服务端此刻在跑什么，所以按已保存的开关收放：拨一下开关它们就跟着出现的话，
      写的还是上一次的状态，「本机文件夹监视 · 没有运行」会被读成「打开了也没用」。
      要填的东西（前缀表）反过来跟着拨到哪儿走，否则得先保存一次才能填。 */
@@ -57,102 +73,140 @@ export function PushDiscoveryForm({ initial, receipt }: {
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const errors: Record<string, string> = {};
+    const seen = new Set<string>();
+    for (const [index, row] of rows.entries()) {
+      const prefix = normaliseCloudPrefix(row.prefix);
+      const root = row.root.trim();
+      if (!root) {
+        errors[`root-${index}`] = t(roots.length ? 'settings:pushDiscovery.chooseMediaRoot' : 'settings:pushDiscovery.addMediaRoot');
+      } else if (!roots.some(known => known.toLowerCase() === root.toLowerCase())) {
+        errors[`root-${index}`] = serverLabel(roots.length ? 'errors.pushDiscovery.undeclaredRoot' : 'errors.pushDiscovery.noDeclaredRoots',
+          '', { root, known: roots });
+      }
+      if (prefix === '/') {
+        errors[`prefix-${index}`] = t('settings:pushDiscovery.concretePrefix');
+      } else {
+        if (seen.has(prefix)) errors[`prefix-${index}`] = serverLabel('errors.pushDiscovery.duplicatePrefix', '', { prefix });
+        seen.add(prefix);
+      }
+    }
+    setFailure('');
+    if (!validation.check(event.currentTarget, errors)) return;
     const body = {
       enabled: state.enabled, watch_local: state.watch_local, cloud: state.cloud, prefixes: rows,
     };
     void action.run('save', (signal) => apiSend<PushDiscoveryState>(SAVE_URL, body, 'POST', signal),
-      (next) => settle(next, '已保存配置'), (cause) => setFailure(errorMessage(cause)));
+      (next) => settle(next, t('settings:shared.settingsSaved')), (cause) => setFailure(errorMessage(cause)));
   };
 
   const rotate = () => {
     void action.run('secret', (signal) => apiSend<PushDiscoveryState>(SECRET_URL, {}, 'POST', signal),
-      (next) => settle(next, '已更换共享密钥'), (cause) => setFailure(errorMessage(cause)));
+      (next) => settle(next, t('settings:pushDiscovery.secretRotated')), (cause) => setFailure(errorMessage(cause)));
   };
 
-  const ingested = `已入库 ${live.queue.ingested} 个文件`
-    + (live.queue.pending ? `，队列里还有 ${live.queue.pending} 条` : '');
+  const ingested = [
+    t('settings:pushDiscovery.ingestedCount', { count: live.queue.ingested }),
+    live.queue.failed ? t('settings:pushDiscovery.failedCount', { count: live.queue.failed }) : '',
+    live.queue.pending ? t('settings:pushDiscovery.pendingCount', { count: live.queue.pending }) : '',
+  ].filter(Boolean).join(t('shell:format.clauseSeparator'));
   const watching = live.local_running
-    ? `正在监视 ${live.local_roots.join('、')}` : live.local_message || '没有运行';
+    ? t('settings:pushDiscovery.monitoring', { paths: joinList(live.local_roots) }) : (live.local_message ? codedText(live, 'local_message') : '') || t('settings:pushDiscovery.notRunningDetail');
 
   return (
-    <Section title="推送发现" onSubmit={submit}>
+    <Section id="pushDiscovery" guide="discovery" title={t('settings:fileDiscovery.title')} onSubmit={submit}>
+      <Stack>
+        <div className="flex flex-wrap items-center gap-2"><span className="text-body-regular text-text-secondary">{t('settings:pushDiscovery.localMonitoring')}</span>
+          <StatusLabel tone={!live.enabled || !live.watch_local ? 'neutral' : live.local_running ? 'progress' : 'warning'}>{!live.enabled || !live.watch_local ? t('settings:shared.notEnabled') : live.local_running ? t('settings:shared.running') : t('settings:pushDiscovery.notRunning')}</StatusLabel></div>
+      </Stack>
       <Rows>
-        <SettingsRow label="新文件落地就入库" description={live.enabled ? ingested : undefined}>
-          <Switch aria-label="新文件落地就入库" isSelected={state.enabled} isDisabled={!state.available}
+        <DiscoveryStatusRow label={t('settings:fileDiscovery.autoImport')} help={t('settings:fileDiscovery.autoImportHelp')}
+          status={live.enabled ? ingested : undefined}>
+          <Switch aria-label={t('settings:fileDiscovery.autoImport')} isSelected={state.enabled} isDisabled={!state.available}
             onChange={(enabled) => setState({ ...state, enabled })} />
-        </SettingsRow>
-        <SettingsRow label="监视本机文件夹" description={live.enabled && live.watch_local ? watching : undefined}>
-          <Switch aria-label="监视本机文件夹" isSelected={state.watch_local}
+        </DiscoveryStatusRow>
+        <DiscoveryStatusRow label={t('settings:fileDiscovery.monitorLocal')} help={t('settings:fileDiscovery.monitorLocalHelp')}
+          status={live.enabled && live.watch_local ? watching : undefined}>
+          <Switch aria-label={t('settings:fileDiscovery.monitorLocal')} isSelected={state.watch_local}
             isDisabled={!state.available || !state.enabled}
             onChange={(watchLocal) => setState({ ...state, watch_local: watchLocal })} />
-        </SettingsRow>
-        <SettingsRow label="接收 CloudDrive2 通知">
-          <Switch aria-label="接收 CloudDrive2 通知" isSelected={state.cloud}
+        </DiscoveryStatusRow>
+        <SettingsRow label={t('settings:fileDiscovery.cloudNotify')} description={t('settings:fileDiscovery.cloudNotifyHelp')}>
+          <Switch aria-label={t('settings:fileDiscovery.cloudNotify')} isSelected={state.cloud}
             isDisabled={!state.available || !state.enabled}
             onChange={(cloud) => setState({ ...state, cloud })} />
         </SettingsRow>
-        {live.enabled && live.cloud ? (
-          <SettingsRow label="Webhook 配置" description={live.config_toml
-            ? '贴进 CloudDrive2「设置 → Webhooks」，需要会员；更换密钥后要重贴。'
-            : live.origin
-              ? '还没有共享密钥，保存配置后生成。'
-              : '要先有 CloudDrive2 能访问的 HTTPS 地址才能生成。'}>
-          </SettingsRow>
-        ) : null}
       </Rows>
-      {live.enabled && live.cloud && live.config_toml ? (
+      {/* 原因是服务端记下的最近一次入库异常，下一个文件入库成功时清空；漏掉的那个文件由
+          定期全量扫描补上，所以这里只报原因，不给重试。 */}
+      {live.enabled && live.queue.last_error ? (
         <Stack divided>
-          <div className="flex flex-col gap-3">
-            {/* 收起来是因为抄它的人不用读它：三十行里只有地址和密钥两处跟这台机器有关，
-                两处都已经填好了。展开是留给要核对推到哪儿的那一次。 */}
-            <Disclosure summary="查看配置">
-              <CodeBlock code={live.config_toml} language="toml" label="CloudDrive2 配置" bounded={false} copyLabel="复制配置"
-                onCopy={() => receipt('已复制 CloudDrive2 配置')} />
-              <Help>Windows 桌面版粘贴后显示「无效」时，把这段存成 .toml 文件，放进
-                %LOCALAPPDATA%\CloudDrive.WinUI\webhooks\ 目录。</Help>
-            </Disclosure>
-          </div>
+          <Note tone="error" title={t('settings:pushDiscovery.lastImportFailed')}>{live.queue.last_error}</Note>
         </Stack>
       ) : null}
-      {state.enabled && state.cloud ? (
+      {live.enabled && live.cloud ? (
         <Stack divided>
+          <div className="flex flex-col gap-1">
+            <FieldLabel>{t('settings:fileDiscovery.webhookConfig')}</FieldLabel>
+            <Help>{live.config_toml ? t('settings:pushDiscovery.webhookHelp')
+              : live.origin ? t('settings:pushDiscovery.noSecret') : t('settings:pushDiscovery.needsLanUrl')}</Help>
+          </div>
+          {live.config_toml ? <Disclosure summary={t('settings:fileDiscovery.viewConfig')}>
+              <CodeBlock code={live.config_toml} language="toml" label={t('settings:pushDiscovery.configLabel')} bounded={false} copyLabel={t('settings:pushDiscovery.copyConfig')}
+                onCopy={() => receipt(t('settings:pushDiscovery.configCopied'))} />
+              <Help>{t('settings:pushDiscovery.invalidPasteHelp')}</Help>
+            </Disclosure> : null}
+        </Stack>
+      ) : null}
+      {/* 前缀表不只给云通知用：云下载按它推出网盘目标目录与落地路径，开关关着也在生效，所以一直摆出来。 */}
+      <Stack divided>
           <div className="flex flex-col gap-3">
-            <FieldLabel>云端路径前缀</FieldLabel>
-            <div role="group" aria-label="云端路径前缀" className="flex flex-col gap-3">
-              {rows.map((row, index) => (
-                <div key={index} className="flex items-start gap-2">
-                  <Input className="min-w-0 flex-1" aria-label={`云端路径前缀 ${index + 1}`}
-                    placeholder="/115" autoComplete="off" maxLength={200} value={row.prefix}
-                    onChange={(prefix) => edit(index, { prefix })} />
-                  <Select aria-label={`前缀 ${index + 1} 对应的媒体根`} selectedKey={row.root}
-                    onSelectionChange={(key) => { if (key !== null) edit(index, { root: String(key) }); }}>
-                    {roots.map((root) => <SelectItem key={root} id={root}>{root}</SelectItem>)}
-                  </Select>
-                  <Button variant="danger" iconOnly leadingIcon={RiDeleteBinLine} aria-label="移除这一条"
-                    onClick={() => setRows((list) => list.filter((_row, i) => i !== index))} />
-                </div>
-              ))}
+            <FieldLabel>{t('settings:pushDiscovery.cloudPrefixes')}</FieldLabel>
+          <Help><span data-copy-key="settings.pushDiscovery.cloudPrefixesHelp">{t('settings:pushDiscovery.cloudPrefixesHelp')}</span></Help>
+            <div role="group" aria-label={t('settings:pushDiscovery.cloudPrefixes')} className="flex flex-col gap-3">
+              {rows.map((row, index) => {
+                const prefixField = `prefix-${index}`;
+                const rootField = `root-${index}`;
+                const prefixError = validation.errors[prefixField];
+                const rootError = validation.errors[rootField];
+                return <div key={index} className="flex items-start gap-2">
+                  <Input className="min-w-0 flex-1" aria-label={t('settings:pushDiscovery.prefixLabel', { index: index + 1 })}
+                    placeholder="/115open/Peach" autoComplete="off" maxLength={200} value={row.prefix}
+                    data-settings-field={prefixField} validationBehavior="aria" isInvalid={Boolean(prefixError)} hint={prefixError}
+                    onChange={(prefix) => { edit(index, { prefix }); validation.clear(); }} />
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <Select aria-label={t('settings:pushDiscovery.prefixRootLabel', { index: index + 1 })} prefix={t('settings:pushDiscovery.mapsTo')} selectedKey={row.root || null}
+                      placeholder={t('settings:pushDiscovery.chooseMediaRoot')}
+                      data-settings-field={rootField} validationBehavior="aria" isInvalid={Boolean(rootError)}
+                      aria-describedby={rootError ? `${errorId}-${index}` : undefined}
+                      onSelectionChange={(key) => { if (key !== null) { edit(index, { root: String(key) }); validation.clear(); } }}>
+                      {roots.map((root) => <SelectItem key={root} id={root} glyph="folder-open">{root}</SelectItem>)}
+                    </Select>
+                    {rootError ? <FieldErrorText id={`${errorId}-${index}`} role="alert">{rootError}</FieldErrorText> : null}
+                  </div>
+                  <Button variant="secondary" iconOnly leadingIcon={DeleteIcon} aria-label={t('settings:pushDiscovery.removeRow')}
+                    onClick={() => { setRows((list) => list.filter((_row, i) => i !== index)); validation.clear(); }} />
+                </div>;
+              })}
             </div>
             <div>
-              <Button variant="secondary" size="small"
-                onClick={() => setRows((list) => [...list, { prefix: '', root: roots[0] ?? '' }])}>
-                添加前缀
+              <Button variant="secondary"
+                onClick={() => setRows((list) => [...list, { prefix: '', root: roots.length === 1 ? roots[0]! : '' }])}>
+                {t('settings:pushDiscovery.addPrefix')}
               </Button>
             </div>
           </div>
-        </Stack>
-      ) : null}
-      {/* 保存失败的原因归这一块，不跟着前缀表一起收起：域名或前缀写坏时那张表可能正好
-          没在屏上，而失败的正是刚按下的那颗「保存配置」。 */}
+      </Stack>
+      {/* 保存失败的原因单独一块：域名或前缀写坏时，失败的正是刚按下的那颗「保存配置」。 */}
       {failure || action.error
         ? <Stack divided><ErrorText>{failure || action.error}</ErrorText></Stack> : null}
       <Footer>
         {live.enabled && live.cloud && live.config_toml ? (
           <Button variant="secondary" onClick={rotate} disabled={!state.available}
-            {...busyProps(action.busy === 'secret')}>更换密钥</Button>
+            {...busyProps(action.busy === 'secret')}>{t('settings:fileDiscovery.rotateSecret')}</Button>
         ) : null}
         <Button type="submit" disabled={!state.available} {...busyProps(action.busy === 'save')}>
-          保存配置
+          {t('settings:shared.saveSettings')}
         </Button>
       </Footer>
     </Section>

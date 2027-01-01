@@ -13,11 +13,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -29,6 +32,7 @@ from .config import (
     COVER_DIR,
     DATA_ROOT,
     GENERATED_DIR,
+    MEDIA_ROOT_DECLARATIONS,
     SECRETS_DIR,
     SHARED_CREDENTIAL_ROOT,
     SOURCES_DIR,
@@ -43,8 +47,30 @@ from .media import normalized_path
 # `previews` 是取图那一侧，不是 web 域处理器：依赖方向仍然只有一个走法。落盘名的
 # 规则必须和 `/logo` 用的是同一个函数，否则可用性判定迟早和取图对不上。
 from .previews import ENTITY_IMAGE_KINDS, LOGO_VARIANTS, entity_image_key, logo_key
-from .repository import LedgerDatabase
+from .repository import LedgerDatabase, writing_in_background
 from .task_runs import TaskRunStore
+
+LOGGER = logging.getLogger(__name__)
+
+#: 当前读请求的账本版本快照，见 `WebContract.revision_snapshot`；不在请求里时为 None，每次现读。
+_REVISION_SNAPSHOT: ContextVar[dict | None] = ContextVar("peach_revision_snapshot", default=None)
+_FRESH_AGGREGATES: ContextVar[bool] = ContextVar('peach_fresh_aggregates', default=False)
+
+
+@contextmanager
+def revision_snapshot():
+    """这一段里各表版本只读一次（一个读请求用一份）。
+
+    一次页面请求要核对十几个聚合缓存，每个都单独开连接读一遍版本表；账本表多、触发器多，
+    光是开连接、载入表结构就要十几毫秒一次。本进程有提交时（`cache_generation` 变了）
+    快照作废重读：请求里自己写过的，后面的缓存照样认得出来。快照记着是哪个契约读的，
+    换了契约也重读。
+    """
+    token = _REVISION_SNAPSHOT.set({})
+    try:
+        yield
+    finally:
+        _REVISION_SNAPSHOT.reset(token)
 
 
 class AvatarRootIndex(NamedTuple):
@@ -65,6 +91,17 @@ class AvatarRootIndex(NamedTuple):
 FAVICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0B0B0D"/><defs><linearGradient id="pg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9A76"/><stop offset="1" stop-color="#F2557B"/></linearGradient></defs><path d="M16 28c-5.7 0-9.7-3.6-9.7-8.6 0-4.3 2.8-7.6 6.5-7.6 1.4 0 2.4.5 3.2 1.1.8-.6 1.8-1.1 3.2-1.1 3.7 0 6.5 3.3 6.5 7.6C25.7 24.4 21.7 28 16 28z" fill="url(#pg)"/><path d="M16 13.4V27" stroke="#0B0B0D" stroke-width="1.1" opacity=".3" stroke-linecap="round"/><path d="M17.1 11.7c.6-2.8 2.8-4.6 5.6-4.8-.2 2.8-2.2 4.7-5.6 4.8z" fill="#5FB95F"/><path d="M16 11.9c0-1.9.5-3.4 1.5-4.5" stroke="#8A5A3B" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>')
 
 CACHE_TTL = 90
+
+#: 目录时间距今不足这么久算「还在写」，那时扫出的目录索引只缓存 `SETTLE_TTL` 秒。
+#: 见 `WebContract._directory_index`。
+SETTLE_SECONDS = 2
+SETTLE_TTL = 1.0
+
+#: 封面目录里参与索引判定的边车后缀，和 `.jpg` 一起在一次 `os.scandir` 里收齐时间与大小。
+_COVER_SIDECAR_SUFFIXES = (".face.json", jav_poster_crop.SIDECAR_SUFFIX, ".scraping.json")
+
+#: `cached()` 的聚合缓存最多留这么多个键，最久没用的先淘汰。
+CACHE_KEYS = 192
 
 
 def path_version(path: Path) -> int | None:
@@ -158,48 +195,66 @@ class WebContract:
         self.taste_history_manifest = (Path(taste_history_manifest)
                                        if taste_history_manifest is not None
                                        else STATE_DIR / "taste-history" / "manifest.json")
-        self.database = database or LedgerDatabase(db_path)
+        self.database = database or LedgerDatabase(db_path, media_roots=MEDIA_ROOT_DECLARATIONS)
         self.db_path = self.database.db_path
         self.snapshot_root = Path(snapshot_root) if snapshot_root is not None else None
         #: 键 → (算出时刻, 输入版本, 结果)，见 `cached()`。
         self.cache: OrderedDict[str, tuple[float, object, object]] = OrderedDict()
         self.cache_lock = threading.Lock()
         #: 按资产取键的读缓存，LRU 限界。键空间不封闭的场景走这里，见 `cached_lru()`。
-        self.keyed_cache: OrderedDict[str, tuple[float, object]] = OrderedDict()
+        self.keyed_cache: OrderedDict[str, tuple[float, object, object]] = OrderedDict()
+        #: 封面索引的单档缓存：casefold(归一番号) → (文件时间与大小戳, 索引项或 None)。
+        self._cover_entries: dict[str, tuple[tuple, dict | None]] = {}
         #: 每次 cache_bust 递增。在途计算据此判断自己出发后缓存是否失效过。
         self.cache_generation = 0
         self.revision_cache_keys: set[str] = set()
         self.aggregate_locks: dict[str, threading.RLock] = {}
+        #: 每个缓存键那一份结果出发时的 `cache_generation`；判它有没有包含最近一次前台写入。
+        self.cache_started: dict[str, int] = {}
+        #: 最近一次前台提交（不是 `repository.in_background` 包过的线程）之后的 `cache_generation`。
+        self.foreground_generation = 0
+        #: 最近一次后台提交之后的 `cache_generation`。进程外的写不经提交通知，两个数都不动。
+        self.background_generation = 0
+        #: 后台重算写回新值的次数，按那份结果读到的表各记一次，随结果版本下发，页面据此再取一次
+        #: （ADR-0146）。按表记而不是一个总数：写回一份封面统计不该让关注、发现几组页面也跟着重取。
+        self.cache_landed: dict[str, int] = {}
+        #: `/api/result-updates` 上一次下发的结果版本，见 `web_tasks.q_result_updates` 的节流。
+        self.published_versions: tuple[float, dict, int] | None = None
+        self.stale_refreshing: set[str] = set()
+        self._stale_refresher = None
         self.follow_check_lock = threading.Lock()
         #: 任务中心。每个后台任务的开始、进度与结束都写这一张表，`/tasks` 只读它。
         #: 只读端由 `api` 关掉写入：那边的账本是复制来的，写一行就是一处合不回去的分叉。
         self.task_runs = TaskRunStore(self.database)
-        #: 云下载后处理复用 Web 层的垃圾评分与整理设置，但核心后继不反向依赖 Web。
-        #: `api` 作为组合根接入真实实现；裸契约用于单元测试时保持无副作用。
-        self.download_junk_candidates = lambda: []
+        #: 整理设置由组合根注入；垃圾检查由扫描和后处理共用领域规则。
         self.download_organize_templates = lambda: {}
         #: 后继调度（ADR-0040）。导入 `avatar_followup` 就是它的登记动作：调度器本身
         #: 不认识任何一种后继，登记表在 `followups.REGISTRY` 里。
         from . import avatar_followup  # noqa: F401  登记补头像后继
-        from . import creator_identity_followup  # noqa: F401  登记查创作者身份后继
+        from . import creator_identity_followup  # noqa: F401  登记创作者身份查找后继
         from . import download_postprocess  # noqa: F401  登记云下载后处理
-        from . import feed_followup  # noqa: F401  登记取新作资料后继
+        from . import feed_followup  # noqa: F401  登记新作资料采集后继
         from . import follow_creators  # noqa: F401  登记关注作者建档后继
         from . import performer_alias_followup  # noqa: F401  登记补女优别名后继
         from . import performer_profile_followup  # noqa: F401  登记补女优资料后继
-        from . import sample_followup  # noqa: F401  登记补番号样张后继
+        from . import sample_followup  # noqa: F401  登记番号样张采集后继
         from . import seed_followup  # noqa: F401  登记导入实体种子后继
-        from . import studio_followup  # noqa: F401  登记补厂牌官网与标识后继
+        from . import studio_followup  # noqa: F401  登记厂牌官网与标识补全后继
         from .followups import FollowupRunner
         self.followups = FollowupRunner(self)
         self.follow_job = self._job("PeachFollowCheckJob", "follow-check")
         self.feed_job = self._job("PeachFeedCheckJob", "feed-check")
         self.want_job = self._job("PeachWantScrapeJob", "want-scrape")
+        self.want_search_job = self._job("PeachWantSearchJob", "want-search")
+        #: 想要定时查找因来源失败停下后，下一轮最早何时起（`time.monotonic()`）；None 是没在歇。
+        self.want_search_resume_at = None
         self.follow_resolve_job = self._job("PeachFollowResolveJob", "follow-resolve")
         self.taste_refresh_job = self._job("PeachTasteRefreshJob", "taste-refresh")
         self.link_prune_job = self._job("PeachLinkPruneJob", "link-prune")
         self.scraping_cover_job = self._job("PeachScrapingCoverJob", "scraping-cover")
         self.amane_bridge_job = self._job("PeachAmaneBridgeJob", "amane-bridge")
+        self.source_check_job = self._job("PeachSourceCheckJob", "source-check")
+        self.face_models_job = self._job("PeachFaceModelsJob", "face-models")
         self.library_processing_job = self._job(
             "PeachLibraryProcessingJob", "library-processing")
         self.thumbnail_job = self._job(
@@ -215,6 +270,9 @@ class WebContract:
         #: 订阅源的定时拉取（ADR-0042）。与追更共用 `follow_scheduler` 那一个实现，
         #: 只是各占一个 job id 与一份状态文件；由 `api` 在装配时接上。
         self.feed_scheduler = None
+        #: 定时拉取上一次派存量后继的时刻（`time.monotonic()`）；None 是本进程还没派过
+        #: （`web_feeds.STOCK_INTERVAL`）。
+        self.feed_stock_planned_at = None
         #: 云下载（`downloads.DownloadService`），由 `api` 在装配时接上；没接上时
         #: `/api/downloads` 回「云下载没有启用」。
         self.downloads = None
@@ -248,7 +306,9 @@ class WebContract:
         `w_review_decision` 调 `cache_bust`；旧实现照样把批准前的快照写回去，
         于是用户批准完刷新，看到的还是批准前的列表，而且持续整整一个 TTL。
 
-        用代次挡住：写回前确认这期间没有失效过，否则丢弃这次结果。
+        用代次挡住：写回前确认这期间没有失效过，否则丢弃这次结果。按版本核验的键
+        （`revision_cache_keys`）不挡：版本在计算前读好，期间有写入，下一次读到新版本
+        照样重算；挡掉它们只会让长任务频繁提交时上秒的计算永远存不进去，每个读者各算一遍。
         """
         now = time.monotonic()
         with self.cache_lock:
@@ -259,32 +319,56 @@ class WebContract:
             generation = self.cache_generation
         value = fn()
         with self.cache_lock:
-            if generation == self.cache_generation:
+            if generation == self.cache_generation or key in self.revision_cache_keys:
                 # 时间戳沿用进入时的 now：算得比 TTL 还久的结果直接算过期，
                 # 宁可下次重算，也不要把一份已经旧了的数据当新的用。
                 self.cache[key] = (now, version, value)
+                self.cache_started[key] = generation
                 self.cache.move_to_end(key)
-                while len(self.cache) > 192:
-                    self.cache.popitem(last=False)
+                while len(self.cache) > CACHE_KEYS:
+                    evicted, _ = self.cache.popitem(last=False)
+                    self.cache_started.pop(evicted, None)
+                    # 键空间不封闭的聚合（按作者、按筛选口径）的锁和登记跟着结果一起走，
+                    # 否则这两份只增不减。正被别的线程拿着的锁摘掉也无妨，持有者手里还有它；
+                    # 同键再来时 `cached_until_changed` 会重新登记。
+                    self.revision_cache_keys.discard(evicted)
+                    self.aggregate_locks.pop(evicted, None)
         return value
 
-    def cached_lru(self, key, fn, *, maxsize: int = 192, ttl: float = CACHE_TTL):
+    def cached_for(self, key, fn, *, ttl: float):
+        """只按时间过期、不随提交通知清掉的缓存，给允许旧上几分钟的结果用（搜索推荐池）。
+
+        `cached` 的键每次提交都被 `cache_bust` 清掉；后台任务每几秒提交一次时，这类结果等于没有缓存。
+        """
+        with self.cache_lock:
+            self.revision_cache_keys.add(key)
+        return self.cached(key, fn, ttl=ttl)
+
+    def cached_lru(self, key, fn, *, maxsize: int = 192, ttl: float = CACHE_TTL, tables=None, inputs=()):
         """带 TTL 的 LRU 读缓存，给键空间不封闭的场景用（`/api/related` 按资产取键）。
 
         与聚合缓存分开计量，容量和 TTL 可由调用方指定。计算在锁外进行，
         计算期间发生提交或显式失效时，结果不进入缓存。
+
+        给了 `tables`（结果读到的账本表）时改按这些表的版本与 `inputs` 核验：提交通知不清它，
+        计算期间有提交也照样写回（版本在计算前读好，期间有写入，下一次读到新版本照样重算）。
+        后台任务每几秒提交一次时，不按版本核验的结果几乎存不住，算得比提交间隔慢的永远写不进。
         """
         now = time.monotonic()
+        version = None
+        if tables is not None:
+            revision = self.ledger_revision(tables)
+            version = None if revision is None else (revision, *inputs)
         with self.cache_lock:
             hit = self.keyed_cache.get(key)
-            if hit and now - hit[0] < ttl:
+            if hit and now - hit[0] < ttl and hit[1] == version:
                 self.keyed_cache.move_to_end(key)
-                return hit[1]
+                return hit[2]
             generation = self.cache_generation
         value = fn()
         with self.cache_lock:
-            if generation == self.cache_generation:
-                self.keyed_cache[key] = (now, value)
+            if generation == self.cache_generation or version is not None:
+                self.keyed_cache[key] = (now, version, value)
                 self.keyed_cache.move_to_end(key)
                 while len(self.keyed_cache) > maxsize:
                     self.keyed_cache.popitem(last=False)
@@ -294,40 +378,133 @@ class WebContract:
         """账本版本号：`ledger_revision` 各行之和（migration 0038）。
 
         每张账本表的增删改都由触发器给自己那一行加一，不论写的是服务、CLI 脚本还是
-        账本同步，所以这个数变了就是账本变了。任务中心的心跳不挂触发器。库还没迁移到
+        账本同步，所以这个数变了就是账本变了。任务中心的心跳不挂触发器；播放心跳只改的
+        观看进度列不推 asset 的版本（migration 0054）。库还没迁移到
         0038（或根本没有库）时返回 None。
         `tables` 非空时只累计这些表的版本。
         """
+        revisions = self._table_revisions()
+        if revisions is None:
+            return None
+        if not tables:
+            return sum(revisions.values())
+        return sum(revisions.get(table, revisions.get('asset', 0) if table == 'asset_catalog' else 0)
+                   for table in set(tables))
+
+    def ledger_tables_except(self, excluded) -> tuple[str, ...]:
+        """登记了版本的账本表，去掉 `excluded`：聚合读的表太多、列不全时，按「除这几张以外」声明依赖。
+        读不到版本表时为空，`cached_until_changed` 随之退回整本账本的版本。"""
+        revisions = self._table_revisions()
+        if revisions is None:
+            return ()
+        return tuple(table for table in sorted(revisions) if table not in excluded)
+
+    def _table_revisions(self) -> dict[str, int] | None:
+        snapshot = _REVISION_SNAPSHOT.get()
+        if (snapshot is not None and snapshot.get("contract") is self
+                and snapshot.get("generation") == self.cache_generation):
+            return snapshot["revisions"]
+        generation = self.cache_generation
         try:
             with self.read_connection() as connection:
-                clause = " WHERE tbl IN (" + ','.join('?' for _ in tables) + ")" if tables else ''
-                row = connection.execute("SELECT total(n) FROM ledger_revision" + clause, tables).fetchone()
+                revisions = {str(table): int(count) for table, count in connection.execute(
+                    "SELECT tbl, total(n) FROM ledger_revision GROUP BY tbl")}
         except sqlite3.Error:
-            return None
-        return int(row[0])
+            revisions = None
+        if snapshot is not None:
+            snapshot.update(contract=self, generation=generation, revisions=revisions)
+        return revisions
 
-    def cached_until_changed(self, key: str, fn, *inputs, tables=()):
+    def cached_until_changed(self, key: str, fn, *inputs, tables=(), allow_stale=True):
         """只读账本聚合的缓存：账本版本号与 `inputs` 都没变就一直命中，不按时间过期。
 
         `inputs` 是聚合读到的账本之外的东西的版本（候选目录、头像目录、浏览历史库），
         由调用方给出：漏一样，那一样变了页面就一直是旧的。版本号在计算前读，计算期间
         有进程外的写，结果记在旧版本下，下一次请求读到新版本照样重算。库还没有版本号时
         退回 `CACHE_TTL`。
-        `tables` 声明聚合依赖的表；这类缓存经过提交通知后仍按声明的版本核验，
+        `tables` 声明聚合依赖的表，留空时累计全库版本；缓存经过提交通知后仍按版本核验，
         同键的并发请求共用一次计算。
+
+        带 `tables` 的键在版本变了、手上那份之后只有本进程的后台提交时，先回那一份，另起
+        后台重算（ADR-0146）：后台任务写的东西晚几秒无妨；前台写入与进程外的写之后照旧
+        当场重算。不带 `tables` 的键按全库版本同步核验，不返回过期结果。
+        `allow_stale=False` 的馆藏统计与本次读取的列表配对，后台写入后也同步重算。
         """
-        if not tables:
-            revision = self.ledger_revision()
-            return self.cached(key, fn, ttl=CACHE_TTL if revision is None else math.inf,
-                               version=(revision, *inputs))
+        if not allow_stale:
+            token = _FRESH_AGGREGATES.set(True)
+            try:
+                return self._cached_by_tables(key, fn, inputs, tables)
+            finally:
+                _FRESH_AGGREGATES.reset(token)
+        if not tables or _FRESH_AGGREGATES.get():
+            return self._cached_by_tables(key, fn, inputs, tables)
+        revision = self.ledger_revision(tables)
+        if revision is not None:
+            version = (tuple(tables), revision, *inputs)
+            schedule = False
+            with self.cache_lock:
+                hit = self.cache.get(key)
+                started = self.cache_started.get(key, -1)
+                # 手上那份之后只有后台提交：没有前台写入，也有一次本进程的后台提交说明版本为什么变了。
+                # 进程外的写（命令行、账本同步）不经提交通知，照旧当场重算。
+                stale = (hit is not None and hit[1] != version and started >= self.foreground_generation
+                         and self.background_generation > started)
+                if stale:
+                    self.cache.move_to_end(key)
+                    schedule = key not in self.stale_refreshing
+                    self.stale_refreshing.add(key)
+            if stale:
+                if schedule:
+                    self._refresh_later(key, fn, inputs, tables)
+                return hit[2]
+        return self._cached_by_tables(key, fn, inputs, tables)
+
+    def _refresh_later(self, key, fn, inputs, tables) -> None:
+        """一条后台线程依次重算过期的键，同一个键在途时不重复排。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def work():
+            try:
+                self._cached_by_tables(key, fn, inputs, tables)
+                with self.cache_lock:
+                    for table in set(tables):
+                        self.cache_landed[table] = self.cache_landed.get(table, 0) + 1
+            except Exception:  # noqa: BLE001 - 后台重算失败时下一次读照旧当场重算，原因记日志
+                LOGGER.exception("Background cache recompute %s failed", key)
+                with self.cache_lock:
+                    self.cache.pop(key, None)
+            finally:
+                with self.cache_lock:
+                    self.stale_refreshing.discard(key)
+
+        with self.cache_lock:
+            if self._stale_refresher is None:
+                self._stale_refresher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PeachCacheRefresh")
+            refresher = self._stale_refresher
+        refresher.submit(work)
+
+    def _cached_by_tables(self, key: str, fn, inputs, tables):
         # 指定依赖表的聚合共用一次计算；提交后仍按这些表的代次核验。
         with self.cache_lock:
             lock = self.aggregate_locks.setdefault(key, threading.RLock())
-            self.revision_cache_keys.add(key)
+
+        def compute():
+            # 结果要记在刚读的新版本下：算的时候嵌套读到的缓存也当场核验、不回旧值，
+            # 否则新版本号底下存的是一份旧结果，下一次后台写入之前一直命中。
+            token = _FRESH_AGGREGATES.set(True)
+            try:
+                return fn()
+            finally:
+                _FRESH_AGGREGATES.reset(token)
         with lock:
             revision = self.ledger_revision(tables)
-            return self.cached(key, fn, ttl=CACHE_TTL if revision is None else math.inf,
-                               version=(tuple(tables), revision, *inputs))
+            with self.cache_lock:
+                if revision is None:
+                    self.revision_cache_keys.discard(key)
+                else:
+                    self.revision_cache_keys.add(key)
+            version = (tuple(tables), revision, *inputs) if tables else (revision, *inputs)
+            return self.cached(key, compute, ttl=CACHE_TTL if revision is None else math.inf, version=version)
 
     def stop_background_jobs(self) -> None:
         """服务关停时丢掉后台任务状态并等线程收工。
@@ -346,26 +523,45 @@ class WebContract:
         self.link_check.stop()
         self.feed_job.stop()
         self.want_job.stop()
+        self.want_search_job.stop()
         self.organize_job.stop()
         self.media_repair_job.stop()
         self.amane_bridge_job.stop()
+        self.source_check_job.stop()
+        if hasattr(self, "javdb_browser_login"):
+            self.javdb_browser_login.close()
+        for login in getattr(self, "source_browser_logins", {}).values():
+            login.close()
+        self.face_models_job.stop()
+        if hasattr(self, 'task_resource_monitor'):
+            self.task_resource_monitor.close()
         if hasattr(self, "jav_discovery_metadata"):
             self.jav_discovery_metadata.stop()
         self.followups.stop()
+        if self._stale_refresher is not None:
+            self._stale_refresher.shutdown(wait=False, cancel_futures=True)
 
     def cache_bust(self):
         with self.cache_lock:
             self.cache = OrderedDict((key, value) for key, value in self.cache.items()
                                      if key in self.revision_cache_keys)
-            self.keyed_cache.clear()
+            # 按版本核验的那几条留着：版本没变就还是对的，变了下一次读自然重算。
+            self.keyed_cache = OrderedDict((key, value) for key, value in self.keyed_cache.items()
+                                           if value[1] is not None)
             # 在途计算靠这个数认出「我出发之后缓存失效过」，从而放弃写回。
             self.cache_generation += 1
+            # 前台写入之后，出发更早的那份缓存不许再先回旧值：写的人要立刻看到自己写的。
+            if writing_in_background():
+                self.background_generation = self.cache_generation
+            else:
+                self.foreground_generation = self.cache_generation
 
     def read_connection(self):
         return self.database.read_connection()
 
-    def write_transaction(self):
-        return self.database.write_transaction()
+    def write_transaction(self, *, notify: bool = True):
+        """`notify=False` 的写入不清缓存，给只改观看进度的播放心跳用（`LedgerDatabase.write_transaction`）。"""
+        return self.database.write_transaction(notify=notify)
 
     def has_snapshot(self, raw_path: str | None) -> bool:
         return self.snapshot_file(raw_path) is not None
@@ -394,40 +590,168 @@ class WebContract:
         `.poster.json` 说正封那一块在哪。版本见 `cover_version`。
 
         卡片列表逐行问「有封面吗」「取景是多少」，一页 60 行就是 120+ 次 stat 加
-        读文件；封面目录一次 scandir 就覆盖全部番号，结果走 `cached()` 的 TTL。
-        `/cover` 端点仍走 `cover_path()` 直读，取图不受索引影响。
+        读文件；封面目录一次 scandir 就覆盖全部番号。`/cover` 端点仍走 `cover_path()`
+        直读，取图不受索引影响。
 
-        键里带目录的修改时间：新落盘或换名替换的封面立刻进索引，按版本缓存的聚合
-        （复核）重算时拿到的也是这一份。原地覆写的边车最多一个 TTL 后生效。
+        索引只认封面目录的修改时间，不随账本提交失效，也不按时间过期；单档缓存按封面与各
+        边车的修改时间和大小复用未变条目，重扫只读变动的封面。封面与边车的写入方
+        （`cover_artwork.install_cover`、`jav_poster_crop.write_sidecar`）都先写临时文件
+        再换名，新增、替换、删除都会改目录时间。目录不存在时退回 `CACHE_TTL`。刚写过的目录
+        见 `_directory_index`。
         """
-        return self.cached("cover-index", self._scan_cover_root,
-                           version=path_version(self.cover_root))
+        return self._directory_index("cover-index", self.cover_root, self._scan_cover_root,
+                                     ttl=math.inf)
+
+    def _directory_index(self, key: str, root: Path, scan, *, ttl: float):
+        """按目录修改时间缓存的一次目录扫描；目录不存在时退回 `CACHE_TTL`。
+
+        目录时间取自文件系统的时钟刻度（NTFS 约 15 ms），装图的一连串换名可能落在同一
+        刻度里：读者在两次换名之间扫到的半成品，和换完之后的目录时间相同。所以照 Git 判
+        「新近修改」的做法，目录时间距今不足 `SETTLE_SECONDS` 时扫出的结果只按
+        `SETTLE_TTL` 缓存，版本里另记一档，目录静下来之后重扫一次才按 `ttl` 缓存。
+        `ttl` 为无穷时这一份不随提交通知清掉。
+
+        同一个目录的重扫单飞：封面刮削期间目录一直在变，一屏卡片的几个并发请求同时没命中时，
+        后到的等先到的那一次扫完直接命中，不各扫一遍（重建要读两千多份边车）。
+        """
+        version = path_version(root)
+        with self.cache_lock:
+            lock = self.aggregate_locks.setdefault(key, threading.RLock())
+            if version is not None and ttl == math.inf:
+                self.revision_cache_keys.add(key)
+        with lock:
+            if version is None:
+                return self.cached(key, scan, version=None)
+            settling = time.time_ns() - version < SETTLE_SECONDS * 1_000_000_000
+            return self.cached(key, scan, ttl=SETTLE_TTL if settling else ttl,
+                               version=(version, settling))
+
+    def _cover_root_snapshot(self) -> tuple[list[tuple[str, str, tuple[int, int]]],
+                                            dict[str, tuple[int, int]],
+                                            dict[str, tuple[int, int]],
+                                            dict[str, tuple[int, int]],
+                                            dict[str, tuple[int, int]]]:
+        """一次目录扫描收齐封面与边车的 `(mtime_ns, size)`，连同竖版正封子目录。
+
+        边车与竖版正封同时保留精确实名与 casefold 映射：大小写敏感的文件系统优先命中精确
+        名称，大小写不敏感的文件系统在名称大小写不同时仍能识别变动。
+        """
+        covers: list[tuple[str, str, tuple[int, int]]] = []
+        sidecars_exact: dict[str, tuple[int, int]] = {}
+        sidecars_folded: dict[str, tuple[int, int]] = {}
+        with os.scandir(self.cover_root) as entries:
+            for entry in entries:
+                name = entry.name
+                is_jpg = name.endswith(".jpg")
+                lower = name.casefold()
+                if not is_jpg and not lower.endswith(_COVER_SIDECAR_SUFFIXES):
+                    continue
+                try:
+                    stat = entry.stat()
+                except OSError:
+                    continue
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                if is_jpg:
+                    covers.append((name, entry.path, stamp))
+                else:
+                    sidecars_exact[name] = stamp
+                    sidecars_folded[lower] = stamp
+        front_exact: dict[str, tuple[int, int]] = {}
+        front_folded: dict[str, tuple[int, int]] = {}
+        try:
+            with os.scandir(self.cover_root / jav_poster_crop.FRONT_DIRECTORY) as entries:
+                for entry in entries:
+                    lower = entry.name.casefold()
+                    if not lower.endswith(".jpg"):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        stat = entry.stat()
+                    except OSError:
+                        continue
+                    stamp = (stat.st_mtime_ns, stat.st_size)
+                    front_exact[entry.name] = stamp
+                    front_folded[lower] = stamp
+        except OSError:
+            pass
+        return covers, sidecars_exact, sidecars_folded, front_exact, front_folded
+
+    def _read_cover_entry(self, cover: Path, stem: str, mtime_ns: int, *,
+                          has_scraping: bool, has_poster: bool, has_face: bool,
+                          has_front: bool | None) -> dict | None:
+        """读取单张封面的来源判定、人脸取景与正封框；应跳过的 JavDB 印证图返回 None。"""
+        if has_scraping:
+            from .cover_artwork import has_javdb_source
+            if has_javdb_source(cover):
+                return None
+        record = self._poster_record(stem + jav_poster_crop.SIDECAR_SUFFIX) if has_poster else None
+        focus = self._cover_focus(stem + ".face.json") if has_face else None
+        return {
+            "frame": self._with_poster_layout(focus, record, cover, has_front=has_front),
+            "poster": jav_poster_crop.projection(record),
+            "version": f"{mtime_ns:x}",
+        }
 
     def _scan_cover_root(self) -> dict[str, dict]:
-        """一次目录扫描同时收集封面存在性和两份 sidecar。目录不存在就是空索引。"""
-        scanned: dict[str, dict] = {}
+        """按单档修改时间与大小增量扫描封面目录；目录不存在就是空索引。
+
+        未变动且各关联文件的修改时间均已稳定超过 `SETTLE_SECONDS` 的封面直接复用单档缓存
+        （含被 `has_javdb_source` 跳过的 `None`）。任一关联文件的修改时间落在 `SETTLE_SECONDS`
+        窗口内时当场重读且不写入单档缓存，避免同一时钟刻度里的连续改写命中过期内容。
+        """
         try:
-            with os.scandir(self.cover_root) as entries:
-                for entry in entries:
-                    if not entry.name.endswith(".jpg"):
-                        continue
-                    from .cover_artwork import has_javdb_source
-                    if has_javdb_source(Path(entry.path)):
-                        continue
-                    stem = entry.path[:-len(".jpg")]
-                    scanned[entry.name[:-len(".jpg")].casefold()] = {
-                        "frame": self._cover_focus(stem + ".face.json"),
-                        "poster": self._poster_box(
-                            stem + jav_poster_crop.SIDECAR_SUFFIX),
-                        "version": f"{entry.stat().st_mtime_ns:x}",
-                    }
+            covers, sidecars_exact, sidecars_folded, front_exact, front_folded = self._cover_root_snapshot()
         except OSError:
+            self._cover_entries = {}
             return {}
+        now_ns = time.time_ns()
+        settle_ns = SETTLE_SECONDS * 1_000_000_000
+        previous = self._cover_entries
+        next_entries: dict[str, tuple[tuple, dict | None]] = {}
+        scanned: dict[str, dict] = {}
+        algorithm = jav_poster_crop.ALGORITHM_VERSION
+        for name, path, jpg_stamp in covers:
+            base = name[:-len(".jpg")]
+            key = base.casefold()
+            scraping_stamp = (sidecars_exact.get(f"{base}.scraping.json")
+                              or sidecars_folded.get(f"{key}.scraping.json"))
+            poster_stamp = (sidecars_exact.get(f"{base}{jav_poster_crop.SIDECAR_SUFFIX}")
+                            or sidecars_folded.get(f"{key}{jav_poster_crop.SIDECAR_SUFFIX}"))
+            face_stamp = sidecars_exact.get(f"{base}.face.json") or sidecars_folded.get(f"{key}.face.json")
+            exact_front = front_exact.get(name)
+            if exact_front is not None:
+                front_stamp, has_front = exact_front, True
+            else:
+                front_stamp = front_folded.get(name.casefold())
+                has_front = None if front_stamp is not None else False
+            file_stamps = (jpg_stamp, scraping_stamp, poster_stamp, face_stamp, front_stamp)
+            stamp = (name, *file_stamps, algorithm)
+            settling = any(file_stamp is not None and now_ns - file_stamp[0] < settle_ns
+                           for file_stamp in file_stamps)
+            cached = None if settling else previous.get(key)
+            if cached is not None and cached[0] == stamp:
+                value = cached[1]
+            else:
+                value = self._read_cover_entry(
+                    Path(path), path[:-len(".jpg")], jpg_stamp[0],
+                    has_scraping=scraping_stamp is not None,
+                    has_poster=poster_stamp is not None,
+                    has_face=face_stamp is not None,
+                    has_front=has_front,
+                )
+            if settling:
+                next_entries.pop(key, None)
+            else:
+                next_entries[key] = (stamp, value)
+            if value is not None:
+                scanned[key] = value
+        self._cover_entries = next_entries
         return scanned
 
     @staticmethod
     def _cover_focus(sidecar: str) -> dict | None:
-        """sidecar 里的人脸中心与整幅画面标记。缺少坐标时页面退回固定取景。
+        """sidecar 里的人脸中心（整幅画面有更大的主体部位时用它）与整幅画面标记。缺少坐标时页面退回固定取景。
 
         两个轴都给出去：哪个轴生效由容器和图片的宽高比决定，不由这里判断。
         缺哪个键就不带哪个键，前端各自回落，不要拿另一个轴的值顶替。
@@ -441,22 +765,44 @@ class WebContract:
         except (OSError, ValueError):
             return None
         focus = {'layout': 'still'} if record.get('layout') == 'still' else {}
+        # 整幅画面上比主脸还大的部位（`cover_artwork.face_record` 的 `subject`）：卡片按它取景。
+        subject = record.get("subject")
+        if focus and isinstance(subject, dict):
+            face = subject
         if isinstance(face, dict):
             focus.update({axis: face[axis] for axis in ("cx", "cy") if axis in face})
         return focus or None
 
     @staticmethod
-    def _poster_box(sidecar: str) -> dict | None:
-        """sidecar 里那个正封框。算法版本落后、判定为不裁、读不出都是 None。
-
-        校验和形状判据都在 `jav_poster_crop.projection` 一处，这里只负责把文件读
-        进来：页面拿到的框必须和算它的那份代码是同一套判据。
-        """
+    def _poster_record(sidecar: str) -> dict | None:
+        """正封边车原文；读不出是 None。框由 `jav_poster_crop.projection` 校验后才给页面：
+        页面拿到的框必须和算它的那份代码是同一套判据。"""
         try:
             with open(sidecar, encoding="utf-8") as handle:
-                return jav_poster_crop.projection(json.load(handle))
+                record = json.load(handle)
         except (OSError, ValueError):
             return None
+        return record if isinstance(record, dict) else None
+
+    @staticmethod
+    def _with_poster_layout(frame: dict | None, record: dict | None, cover: Path, *,
+                            has_front: bool | None = None) -> dict | None:
+        """正封边车判定的整幅画面与装好的竖版正封，并进卡片的取景提示。
+
+        两样都是正封边车的结论：竖版图证明横图不是封套时，人脸边车不一定在（人脸模型可选），
+        页面却必须知道这张不能按右缘切、大图位改用竖版正封。版本落后的边车不算数；竖版正封
+        文件不在就不给，页面照旧用横图，不去取一张 404。只有记了竖版正封的才多 stat 一次。
+        """
+        if not isinstance(record, dict) or (
+                not jav_poster_crop.is_manual(record) and record.get("version") != jav_poster_crop.ALGORITHM_VERSION):
+            return frame
+        extra = {}
+        if record.get("layout") == "still":
+            extra["layout"] = "still"
+        front_present = jav_poster_crop.front_path(cover).is_file() if has_front is None else has_front
+        if jav_poster_crop.front_size(record) and front_present:
+            extra["front"] = True
+        return {**(frame or {}), **extra} if extra else frame
 
     def has_cover(self, code: str | None) -> bool:
         key = normalise_code_key(code)
@@ -483,10 +829,11 @@ class WebContract:
         敏感、同样把 `.icon` / `.logo` 变体算作这个厂牌有图。松一格就是页面说有图却
         取回 404（碎图），紧一格就是明明装了却永远只显示首字母。
 
-        键里和 `cover_index()` 一样带目录的修改时间，刚装上的标识立刻进索引。
+        键里和 `cover_index()` 一样带目录的修改时间，刚装上的标识立刻进索引；刚写过的
+        目录见 `_directory_index`。
         """
-        return self.cached("logo-index", self._scan_logo_root,
-                           version=path_version(self.logo_root))
+        return self._directory_index("logo-index", self.logo_root, self._scan_logo_root,
+                                     ttl=CACHE_TTL)
 
     def _scan_logo_root(self) -> Mapping[str, str]:
         """一次目录扫描收齐已装标识，并入随仓库分发的那批（ADR-0026）。
@@ -543,10 +890,10 @@ class WebContract:
         所以一次 `os.scandir` 一起收；分成两个缓存键就是同一个目录连扫两遍。
 
         键里和 `cover_index()` 一样带目录的修改时间，刚装上的实体图立刻进索引，
-        口味与复核按头像目录版本重算时拿到的也是这一份。
+        口味与复核按头像目录版本重算时拿到的也是这一份；刚写过的目录见 `_directory_index`。
         """
-        return self.cached("avatar-root-index", self._scan_avatar_root,
-                           version=path_version(self.avatar_root))
+        return self._directory_index("avatar-root-index", self.avatar_root, self._scan_avatar_root,
+                                     ttl=CACHE_TTL)
 
     def _scan_avatar_root(self) -> AvatarRootIndex:
         """一次目录扫描同时收齐实体图和已裁头像。目录不存在就是两个空集合。
@@ -678,3 +1025,11 @@ class WebContract:
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='asset_search'"
                 ).fetchone() is not None
         return self._fts_available
+
+    def user_entity_image(self, kind: str, entity_id: int) -> bool:
+        path = self.avatar_root / f"{entity_image_key(kind, entity_id)}.img.provenance.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(record, dict) and record.get("user_selected") is True

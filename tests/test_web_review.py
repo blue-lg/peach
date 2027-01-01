@@ -10,14 +10,13 @@ import importlib.util
 import io
 import json
 import os
-import re
-import pathlib
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from peach import interface_text
 from peach import metadata_policy as rm_policy
 from peach import review_csv as rm_candidates
 from peach import web_contract as rm_web
@@ -30,7 +29,9 @@ from peach.field_owners import (
     EXPECTED_REVISION_FIELD,
     USER_MANUAL,
     RevisionConflict,
+    auto_owner,
     owner_of,
+    review_owner,
     write_owned_fields,
 )
 
@@ -39,6 +40,47 @@ from support.ledger import fresh_ledger
 
 class ReviewQueueTests(unittest.TestCase):
     """复核队列：候选来源、稳定主键、批准的权威值与写入边界。"""
+
+    def test_source_tag_candidate_lands_the_original_spelling(self):
+        from peach.metadata_auto_apply import _apply_metadata_candidate
+
+        self._asset(400, "EXM-001", "EXM-001.mp4")
+        group = {"item_key": "asset:400:tags", "asset_id": 400, "asset_path": "/x/EXM-001.mp4",
+                 "code": "EXM-001", "field": "tags"}
+        candidate = {"candidate_key": "original", "source": "dmm", "provider_id": "EXM-001",
+                     "value": ["OL", "足フェチ"], "source_tags_original": True, "confidence": 0.75}
+        with self.contract.database.write_transaction() as connection:
+            _apply_metadata_candidate(connection, group, candidate, "now", "review:dmm")
+            self.assertEqual({row[0] for row in connection.execute("SELECT tag FROM asset_tag WHERE asset_id=400")},
+                             {"OL", "足フェチ"})
+            self.assertEqual({row[0] for row in connection.execute(
+                "SELECT e.canonical_name FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
+                "WHERE ae.asset_id=400 AND ae.role='tag' AND json_extract(ae.metadata_json,'$.source_tags_original')=1"
+            )}, {"OL", "足フェチ"})
+
+    def test_old_damaged_official_candidate_cannot_win_over_readable_evidence(self):
+        self._asset(400, 'EXM-001', 'EXM-001.mp4')
+        self.write_metadata_rows([{'item_key':'EXM-001:title', 'code':'EXM-001',
+            'field':'title', 'current':'', 'candidates':[
+                {'source':'makers','value':'壊\ufffdれた題名'},
+                {'source':'dmm','value':'元の題名'}]}])
+        self._auto()
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute('SELECT catalog_title FROM asset WHERE id=400').fetchone()[0],
+                             '元の題名')
+
+    def test_direct_approval_rejects_damaged_legacy_candidate_before_writing(self):
+        from peach.metadata_auto_apply import _apply_metadata_candidate
+        self._asset(400, 'EXM-001', 'EXM-001.mp4')
+        group = {'item_key':'asset:400:title','asset_id':400,'asset_path':'/x/EXM-001.mp4',
+                 'code':'EXM-001','field':'title'}
+        candidate = {'candidate_key':'old','source':'makers','provider_id':'EXM-001',
+                     'value':'壊\ufffdれた題名','confidence':.75}
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            with self.assertRaisesRegex(ValueError, '无法解码'):
+                _apply_metadata_candidate(connection, group, candidate, 'now', 'review:makers')
+            self.assertIsNone(connection.execute('SELECT catalog_title FROM asset WHERE id=400').fetchone()[0])
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -67,6 +109,111 @@ class ReviewQueueTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_large_metadata_queue_reuses_identity_lookups_only_within_one_snapshot(self):
+        self.write_metadata_rows([
+            {'item_key': f'EXM-{index:03d}:studio', 'code': f'EXM-{index:03d}',
+             'field': 'studio', 'current': 'Example Studio',
+             'candidates': ['Example Alias']}
+            for index in range(100)
+        ])
+        with mock.patch.object(rm_review, '_entity_identity_key', wraps=rm_review._entity_identity_key) as identity:
+            rows, _, _ = rm_review._review_rows(self.contract, 'metadata_fields')
+            self.assertEqual(len(rows), 100)
+            self.assertEqual(identity.call_count, 2)
+        with self.contract.write_transaction() as connection:
+            connection.execute("INSERT INTO entity(id,kind,canonical_name,normalized_name,created_at,updated_at) "
+                               "VALUES(900,'studio','Example Studio','example studio','now','now')")
+            connection.execute("INSERT INTO entity_alias(entity_id,alias,normalized_alias,source,confidence) "
+                               "VALUES(900,'Example Alias','example alias','manual',1)")
+        self.assertEqual(self.queue_keys('metadata_fields'), [])
+
+    def test_candidate_code_checks_share_only_matching_provider_evidence_within_request(self):
+        rows = []
+        for index, provider_id in enumerate(('EXM-001', 'EXM-001', 'EXM-002')):
+            candidate = {'candidate_key': 'javdb:title', 'source': 'javdb',
+                         'provider_id': provider_id, 'value': f'Title {index}'}
+            rows.append({'item_key': f'EXM-001:title:{index}', 'status': 'candidate',
+                         'code': 'EXM-001', 'field': 'title', 'current_value': '',
+                         'candidates_json': json.dumps([candidate])})
+        self.write_metadata_candidates(rows)
+        with mock.patch.object(rm_review, '_candidate_identifies_code',
+                               wraps=rm_review._candidate_identifies_code) as identifies:
+            first, _, _ = rm_review._review_rows(self.contract, 'metadata_fields')
+            self.assertEqual({row['item_key'] for row in first},
+                             {'EXM-001:title:0', 'EXM-001:title:1'})
+            self.assertEqual(identifies.call_count, 2)
+            self.write_metadata_candidates(rows)
+            rm_review._review_rows(self.contract, 'metadata_fields')
+            self.assertEqual(identifies.call_count, 4)
+
+    def test_counts_share_exact_members_without_loading_card_evidence(self):
+        self.write_metadata_rows([{'item_key': 'EXM-001:title', 'code': 'EXM-001',
+                                   'field': 'title', 'current': '', 'candidates': ['New title']}])
+        with mock.patch.object(rm_review, '_attach_review_asset_context',
+                               side_effect=AssertionError('计数不需要卡片旁证')), \
+                mock.patch.object(self.contract, 'cover_path',
+                                  side_effect=AssertionError('计数不需要图片')):
+            counts = rm_review.q_review_counts(self.contract)
+        full = rm_review.q_review(self.contract)
+        self.assertEqual(counts['counts'], full['counts'])
+        self.assertEqual(counts['sources'], full['sources'])
+        self.assertEqual(counts['skipped_rows'], full['skipped_rows'])
+        self.assertNotIn('sections', counts)
+
+    def test_member_snapshot_is_not_mutated_by_cards_and_ledger_changes_rebuild_it(self):
+        self.write_metadata_rows([{'item_key': 'EXM-001:title', 'code': 'EXM-001',
+                                   'field': 'title', 'current': '', 'candidates': ['New title']}])
+        with mock.patch.object(rm_review, '_metadata_queue_rows',
+                               wraps=rm_review._metadata_queue_rows) as project:
+            first = rm_review.q_review(self.contract)
+            first['sections']['metadata_fields'][0]['candidates'][0]['value'] = 'client mutation'
+            again = rm_review.q_review(self.contract)
+            self.assertEqual(again['sections']['metadata_fields'][0]['candidates'][0]['value'], 'New title')
+            self.assertEqual(project.call_count, 1)
+            rm_review.q_review_counts(self.contract)
+            self.assertEqual(project.call_count, 1)
+            with self.contract.write_transaction() as connection:
+                connection.execute("UPDATE asset SET catalog_title='Changed' WHERE id=1")
+            rm_review.q_review_counts(self.contract)
+            self.assertEqual(project.call_count, 2)
+
+    def test_settled_creator_rows_do_not_load_asset_previews(self):
+        self.write_candidates('creator-tags-candidate-20260818.csv', [
+            {'board': str(index), 'creator': 'ukiru', 'tags': 'x', 'status': 'candidate'}
+            for index in range(100)
+        ])
+        with self.contract.write_transaction() as connection:
+            connection.executemany("INSERT INTO review_decision(category,item_key,status,reviewer,note,updated_at) "
+                                   "VALUES('creator_tags',?,'approved','本人','','now')",
+                                   [(str(index),) for index in range(99)])
+        with mock.patch.object(rm_review, '_creator_previews', wraps=rm_review._creator_previews) as previews:
+            rows, _, _ = rm_review._review_rows(self.contract, 'creator_tags', queue=None)
+        self.assertEqual([row['item_key'] for row in rows], ['99'])
+        self.assertEqual(previews.call_args.args[1], ['ukiru'])
+
+    def test_review_response_carries_structured_candidates_without_duplicate_csv_json(self):
+        self.write_metadata_rows([{'item_key': 'EXM-001:title', 'code': 'EXM-001',
+                                   'field': 'title', 'current': '', 'candidates': ['新标题']}])
+        row = rm_review.q_review(self.contract)['sections']['metadata_fields'][0]
+        self.assertNotIn('candidates_json', row)
+        self.assertEqual(row['candidates'][0]['display_value'], '新标题')
+        self.assertTrue(row['candidates'][0]['candidate_key'])
+        self.assertIn('candidates_json', rm_candidates.read_candidates('metadata_fields', self.candidates)[0][0])
+
+    def test_review_cover_presence_uses_the_served_file_without_loading_crop_indexes(self):
+        self._asset(400, 'EXM-001', 'EXM-001.mp4')
+        self.contract.cover_root = Path(self.tmp.name) / 'covers'
+        self.contract.cover_root.mkdir()
+        cover = self.contract.cover_root / 'EXM-001.jpg'
+        cover.write_bytes(b'cached image')
+        self.write_metadata_rows([{'item_key': 'EXM-001:title', 'code': 'EXM-001',
+                                   'field': 'title', 'current': '', 'candidates': ['新标题']}])
+        with mock.patch.object(self.contract, 'cover_index', side_effect=AssertionError('无需全库取景')):
+            row = self.queue_row('metadata_fields', 'EXM-001:title')
+            self.assertEqual(row['asset_preview_url'], '/cover?code=EXM-001')
+            cover.with_suffix('.scraping.json').write_text(json.dumps({'source': 'javdb'}), encoding='utf-8')
+            self.assertEqual(self.queue_row('metadata_fields', 'EXM-001:title')['asset_preview_url'], '')
 
     def write_candidates(self, name, rows):
         path = self.candidates / name
@@ -136,7 +283,8 @@ class ReviewQueueTests(unittest.TestCase):
             extra = {key: item for key, item in value.items()
                      if key not in {"source", "display", "value"}}
             value = value["value"]
-        return {**extra, "candidate_key": f"{item['item_key']}:{index}", "source": source,
+        return {**({'javdb_rule': 2, 'source_id': 'FixtureWork'} if source == 'javdb' else {}),
+                **extra, "candidate_key": f"{item['item_key']}:{index}", "source": source,
                 "display_value": display, "value": value, "confidence": 0.9,
                 # 来源自报的番号。落库前要和这一行的番号对得上，所以默认取同一个值；
                 # 用例给 `provider_id` 就能造出「来源返回的是别的作品」那一半。
@@ -149,8 +297,46 @@ class ReviewQueueTests(unittest.TestCase):
                     "VALUES(?,'local',?,?,'video',?)", (aid, f"{folder}/{name}", name, code))
         con.commit(); con.close()
 
+    def _owned(self, aid, code, owner, value="官方厂牌", field="studio", name=None):
+        self._asset(aid, code, name or f"{code}.mp4")
+        con = sqlite3.connect(self.db_path)
+        with con:
+            write_owned_fields(con, [aid], {field: value}, owner)
+        con.close()
+
+    def _challenge(self, code, field="studio", current="官方厂牌", candidates=None):
+        key = f"{code}:{field}"
+        self.write_metadata_rows([{
+            "item_key": key, "code": code, "field": field, "current": current,
+            "candidates": candidates or [
+                {"source": "javdb", "value": "社区写法", "requires_review": True}],
+        }])
+        return key
+
     def _auto(self):
         return auto_apply_metadata(self.contract.database, self.candidates)
+
+    def test_old_javdb_candidate_replay_cannot_fill_fields_but_current_identity_can(self):
+        self._asset(801, 'MIKR-023', 'MIKR-023.mp4')
+        for marker, identity, expected in ((None, '', 0), (2, '', 0), (2, 'XeYkdb', 1)):
+            with self.subTest(marker=marker, identity=identity):
+                path = self.write_metadata_rows([{'item_key': 'old-javdb-title', 'code': 'MIKR-023',
+                    'field': 'title', 'current': '', 'candidates': [{'source': 'javdb',
+                    'value': '原题', 'javdb_rule': marker, 'source_id': identity}]}])
+                before = path.read_bytes()
+                self.assertEqual(self._auto()['applied'], expected)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_human_can_approve_old_javdb_evidence_explicitly(self):
+        self._asset(802, 'MIKR-024', 'MIKR-024.mp4')
+        self.write_metadata_rows([{'item_key': 'old-human-title', 'code': 'MIKR-024',
+            'field': 'title', 'current': '', 'candidates': [{'source': 'javdb',
+            'value': '人工核对标题', 'javdb_rule': None, 'source_id': ''}]}])
+        candidate = self.queue_row('metadata_fields', 'old-human-title')['candidates'][0]
+        rm_review.w_review_decision(self.contract, {'category': 'metadata_fields', 'item_key': 'old-human-title',
+                                  'status': 'approved', 'candidate_key': candidate['candidate_key']})
+        with self.contract.database.read_connection() as connection:
+            self.assertEqual(connection.execute('SELECT catalog_title FROM asset WHERE id=802').fetchone()[0], '人工核对标题')
 
     def test_auto_batch_reads_only_its_metadata_decisions_across_query_chunks(self):
         keys = [f"batch-{index}" for index in range(205)]
@@ -241,6 +427,65 @@ class ReviewQueueTests(unittest.TestCase):
         rows, _source, _skipped = rm_candidates.read_candidates("studio_logos", self.candidates)
 
         self.assertEqual([row["item_key"] for row in rows], ["FALENO"])
+
+    def test_reread_candidates_follow_the_file_and_stay_private_to_each_reader(self):
+        batch = self.candidates / "studio-logo-candidate-20260923.csv"
+        batch.write_text("studio,saved\nFALENO,FALENO.jpg\n", encoding="utf-8")
+        os.utime(batch, (2000, 2000))
+
+        first, _source, _skipped = rm_candidates.read_candidates("studio_logos", self.candidates)
+        first[0]["saved"] = "改过.jpg"
+        again, _source, _skipped = rm_candidates.read_candidates("studio_logos", self.candidates)
+        self.assertEqual(again[0]["saved"], "FALENO.jpg")
+
+        # 处理任务写完新一批：同名文件原地换内容，读到的必须是新那份。
+        batch.write_text("studio,saved\nFALENO,FALENO-v2.jpg\nSOD,SOD.jpg\n", encoding="utf-8")
+        os.utime(batch, (3000, 3000))
+        rows, _source, _skipped = rm_candidates.read_candidates("studio_logos", self.candidates)
+        self.assertEqual([(row["item_key"], row["saved"]) for row in rows],
+                         [("FALENO", "FALENO-v2.jpg"), ("SOD", "SOD.jpg")])
+
+    def test_a_rewrite_by_the_writer_is_read_back_without_parsing_the_file_again(self):
+        batch = self.candidates / "library-metadata-field-candidates.csv"
+        batch.write_text("item_key,field,candidates_json\nA:title,title,[]\n", encoding="utf-8")
+        rm_candidates.read_candidates("metadata_fields", self.candidates)
+
+        # 处理任务写回的是未转成字符串的值：数字、None、带换行的文本。
+        rm_candidates.write_rows(batch, ["item_key", "field", "candidates_json"], [
+            {"item_key": "A:title", "field": "title", "candidates_json": None},
+            {"item_key": "B:release_date", "field": 7, "candidates_json": '[{"value": "一\r\n二"}]'},
+        ], atomic=True)
+        with mock.patch.object(rm_candidates, "read_rows", side_effect=AssertionError("又整份解析了")):
+            cached, _source, _skipped = rm_candidates.read_candidates("metadata_fields", self.candidates)
+            shared = rm_candidates.read_rows_shared(batch)
+        fresh = rm_candidates.read_rows(batch)
+        self.assertEqual(shared, fresh)
+        self.assertEqual(cached, [{**row, "item_key": row["item_key"]} for row in fresh])
+        self.assertEqual(fresh[1]["candidates_json"], '[{"value": "一\r\n二"}]')
+
+        shared[0]["field"] = "改过"
+        self.assertEqual(rm_candidates.read_rows_shared(batch)[0]["field"], "title")
+
+    def test_non_atomic_rewrite_does_not_cache_rows_under_another_writers_file_stamp(self):
+        from contextlib import contextmanager
+
+        batch = self.candidates / "studio-logo-candidate-20260923.csv"
+        batch.write_text("studio,saved\nFALENO,initial.jpg\n", encoding="utf-8")
+        rm_candidates.read_candidates("studio_logos", self.candidates)
+        real_open = Path.open
+
+        @contextmanager
+        def intervening_write(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as handle:
+                yield handle
+            if path == batch and args and args[0] == "w":
+                with real_open(path, "w", encoding="utf-8", newline="") as handle:
+                    handle.write("studio,saved\nFALENO,external.jpg\n")
+
+        with mock.patch.object(Path, "open", intervening_write):
+            rm_candidates.write_rows(batch, ["studio", "saved"],
+                                     [{"studio": "FALENO", "saved": "first.jpg"}])
+        self.assertEqual(rm_candidates.read_rows_shared(batch)[0]["saved"], "external.jpg")
 
     def test_older_batches_keep_their_undecided_rows_in_the_queue(self):
         """跑了新批次不该让上一批未复核的行消失。
@@ -671,7 +916,7 @@ class ReviewQueueTests(unittest.TestCase):
                 upsert_asset_entity(con, kind=kind, name=name, asset_id=97, role=role,
                                     source=source)
             con.execute("INSERT INTO asset_tag(asset_id,tag,confidence,source) "
-                        "VALUES(97,'演员:三浦沙綾',0.9,'r18:performer')")
+                        "VALUES(97,'performer:三浦沙綾',0.9,'r18:performer')")
             con.commit()
         finally:
             con.close()
@@ -689,12 +934,12 @@ class ReviewQueueTests(unittest.TestCase):
                 "SELECT ae.role, e.canonical_name FROM asset_entity ae "
                 "JOIN entity e ON e.id=ae.entity_id WHERE ae.asset_id=97")}
             flat = {row[0] for row in con.execute(
-                "SELECT tag FROM asset_tag WHERE asset_id=97 AND tag LIKE '演员:%'")}
+                "SELECT tag FROM asset_tag WHERE asset_id=97 AND tag LIKE 'performer:%'")}
         finally:
             con.close()
         self.assertEqual(linked, {("series", "美人CAのマゾ性癖"), ("performer", "永沢咲良"),
                                   ("performer", "手挂的人")})
-        self.assertEqual(flat, {"演员:永沢咲良"})
+        self.assertEqual(flat, {"performer:永沢咲良"})
 
     def test_a_stage_name_between_the_intro_and_the_age_lands(self):
         """MGS 的 `300NTK` 把介绍写在最前：`…/はな/20歳` 的艺名是年龄前那一段。"""
@@ -793,7 +1038,7 @@ class ReviewQueueTests(unittest.TestCase):
             {"item_key": "ABW", "field": "title", "current": "",
              "candidates": ["涼森れむ流 HOW TO SEX！！"], "code": "ABW-358", "source": "local_nfo"},
             {"item_key": "ABX", "field": "title", "current": "",
-             "candidates": ["涼森れむ流", {"value": "Remu Style", "source": "r18dev"}],
+             "candidates": ["涼森れむ流", {"value": "涼森れむスタイル", "source": "r18dev"}],
              "code": "ABW-359", "source": "local_nfo"},
         ])
         self.assertEqual(self._auto()["applied"], 2)
@@ -814,7 +1059,7 @@ class ReviewQueueTests(unittest.TestCase):
         # 被压下的说法要留痕：事后得答得出当时还有哪个值、为什么没选它。
         self.assertEqual(json.loads(notes["ABX"])["rule"], "adr-0038-chain-local_nfo")
         self.assertEqual(json.loads(notes["ABX"])["overruled"],
-                         [{"source": "r18dev", "value": "Remu Style"}])
+                         [{"source": "r18dev", "value": "涼森れむスタイル"}])
         self.assertEqual(self.queue_keys("metadata_fields"), [])
 
     def test_the_chain_settles_a_disagreement_between_two_official_sources(self):
@@ -893,6 +1138,55 @@ class ReviewQueueTests(unittest.TestCase):
             con.close()
         self.assertEqual(note["rule"], "adr-0038-chain-mgstage")
 
+    def _landed_cast(self, asset_id, item_key):
+        con = sqlite3.connect(self.db_path)
+        try:
+            landed = [row[0] for row in con.execute(
+                "SELECT e.canonical_name FROM entity e JOIN asset_entity ae ON ae.entity_id=e.id "
+                "WHERE ae.asset_id=? AND ae.role='performer'", (asset_id,))]
+            row = con.execute("SELECT note FROM review_decision WHERE item_key=?", (item_key,)).fetchone()
+        finally:
+            con.close()
+        return landed, json.loads(row[0]) if row else None
+
+    def test_the_name_wiki_names_the_amateur_cast_over_the_store_nickname(self):
+        """素人片 MGStage 写片中称呼、认人 Wiki 写艺名：落艺名，称呼记进被压下的取值（ADR-0145）。"""
+        self._asset(130, "300NTK-619", "300NTK-619.mp4")
+        self.write_metadata_rows([
+            {"item_key": "NTK", "field": "performers", "current": "", "code": "300NTK-619",
+             "candidates": [{"source": "mgstage", "value": [{"name": "まいな"}], "display": "まいな"},
+                            {"source": "sougouwiki", "value": [{"name": "優梨まいな"}], "display": "優梨まいな"}]},
+        ])
+        self.assertEqual(self._auto()["applied"], 1)
+        landed, note = self._landed_cast(130, "NTK")
+        self.assertEqual(landed, ["優梨まいな"])
+        self.assertEqual(note["rule"], "adr-0038-chain-sougouwiki")
+        self.assertEqual(note["overruled"], [{"source": "mgstage", "value": "まいな"}])
+
+    def test_the_name_wiki_names_the_cast_over_an_honorific_from_r18dev(self):
+        """r18.dev 写 `早見さん` 这种带称谓的片中称呼时，同样落 Wiki 给的艺名（ADR-0145）。"""
+        self._asset(131, "230ORETD-615", "230ORETD-615.mp4")
+        self.write_metadata_rows([
+            {"item_key": "ORETD", "field": "performers", "current": "", "code": "230ORETD-615",
+             "candidates": [{"source": "r18dev", "value": [{"name": "早見さん"}], "display": "早見さん"},
+                            {"source": "av_neme", "value": [{"name": "早美れむ"}], "display": "早美れむ"}]},
+        ])
+        self._auto()
+        landed, note = self._landed_cast(131, "ORETD")
+        self.assertEqual(landed, ["早美れむ"])
+        self.assertEqual(note["source"], "av_neme")
+        self.assertEqual(note["descriptive_dropped"], [{"source": "r18dev", "value": "早見さん"}])
+
+    def test_a_store_nickname_without_a_wiki_name_still_goes_to_review(self):
+        """没有别家给艺名时，片中称呼照旧交人工，不替人认（ADR-0145 只在有艺名时剔掉称呼）。"""
+        self._asset(132, "230ORETD-615", "230ORETD-615.mp4")
+        self.write_metadata_rows([
+            {"item_key": "ORETD", "field": "performers", "current": "", "code": "230ORETD-615",
+             "candidates": [{"source": "r18dev", "value": [{"name": "早見さん"}], "display": "早見さん"}]},
+        ])
+        self.assertEqual(self._auto()["applied"], 0)
+        self.assertEqual(self.queue_keys("metadata_fields"), ["ORETD"])
+
     def test_a_fallback_source_does_not_challenge_a_value_the_ledger_has(self):
         """兜底来源改不动账本已有的值，也不必让人看一眼（ADR-0038）。
         """
@@ -968,6 +1262,50 @@ class ReviewQueueTests(unittest.TestCase):
             snapshot_root=Path(self.tmp.name) / "empty-snapshots")
         self.assertEqual(result["applied"], 0)
         self.assertEqual(self.queue_keys("metadata_fields"), ["NOPE"])
+
+    def test_an_official_page_spacing_family_and_given_names_lands_the_registered_performer(self):
+        """片商官网在姓与名之间留空格（`釈 アリス`），社区站写连着的：同一位，去掉空格对得上账本里的人就落库。"""
+        from peach.entities import normalize_entity_name
+        self._asset(127, "ABF-347", "ABF-347.mp4")
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.execute("INSERT INTO entity(id,kind,canonical_name,normalized_name,created_at,updated_at)"
+                        " VALUES(901,'performer','釈アリス',?,'x','x')", (normalize_entity_name("釈アリス"),))
+            con.commit()
+        finally:
+            con.close()
+        self.write_metadata_rows([
+            {"item_key": "SPACED", "field": "performers", "current": "", "code": "ABF-347",
+             "candidates": [{"source": "prestige", "value": [{"name": "釈 アリス"}], "display": "釈 アリス"},
+                            {"source": "javbus", "value": [{"name": "釈アリス"}], "display": "釈アリス"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 1)
+        con = sqlite3.connect(self.db_path)
+        try:
+            landed = con.execute("SELECT entity_id FROM asset_entity WHERE asset_id=127 AND role='performer'").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(landed, [(901,)])
+
+    def test_a_spaced_label_that_matches_nobody_still_goes_to_review(self):
+        """`看護師 さゆり` 去掉空格也对不上任何登记过的人：是称呼不是艺名，照旧交人工。"""
+        self._asset(128, "300MIUM-601", "300MIUM-601.mp4")
+        self.write_metadata_rows([
+            {"item_key": "LABEL", "field": "performers", "current": "", "code": "300MIUM-601",
+             "candidates": [{"source": "mgstage", "value": [{"name": "看護師 さゆり"}], "display": "看護師 さゆり"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 0)
+        self.assertEqual(self.queue_keys("metadata_fields"), ["LABEL"])
+
+    def test_a_western_stage_name_with_a_space_lands(self):
+        """欧美演员的艺名本来就带空格，两家一致就落库。"""
+        self._asset(129, "WSA-001", "WSA-001.mp4")
+        self.write_metadata_rows([
+            {"item_key": "WEST", "field": "performers", "current": "", "code": "WSA-001",
+             "candidates": [{"source": "dmm", "value": [{"name": "Tiny Lu"}], "display": "Tiny Lu"},
+                            {"source": "r18dev", "value": [{"name": "Tiny Lu"}], "display": "Tiny Lu"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 1)
 
     def _fc2_performer_row(self, key, code, *candidates):
         """一行 FC2 出演者：`candidates` 是 `(来源, 名字)`，名字用顿号分隔多位。"""
@@ -1452,7 +1790,7 @@ class ReviewQueueTests(unittest.TestCase):
             self.assertEqual(revert.main([
                 "--db", self.db_path, "--logo-root", str(self.logo_root),
                 "--source", "javinizer:r18dev:tag"]), 0)
-        self.assertIn("'标签': 0", printed.getvalue())
+        self.assertIn("'tags': 0", printed.getvalue())
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(revert.main([
                 "--db", self.db_path, "--logo-root", str(self.logo_root),
@@ -1514,7 +1852,7 @@ class ReviewQueueTests(unittest.TestCase):
                 "--source", "adr-0079-fc2-descriptive-performer"]
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(revert.main(base), 0)
-        self.assertIn("'否决': 1", printed.getvalue())
+        self.assertIn("'rejections': 1", printed.getvalue())
         self.assertEqual(self._decision("AUTO")[0], "rejected", "只列计划时不动数据库")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(revert.main(
@@ -1764,7 +2102,7 @@ class ReviewQueueTests(unittest.TestCase):
         row = next(item for item in rows if item["item_key"] == "III-9:studio")
         self.assertEqual(row["current_owner"], USER_MANUAL)
         self.assertEqual(row["asset_mutation_revision"], 1)
-        self.assertIn("（手动填写）", rm_review._review_evidence("metadata_fields", row))
+        self.assertIn("（手动填写）", rm_review._evidence_fields("metadata_fields", row)["reason"])
 
     def test_two_sources_saying_the_same_thing_land_without_review(self):
         """数取值，不数候选条数。
@@ -2094,6 +2432,82 @@ class ReviewQueueTests(unittest.TestCase):
         ])
         self.assertEqual(self.queue_keys("metadata_fields"), ["GGG"])
 
+    def test_javdb_only_challenge_to_official_auto_value_is_dismissed(self):
+        """现值归 official 源自动写入时，社区源异议不进队列，也不写决定。"""
+        self._owned(500, "OFF-001", auto_owner("r18dev"))
+        self._challenge("OFF-001")
+        self.assertEqual(self.queue_keys("metadata_fields"), [])
+        con = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(con.execute("SELECT count(*) FROM review_decision").fetchone()[0], 0)
+        finally:
+            con.close()
+
+    def test_release_date_from_makers_is_dismissed_too(self):
+        self._owned(501, "OFF-002", auto_owner("makers"), value="2024-01-02", field="release_date")
+        self._challenge("OFF-002", field="release_date", current="2024-01-02", candidates=[
+            {"source": "javdb", "value": "2024-01-05", "requires_review": True}])
+        self.assertEqual(self.queue_keys("metadata_fields"), [])
+
+    def test_community_verification_dissent_leaves_every_owner_alone_and_off_the_queue(self):
+        """核查带回的社区异议只补空不挑战（ADR-0033、ADR-0139），现值归谁都不进队列、不写。"""
+        cases = (("OWN-001", USER_MANUAL), ("OWN-002", review_owner("javdb")),
+                 ("OWN-003", auto_owner("avbase")))
+        keys = []
+        for index, (code, owner) in enumerate(cases):
+            self._owned(510 + index, code, owner)
+            keys.append(f"{code}:studio")
+        self._asset(513, "OWN-004", "OWN-004.mp4")
+        con = sqlite3.connect(self.db_path)
+        with con:
+            con.execute("UPDATE asset SET studio='官方厂牌' WHERE id=513")
+        con.close()
+        keys.append("OWN-004:studio")
+        self.write_metadata_rows([{
+            "item_key": key, "code": key.split(":")[0], "field": "studio", "current": "官方厂牌",
+            "candidates": [{"source": "javdb", "value": "社区写法", "requires_review": True}],
+        } for key in keys])
+        self.assertEqual(self.queue_keys("metadata_fields"), [])
+        self._auto()
+        con = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual({row[0] for row in con.execute("SELECT studio FROM asset WHERE id>=510")},
+                             {"官方厂牌"})
+            self.assertEqual(con.execute("SELECT count(*) FROM review_decision").fetchone()[0], 0)
+        finally:
+            con.close()
+
+    def test_official_candidate_in_the_row_keeps_it_for_review(self):
+        self._owned(520, "OFF-003", auto_owner("r18dev"))
+        key = self._challenge("OFF-003", candidates=[
+            {"source": "javdb", "value": "社区写法", "requires_review": True},
+            {"source": "dmm", "value": "另一官方写法", "requires_review": True}])
+        self.assertEqual(self.queue_keys("metadata_fields"), [key])
+
+    def test_fields_without_owner_tracking_are_untouched(self):
+        self._asset(530, "OFF-004", "OFF-004.mp4")
+        key = self._challenge("OFF-004", field="performers", current="某人", candidates=[
+            {"source": "javdb", "value": "别人", "requires_review": True}])
+        self.assertIn(key, self.queue_keys("metadata_fields"))
+
+    def test_library_rows_check_the_owner_of_their_own_asset(self):
+        self._owned(540, "LIB-001", auto_owner("r18dev"), name="LIB-001 A.mp4")
+        self._owned(541, "LIB-001", USER_MANUAL, name="LIB-001 B.mp4")
+        rows = []
+        for aid in (540, 541):
+            key = f"asset:{aid}:studio"
+            rows.append({"item_key": key, "code": "LIB-001", "query": "LIB-001",
+                         "asset_id": str(aid), "asset_path": f"/x/{aid}.mp4", "field": "studio",
+                         "field_label": "studio", "current_value": "官方厂牌",
+                         "candidates_json": json.dumps([self._candidate(
+                             {"item_key": key, "code": "LIB-001"}, 0, "javdb",
+                             {"source": "javdb", "value": "社区写法"})],
+                             ensure_ascii=False),
+                         "source_count": "1", "source_profile": "library", "status": "candidate",
+                         "size_gb": "", "videos": "1", "fetched_at": ""})
+        self.write_metadata_candidates(rows)
+        self.assertEqual(self.queue_keys("metadata_fields"), ["asset:541:studio"])
+
     def test_metadata_candidates_that_repeat_the_current_value_never_queue(self):
         """复核的成本是注意力：和现值一模一样的行会把真正要判的淹掉。
 
@@ -2140,13 +2554,13 @@ class ReviewQueueTests(unittest.TestCase):
 
         三字母前缀同属这套命名，`MIN-102`、`SUY-101` 和两字母的一样不能问 JAV 来源。
         """
-        for index, code in enumerate(("AR-101", "MIN-102", "SUY-101", "YUJ-103")):
+        for index, code in enumerate(("AR-101", "MIN-102", "SUY-101", "AIN-203")):
             self._asset(140 + index, code, f"{code} MIB.mp4")
         self._asset(150, "ARM-123", "ARM-123.mp4")
         self.write_metadata_rows([
             {"item_key": f"{code}:studio", "field": "studio", "current": "",
              "candidates": ["某厂牌"], "code": code}
-            for code in ("AR-101", "MIN-102", "SUY-101", "YUJ-103")
+            for code in ("AR-101", "MIN-102", "SUY-101", "AIN-203")
         ] + [{"item_key": "ARM-123:studio", "field": "studio", "current": "",
               "candidates": ["Faleno"], "code": "ARM-123"}])
         self.assertEqual(self._auto()["applied"], 1)
@@ -2171,10 +2585,10 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual(self.queue_keys("metadata_fields"), ["AR-101:title:kmib"])
 
     def test_mib_official_candidates_fill_empty_fields_automatically(self):
-        self._asset(160, "YUJ-103", "YUJ-103 Ain Do you wanna be my slave.mp4")
+        self._asset(160, "AIN-203", "AIN-203 Ain Training medical college girl.mp4")
         self.write_metadata_rows([
-            {"item_key": "YUJ-103:release_date:kmib", "field": "release_date",
-             "current": "", "candidates": ["2024-11-20"], "code": "YUJ-103",
+            {"item_key": "AIN-203:release_date:kmib", "field": "release_date",
+             "current": "", "candidates": ["2024-11-20"], "code": "AIN-203",
              "source": "kmib"}])
         self.assertEqual(self._auto()["applied"], 1)
         con = sqlite3.connect(self.db_path)
@@ -2395,6 +2809,69 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual(
             self.queue_row("metadata_fields", "asset:125:title")["current_value"], "")
 
+    def _pinned_row(self, asset_id, field, code, path, value):
+        return {"item_key": f"asset:{asset_id}:{field}", "code": code, "query": code,
+                "asset_id": str(asset_id), "asset_path": path, "field": field, "field_label": field,
+                "current_value": "", "candidates_json": json.dumps([{
+                    "candidate_key": f"{code}:{field}:dmm", "source": "dmm", "display_value": value,
+                    "value": value, "confidence": 0.9, "provider_id": code, "source_url": "",
+                    "raw_snapshot": ""}], ensure_ascii=False),
+                "source_count": "1", "source_profile": "", "status": "candidate",
+                "size_gb": "", "videos": "1", "fetched_at": ""}
+
+    def test_a_row_left_on_a_purged_asset_follows_its_file_to_the_new_id(self):
+        """#486：77 永久删除后同一个文件重新登记成 759，卡片的通过与打开原视频都指向 759。"""
+        self._asset(759, "DASD-321", "DASD-321.mp4")
+        self.write_metadata_candidates([
+            self._pinned_row(77, "title", "DASD-321", "/x/DASD-321.mp4", "新しい題名"),
+            # 759 自己已有同字段的行：旧行让位，不出两张卡。
+            self._pinned_row(77, "studio", "DASD-321", "/x/DASD-321.mp4", "旧スタジオ"),
+            self._pinned_row(759, "studio", "DASD-321", "/x/DASD-321.mp4", "新スタジオ"),
+            # 文件也不在库了：哪个按钮都写不进去，不出现在任何队列里。
+            self._pinned_row(220, "title", "SSIS-220", "/x/SSIS-220.mp4", "消えた題名"),
+        ])
+        self.decide("metadata_fields", "asset:77:title", "skipped")
+        self.assertEqual(self.queue_keys("metadata_fields"), ["asset:759:studio"])
+        rows, _source, _skipped = rm_review._review_rows(self.contract, "metadata_fields", queue=None)
+        self.assertEqual({row["item_key"]: str(row["asset_id"]) for row in rows},
+                         {"asset:77:title": "759", "asset:759:studio": "759"})
+        later = next(row for row in rows if row["item_key"] == "asset:77:title")
+        result = rm_review.w_review_decision(self.contract, {
+            "category": "metadata_fields", "item_key": "asset:77:title", "status": "approved",
+            "candidate_key": later["candidates"][0]["candidate_key"],
+            "expected_revision": later["asset_mutation_revision"]})
+        self.assertEqual(result["applied_assets"], 1)
+        con = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(con.execute("SELECT catalog_title FROM asset WHERE id=759").fetchone()[0],
+                             "新しい題名")
+        finally:
+            con.close()
+
+    def test_an_empty_tag_candidate_shows_only_while_a_genre_waits_to_be_mapped(self):
+        """#486：折完 genre 一个标签也不剩的候选，原来点通过报「标签候选为空」。
+
+        还带着未收录 genre 的照常出卡，卡上的「收录」是它唯一的入口，点通过直接结案；
+        什么都不剩的不摆出来。"""
+        self._asset(108, "FC2-PPV-3083211", "FC2-PPV-3083211.mp4")
+        self._asset(109, "ABW-251", "ABW-251.mp4")
+        self._asset(110, "FC2-PPV-1000001", "FC2-PPV-1000001.mp4")
+        self.write_metadata_rows([
+            {"item_key": "FC2-PPV-3083211:tags", "code": "FC2-PPV-3083211", "field": "tags", "current": "",
+             "candidates": [{"value": [], "display": "", "unmapped_genres": ["まだ知らない分類"]}]},
+            {"item_key": "FC2-PPV-1000001:tags", "code": "FC2-PPV-1000001", "field": "tags", "current": "",
+             "candidates": [{"value": [], "display": ""}]},
+            self._tag_row("ABW-251:tags", "ABW-251", ["Shaved Pussy", "まだ知らない分類"]),
+        ])
+        self.assertEqual(sorted(self.queue_keys("metadata_fields")), ["ABW-251:tags", "FC2-PPV-3083211:tags"])
+        row = self.queue_row("metadata_fields", "FC2-PPV-3083211:tags")
+        result = rm_review.w_review_decision(self.contract, {
+            "category": "metadata_fields", "item_key": "FC2-PPV-3083211:tags", "status": "approved",
+            "candidate_key": row["candidates"][0]["candidate_key"],
+            "expected_revision": row["asset_mutation_revision"]})
+        self.assertEqual(result["applied_assets"], 0)
+        self.assertEqual(self.queue_keys("metadata_fields"), ["ABW-251:tags"])
+
     def test_a_code_the_ledger_never_heard_of_keeps_the_snapshot_value(self):
         """账本里没有这个番号的资产，就没有「现值」可问，别把有值的改成空。"""
         self.write_metadata_rows([
@@ -2422,14 +2899,8 @@ class ReviewQueueTests(unittest.TestCase):
         # 来源写法不能丢，降为副标题。
         self.assertEqual(rows[0]["source_name"], "Alice Shaku")
 
-    def test_decided_rows_leave_the_queue_and_skipped_ones_sink(self):
-        """判过的不能一刷新又回来。
-
-        `_review_rows` 原样返回全部候选、只挂一个 `decision`、靠前端在本地 splice
-        的话，点「通过」当场消失、刷新全回来（厂牌 logo 上最明显）。
-        `跳过` 是「稍后再看」，仍留在队列但排到最后——否则一次跳过等于永久隐藏，
-        而界面上没有任何入口能把它找回来。
-        """
+    def test_review_states_survive_reload_and_restore_preserves_the_prior_decision(self):
+        """待处理、稍后处理、忽略独立计数，恢复保留原判定与时间。"""
         self.write_candidates("creator-tags-candidate-20260818.csv", [
             {"board": "a", "creator": "ukiru", "tags": "x", "status": "candidate"},
             {"board": "b", "creator": "ukiru", "tags": "y", "status": "candidate"},
@@ -2439,7 +2910,36 @@ class ReviewQueueTests(unittest.TestCase):
         self.decide("creator_tags", "b", "rejected")
         self.assertEqual(self.queue_keys("creator_tags"), ["a", "c"])
         self.decide("creator_tags", "a", "skipped")
-        self.assertEqual(self.queue_keys("creator_tags"), ["c", "a"])
+        self.assertEqual(self.queue_keys("creator_tags"), ["c"])
+        snapshot = rm_review.q_review(self.contract)
+        self.assertEqual(snapshot['counts']['creator_tags'], 1)
+        for state, key in [('later', 'a'), ('ignored', 'b')]:
+            self.assertEqual([row['item_key'] for row in snapshot['queues'][state]['sections']['creator_tags']], [key])
+            self.assertEqual(snapshot['queues'][state]['counts']['creator_tags'], 1)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            connection.execute("UPDATE review_decision SET reviewer='本人',note='留待确认' WHERE item_key='a'")
+            connection.commit()
+            prior = connection.execute("SELECT status,reviewer,note,updated_at FROM review_decision WHERE item_key='a'").fetchone()
+        self.assertEqual(self.decide('creator_tags', 'a', 'restore')['applied_assets'], 0)
+        self.assertEqual(self.queue_keys('creator_tags'), ['a', 'c'])
+        self.assertEqual(rm_review.q_review(self.contract)['queues']['later']['counts']['creator_tags'], 0)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute('SELECT status,reviewer,note,decided_at FROM review_decision_history').fetchone(), prior)
+            self.assertTrue(connection.execute('SELECT restored_at FROM review_decision_history').fetchone()[0])
+
+    def test_restore_rejects_approved_or_missing_candidates_without_changing_decisions(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            connection.executemany('INSERT INTO review_decision(category,item_key,status,updated_at) VALUES(?,?,?,?)',
+                [('creator_tags', 'approved', 'approved', 'old'), ('creator_tags', 'gone', 'skipped', 'old')])
+            connection.commit()
+            connection.execute("INSERT INTO review_decision(category,item_key,status,note,updated_at) VALUES('creator_tags','automatic','rejected','{\"auto_rejected\":true}','old')")
+            connection.commit()
+        for key in ('approved', 'gone', 'automatic'):
+            with self.assertRaises(ValueError):
+                self.decide('creator_tags', key, 'restore')
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM review_decision').fetchone()[0], 3)
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM review_decision_history').fetchone()[0], 0)
 
     def test_approving_a_studio_logo_actually_installs_it(self):
         """批准必须真的把图装进 `/logo` 读的目录。
@@ -2596,7 +3096,7 @@ class ReviewQueueTests(unittest.TestCase):
         ).fetchall(), [("performer", "木村さん", "performer")])
         self.assertEqual(con.execute(
             "SELECT tag FROM asset_tag WHERE asset_id=1 AND source='javinizer:r18dev:performer'"
-        ).fetchall(), [("演员:木村さん",)])
+        ).fetchall(), [("performer:木村さん",)])
         self.assertEqual(con.execute(
             "SELECT provider,external_id FROM entity_external_ref"
         ).fetchall(), [("r18dev", "7")])
@@ -2676,7 +3176,7 @@ class ReviewQueueTests(unittest.TestCase):
             ])
 
     def test_a_stale_candidate_lands_on_the_current_vocabulary(self):
-        """候选文件停在抓取那一刻：那时给的撤掉的粗桶与退役名，落库时按现在的词表处理。"""
+        """候选文件停在抓取那一刻：那时给的撤掉的粗桶、退役名与来源的分辨率，落库时按现在的词表处理。"""
         con = sqlite3.connect(self.db_path)
         con.execute("UPDATE asset SET code='ABC-001' WHERE id=1")
         con.commit(); con.close()
@@ -2684,7 +3184,7 @@ class ReviewQueueTests(unittest.TestCase):
             "candidate_key": "ABC-001:tags:r18dev:specific", "source": "r18dev",
             "source_url": "https://r18.dev/example", "confidence": 0.9,
             "provider_id": "ABC-001",
-            "value": ["乳系", "处女", "颜射"], "display_value": "乳系、处女、颜射",
+            "value": ["乳系", "处女", "颜射", "4K"], "display_value": "乳系、处女、颜射、4K",
             "warnings": [],
         }
         self.write_metadata_candidates([{
@@ -2735,6 +3235,21 @@ class ReviewQueueTests(unittest.TestCase):
             "SELECT catalog_title FROM asset WHERE id=1"
         ).fetchone()[0], "正式作品标题")
         con.close()
+
+    def test_r18_english_title_without_original_evidence_is_not_written(self):
+        self._asset(890, 'PCH-890', 'PCH-890.mp4')
+        candidate = {'candidate_key':'PCH-890:title:r18dev:old', 'source':'r18dev',
+                     'source_url':'https://r18.dev/example','provider_id':'PCH-890',
+                     'confidence':0.9,'value':'English translated title','display_value':'English translated title'}
+        self.write_metadata_candidates([{'item_key':'PCH-890:title','code':'PCH-890','query':'PCH-890',
+            'field':'title','field_label':'标题','current_value':'','candidates_json':json.dumps([candidate]),
+            'source_count':'1','status':'candidate','size_gb':'1','videos':'1','fetched_at':'now'}])
+        self.assertEqual(self._auto()['applied'], 0)
+        with self.assertRaisesRegex(ValueError, '缺少 r18 标题原文证据'):
+            rm_review.w_review_decision(self.contract, {'category':'metadata_fields','item_key':'PCH-890:title',
+                'candidate_key':candidate['candidate_key'],'status':'approved'})
+        with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
+            self.assertFalse(connection.execute('SELECT catalog_title FROM asset WHERE id=890').fetchone()[0])
 
     def test_metadata_approval_rejects_repeated_name_even_if_csv_is_tampered(self):
         con = sqlite3.connect(self.db_path)
@@ -2871,7 +3386,7 @@ class ReviewQueueTests(unittest.TestCase):
             connection.execute("UPDATE asset SET disposal='trash' WHERE id=3")
         connection.close()
         self._csv("babepedia-candidates.csv", ["entity_id", "creator", "videos", "verdict"],
-                  [{"entity_id": "1", "creator": "ukiru", "videos": "2", "verdict": "命中"}])
+                  [{"entity_id": "1", "creator": "ukiru", "videos": "2", "verdict": "matched"}])
         row = rm_review.q_review(self.contract)["sections"]["western_identity"][0]
         self.assertEqual([asset["id"] for asset in row["preview_assets"]], [1, 2])
         with sqlite3.connect(self.db_path) as connection:
@@ -2882,33 +3397,48 @@ class ReviewQueueTests(unittest.TestCase):
 
     def test_settled_western_identity_rows_stay_out_of_the_queue(self):
         # 168 条里 143 条是「确认无档案」，站上确实没有这个人，没有可判断的东西。
+        # 旧版候选表写的中文取值照样认。
         fields = ["entity_id", "creator", "videos", "verdict", "matched_variant",
                   "babepedia_name", "token_overlap", "portrait_url", "profile_url"]
-        self._csv("babepedia-candidates.csv", fields, [
-            {"entity_id": "1", "creator": "ruth_lee", "videos": "336", "verdict": "命中",
-             "matched_variant": "ruth_lee", "babepedia_name": "Ruth Lee",
-             "token_overlap": "1.0", "portrait_url": "https://x/p.jpg", "profile_url": ""},
-            {"entity_id": "2", "creator": "minhie", "videos": "17", "verdict": "需人工确认",
-             "matched_variant": "minhie", "babepedia_name": "Aryminh",
-             "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
-            {"entity_id": "3", "creator": "luckydog22", "videos": "496",
-             "verdict": "确认无档案", "matched_variant": "", "babepedia_name": "",
-             "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
-        ])
-        rows = rm_review.q_review(self.contract)["sections"]["western_identity"]
-        self.assertEqual({r["creator"] for r in rows}, {"ruth_lee", "minhie"})
+        for verdicts in (("matched", "needs-review", "no-profile"), ("命中", "需人工确认", "确认无档案")):
+            with self.subTest(verdicts=verdicts):
+                self._csv("babepedia-candidates.csv", fields, [
+                    {"entity_id": "1", "creator": "ruth_lee", "videos": "336", "verdict": verdicts[0],
+                     "matched_variant": "ruth_lee", "babepedia_name": "Ruth Lee",
+                     "token_overlap": "1.0", "portrait_url": "https://x/p.jpg", "profile_url": ""},
+                    {"entity_id": "2", "creator": "minhie", "videos": "17", "verdict": verdicts[1],
+                     "matched_variant": "minhie", "babepedia_name": "Aryminh",
+                     "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
+                    {"entity_id": "3", "creator": "luckydog22", "videos": "496",
+                     "verdict": verdicts[2], "matched_variant": "", "babepedia_name": "",
+                     "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
+                ])
+                self.contract.cache_bust()
+                rows = rm_review.q_review(self.contract)["sections"]["western_identity"]
+                self.assertEqual({r["creator"] for r in rows}, {"ruth_lee", "minhie"})
 
     def test_western_identity_rows_carry_a_readable_evidence_line(self):
         fields = ["entity_id", "creator", "videos", "verdict", "matched_variant",
                   "babepedia_name", "token_overlap", "portrait_url"]
         self._csv("babepedia-candidates.csv", fields, [
-            {"entity_id": "1", "creator": "SexySaffron", "videos": "357", "verdict": "命中",
+            {"entity_id": "1", "creator": "SexySaffron", "videos": "357", "verdict": "matched",
              "matched_variant": "Sexy Saffron", "babepedia_name": "Saffron Bacchus",
              "token_overlap": "0.33", "portrait_url": "https://x/s.jpg"}])
         row = rm_review.q_review(self.contract)["sections"]["western_identity"][0]
-        self.assertIn("Saffron Bacchus", row["reason"])
+        self.assertIn("命中 → Saffron Bacchus", row["reason"])
         self.assertIn("写法 Sexy Saffron", row["reason"], "别名跳转必须写明用了哪个写法")
         self.assertEqual(row["preview_url"], "https://x/s.jpg")
+        first = row["reason_parts"][0]
+        self.assertEqual(interface_text.text(f"server:{first['code']}", first["params"], language="en"),
+                         "Matched → Saffron Bacchus (spelled Sexy Saffron)")
+
+    def test_a_legacy_chinese_western_verdict_reads_in_english(self):
+        self._csv("babepedia-candidates.csv", ["entity_id", "creator", "videos", "verdict", "babepedia_name"],
+                  [{"entity_id": "1", "creator": "Aryminh", "videos": "3", "verdict": "需人工确认",
+                    "babepedia_name": "Aryminh"}])
+        first = rm_review.q_review(self.contract)["sections"]["western_identity"][0]["reason_parts"][0]
+        self.assertEqual(interface_text.text(f"server:{first['code']}", first["params"], language="en"),
+                         "Needs review → Aryminh")
 
     def test_review_rows_say_up_front_whether_the_face_can_be_fetched(self):
         """复核卡片那张脸和别处一样先问再出图，只是这里没有代表作可退。
@@ -2920,7 +3450,7 @@ class ReviewQueueTests(unittest.TestCase):
         self._csv("babepedia-candidates.csv",
                   ["entity_id", "creator", "videos", "verdict", "matched_variant",
                    "babepedia_name", "token_overlap", "portrait_url"],
-                  [{"entity_id": "1", "creator": "ukiru", "videos": "3", "verdict": "命中",
+                  [{"entity_id": "1", "creator": "ukiru", "videos": "3", "verdict": "matched",
                     "matched_variant": "ukiru", "babepedia_name": "Ukiru",
                     "token_overlap": "1.0", "portrait_url": ""}])
         self.write_candidates("creator-tags-candidate-20260818.csv", [
@@ -3043,6 +3573,18 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("19 个分片", row["reason"])
         self.assertIn("封面不下发", row["reason"])
 
+    def test_evidence_lines_carry_codes_that_read_in_english(self):
+        self._csv("fc2-candidate-log.csv", self.FC2_FIELDS, [
+            self._fc2_row("FC2-PPV-2355314", performers="真夏",
+                          performer_votes="真夏:2", writer="陸王24")])
+        row = rm_review.q_review(self.contract)["sections"]["fc2_markings"][0]
+        parts = row["reason_parts"]
+        self.assertEqual([part["code"] for part in parts], [
+            "labels.webReview.commentVotes", "labels.webReview.separator", "labels.webReview.seller"])
+        english = "".join(interface_text.text(f"server:{part['code']}", part["params"], language="en")
+                          for part in parts)
+        self.assertEqual(english, "Comment marks 真夏:2; Seller 陸王24")
+
     def test_fc2_cross_number_similarity_is_a_record_only_review_candidate(self):
         con = sqlite3.connect(self.db_path)
         con.execute("UPDATE asset SET code='FC2-PPV-1083921' WHERE id=1")
@@ -3124,7 +3666,7 @@ class ReviewQueueTests(unittest.TestCase):
             (101, "18歳Eカップ彼氏持ち美女.mp4", r"A:\Pack From Shared\pen\banbi_555\18歳.mp4")])
         rows = rm_review.q_review(self.contract)["sections"]["code_creators"]
         self.assertEqual([row["item_key"] for row in rows], ["6869"])
-        self.assertEqual(rows[0]["verdict"], "存疑")
+        self.assertEqual(rows[0]["verdict"], "unclear")
         self.assertIn("没有同番号文件", rows[0]["reason"])
 
     def test_a_cleaned_up_creator_leaves_the_queue_on_its_own(self):
@@ -3271,23 +3813,22 @@ class PerformerAvatarApplyTests(ReviewQueueTests):
         self.assertEqual(result["applied_assets"], 0)
         self.assertFalse((self.avatar_root / "performer-9.img").exists())
 
-    def test_every_approvable_category_can_land(self):
-        """每个能被批准的类别，要么有落地分支，要么明确声明只记决定。
-
-        `w_review_decision` 的落地分支是一条条手写的，把类别加进白名单却忘了写分支，
-        表现就是「点通过、什么也没发生」——这个组合最糟：留痕说通过、实际没写。
-        已经犯过三次，所以这里不再靠人记。
-        """
-        source = pathlib.Path(rm_review.__file__).read_text(encoding="utf-8")
-        block = source.split("if category not in {", 1)[1].split("}", 1)[0]
-        whitelist = set(re.findall(r'"(\w+)"', block))
-        self.assertGreaterEqual(len(whitelist), 10, "没解析到分类白名单，门槛会空转")
-        lands = set(re.findall(r'elif category == "(\w+)" and status == "approved"', source))
-        lands |= set(re.findall(r'if category == "(\w+)" and status == "approved"', source))
-        declared = set(rm_review.DECISION_ONLY_CATEGORIES)
-        missing = sorted(whitelist - lands - declared)
-        self.assertEqual(
-            missing, [],
-            "这些类别能被批准却既没有落地分支、也没声明只记决定："
-            "补一个 _install_* 分支，或把它写进 DECISION_ONLY_CATEGORIES 并说明原因",
-        )
+    def test_each_approval_category_validates_evidence_or_explicitly_records_only(self):
+        """需落库的分类拒绝缺失候选并回滚；声明只记决定的分类保存批准。"""
+        for category in rm_review.REVIEW_CATEGORIES:
+            with self.subTest(category=category):
+                payload = {'category': category, 'item_key': 'missing-candidate',
+                           'status': 'approved', 'candidate_key': 'missing-source'}
+                if category in rm_review.DECISION_ONLY_CATEGORIES:
+                    result = rm_review.w_review_decision(self.contract, payload)
+                    self.assertEqual(result['applied_assets'], 0)
+                    expected = ('approved',)
+                else:
+                    with self.assertRaisesRegex(ValueError, '所选.*不在当前批次'):
+                        rm_review.w_review_decision(self.contract, payload)
+                    expected = None
+                with self.contract.read_connection() as connection:
+                    decision = connection.execute(
+                        'SELECT status FROM review_decision WHERE category=? AND item_key=?',
+                        (category, 'missing-candidate')).fetchone()
+                self.assertEqual(tuple(decision) if decision else None, expected)

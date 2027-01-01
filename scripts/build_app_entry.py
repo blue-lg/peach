@@ -72,8 +72,12 @@ def cli_commands() -> frozenset[str]:
     return subcommands()
 
 
+#: 父进程限时读取媒体与配套图片时拉起的短命子进程（`media_io`、`local_poster`）。
+READ_HELPERS = frozenset({"media-read", "local-image"})
+
+
 def wants_cli(argv: list[str]) -> bool:
-    return len(argv) > 1 and argv[1] in cli_commands()
+    return len(argv) > 1 and (argv[1] in ("-h", "--help") or argv[1] in cli_commands())
 
 
 def installer_reporting(usage: str, errors: str) -> int:
@@ -90,12 +94,6 @@ def installer_command(argv: list[str]) -> int:
     remote_reporting.disable_for_process()
     if len(argv) == 4 and argv[1] == "--installer-reporting":
         return installer_reporting(argv[2], argv[3])
-    if len(argv) == 3 and argv[1] == "--installer-library-sharing":
-        if argv[2] not in {"0", "1"}:
-            return 2
-        from peach import library_sharing, settings_file
-        library_sharing.save_choice(settings_file.active(), argv[2] == "1")
-        return 0
     error_reporting.install()
     if len(argv) == 2 and argv[1] in {"--installer-stop", "--installer-uninstall"}:
         from peach.desktop_installer import main as run_installer
@@ -127,6 +125,19 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) > 1 and argv[1].startswith("--installer-"):
         return installer_command(argv)
     from peach import error_reporting
+    if len(argv) == 4 and argv[1] == "--relocate-data":
+        # 迁移助手不能在要搬走的数据目录里开着任何文件：崩溃日志改写到临时目录，
+        # 也不发送统计（那会写数据目录里的发送记录）。
+        import tempfile
+        from peach import remote_reporting
+        from peach.data_storage import apply as relocate_data
+        remote_reporting.disable_for_process()
+        error_reporting.install(Path(tempfile.gettempdir()) / "Peach" / "logs")
+        return relocate_data(Path(argv[2]), int(argv[3]))
+    if len(argv) > 1 and argv[1] in READ_HELPERS:
+        # 父进程每读一次媒体就起一个：失败由父进程归类上报，自己不发统计，退出时也不提交计数。
+        from peach import remote_reporting
+        remote_reporting.disable_for_process()
     error_reporting.install()
     if len(argv) in (2, 3) and argv[1] == "--diagnostic-report":
         from peach.support_bundle import save_bundle

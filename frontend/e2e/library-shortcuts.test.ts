@@ -26,7 +26,7 @@ describe('我的收藏弹层', () => {
       assert.equal(await avatar.getAttribute('src'), '/test-avatar/archive');
       const missing = page.getByRole('link', { name: '未取得头像', exact: true }).locator('[data-shortcuts-avatar]');
       await missing.locator('svg').waitFor({ state: 'visible' });
-      assert.equal(await missing.locator('img').count(), 0);
+      assert.equal(await missing.locator('img').isVisible(), false);
     } finally { await opened.close() }
   });
   for (const viewport of VIEWPORTS) {
@@ -47,6 +47,8 @@ describe('我的收藏弹层', () => {
       try {
         await page.locator('#settingsBtn').evaluate((button: HTMLElement) => button.click());
         await page.locator('#settingsPanel:not([hidden])').waitFor();
+        // 光学玻璃的位移贴图在空闲时补画，两边都等它落定再比材质。
+        await page.locator('[data-settings-card] [data-settings-nav][data-optic-glass="true"]').waitFor();
         const setting = await page.evaluate((mobile) => {
           const card = document.querySelector('[data-settings-card]')!, nav = card.querySelector('[data-settings-nav]')!, heading = card.querySelector('h2')!;
           const surface = getComputedStyle(card), glass = getComputedStyle(nav), title = getComputedStyle(heading);
@@ -113,8 +115,10 @@ describe('我的收藏弹层', () => {
         await dialog.getByRole('tab', { name: '保存的筛选', exact: true }).press('Home');
         assert.equal(await dialog.getByRole('tab', { name: '全部', exact: true }).getAttribute('aria-selected'), 'true');
         await dialog.getByRole('tab', { name: '全部', exact: true }).press('End');
+        assert.equal(await dialog.getByRole('tab', { name: '事务所', exact: true }).getAttribute('aria-selected'), 'true');
+        await dialog.getByRole('tab', { name: '保存的筛选', exact: true }).click();
         assert.equal(await dialog.getByRole('tab', { name: '保存的筛选', exact: true }).getAttribute('aria-selected'), 'true');
-        assert.equal(await dialog.getByRole('textbox', { name: '搜索收藏' }).count(), 0);
+        assert.equal(await dialog.getByRole('searchbox', { name: '搜索收藏' }).count(), 0);
         await dialog.getByRole('textbox', { name: '筛选名称' }).fill('VR 待看');
         await dialog.getByRole('button', { name: '保存当前筛选', exact: true }).click();
         const link = dialog.getByRole('link', { name: 'VR 待看', exact: true });
@@ -136,10 +140,13 @@ describe('我的收藏弹层', () => {
         await dialog.getByRole('button', { name: /^取消收藏/ }).click();
         await dialog.getByRole('heading', { name: '还没有收藏', exact: true }).waitFor();
         const close = dialog.getByRole('button', { name: '关闭我的收藏', exact: true });
-        assert.equal(await close.locator('use').getAttribute('href'), '#i-x');
-        assert.deepEqual(await close.evaluate(node => {
-          const box = node.getBoundingClientRect(); return [box.width, box.height];
-        }), [24, 24]);
+        const closeMetrics = await close.evaluate(button => {
+          const box = button.getBoundingClientRect();
+          const icon = button.querySelector('svg[aria-hidden="true"]')!.getBoundingClientRect();
+          return { button: [box.width, box.height], icon: [icon.width, icon.height],
+            round: parseFloat(getComputedStyle(button).borderRadius) >= box.width / 2 };
+        });
+        assert.deepEqual(closeMetrics, { button: [24, 24], icon: [16, 16], round: true });
         await close.click();
         await dialog.waitFor({ state: 'hidden' });
         for (const [label, path] of [['已标记', '/flagged'], ['稍后看', '/watch-later']]) {

@@ -13,10 +13,15 @@ import sqlite3
 import subprocess
 import urllib.parse
 import urllib.request
+import sys
 import zipfile
 
-from smoke_desktop import (artifact_processes, assert_requires_login, complete_first_run,
-                           smoke_directory, smoke_environment, stop_tray, wait_for, wait_health)
+if str(Path(__file__).resolve().parents[1] / "src") not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from peach.interface_text import dev as t  # noqa: E402
+from smoke_desktop import (artifact_processes, assert_playback_fixture_stream, assert_requires_login,
+                           complete_first_run, playback_request, scan_playback_fixture, smoke_directory,
+                           smoke_environment, stop_tray, wait_for, wait_health)
 
 
 APP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{02D9748A-78F6-4866-AC75-918177194DAB}_is1"
@@ -52,7 +57,7 @@ def download(opener, root: Path, version: str, kind: str) -> Path:
             output.write(chunk)
     with target.open("rb") as source:
         digest = "sha256:" + hashlib.file_digest(source, "sha256").hexdigest()
-    assert digest == asset["digest"], f"制品 SHA-256 不符：{name}"
+    assert digest == asset["digest"], t("smoke_overlay_upgrade.digestMismatch", name=name)
     print(json.dumps({"phase": "download", "asset": name, "digest": digest}), flush=True)
     return target
 
@@ -71,7 +76,7 @@ def verify(opener, base: str, data: Path, media: Path, original: dict, password:
     if commit:
         assert health["build_commit"] == commit, health
     for relative, content in original.items():
-        assert (data / relative).read_bytes() == content, f"文件未保留：{relative}"
+        assert (data / relative).read_bytes() == content, t("smoke_overlay_upgrade.fileLost", path=relative)
     with closing(sqlite3.connect(data / "database/ledger.db")) as connection:
         assert connection.execute("SELECT value FROM overlay_upgrade_fixture").fetchall() == [("retained",)]
     assert (media / "retained.txt").read_text(encoding="utf-8") == "保留媒体目录"
@@ -91,7 +96,7 @@ def uninstall_and_verify(application: Path, data: Path, media: Path, original: d
     """卸载覆盖后的程序，核对程序登记清除且用户数据仍可读取。"""
     subprocess.run([str(application / "unins000.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
         env=environment, timeout=120, check=True)
-    wait_for(lambda: not application.exists(), "卸载程序目录", timeout=120)
+    wait_for(lambda: not application.exists(), t("smoke_overlay_upgrade.waitUninstall"), timeout=120)
     assert installation() is None and not menu_path().exists()
     for relative, content in original.items():
         assert (data / relative).read_bytes() == content
@@ -101,8 +106,31 @@ def uninstall_and_verify(application: Path, data: Path, media: Path, original: d
     print(json.dumps({"ok": True, "phase": "uninstall-keeps-data"}), flush=True)
 
 
+def _seed_resume(opener, base: str, asset: int, version: str):
+    # 0.63.0 之前从账本的离开比例恢复位置。
+    exact = tuple(map(int, version.split("-")[0].split("."))) >= (0, 63, 0)
+    position = {"seconds": 0.25, "updated_at": 1}
+    memory_path = f"/api/player/memory?video=item:{asset}"
+    if exact:
+        assert playback_request(opener, base, memory_path, {"position": position}, "PUT")["position"] == position
+    else:
+        receipt = playback_request(opener, base, "/api/activity",
+                                   {"id": asset, "position": 0.25, "duration": 1, "delta": 0.25})
+        assert receipt["leave_ratio"] == 0.25, receipt
+    return exact, memory_path, position
+
+
+def _verify_resume(opener, base: str, asset: int, exact: bool, memory_path: str, position: dict) -> str:
+    if exact:
+        assert playback_request(opener, base, memory_path)["position"] == position
+    else:
+        assert playback_request(opener, base, f"/api/item?id={asset}")["leave_ratio"] == 0.25
+    assert_playback_fixture_stream(opener, base, asset)
+    return "playback-position" if exact else "legacy-leave-ratio"
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=t("smoke_overlay_upgrade.description"))
     parser.add_argument("--from-version", required=True)
     parser.add_argument("--to-version", required=True)
     parser.add_argument("--to-commit", required=True)
@@ -114,10 +142,10 @@ def main() -> int:
     if not args.apply:
         print(json.dumps({"from": args.from_version, "to": args.to_version, "kind": args.kind, "apply": False}))
         return 0
-    assert os.name == "nt", "覆盖升级验收需要 Windows"
+    assert os.name == "nt", t("smoke_overlay_upgrade.windowsOnly")
     if args.kind == "installer":
-        assert os.environ.get("GITHUB_ACTIONS") == "true", "安装包验收只允许在干净的 Actions runner 上运行"
-        assert installation() is None and not menu_path().exists(), "已有 Peach 安装登记或快捷方式，停止验收"
+        assert os.environ.get("GITHUB_ACTIONS") == "true", t("smoke_overlay_upgrade.cleanRunnerOnly")
+        assert installation() is None and not menu_path().exists(), t("smoke_overlay_upgrade.existingInstall")
     cookies = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cookies))
     with smoke_directory(args.evidence_dir.resolve()) as root:
@@ -156,6 +184,7 @@ def main() -> int:
             finally:
                 setup.terminate()
                 setup.wait(timeout=15)
+            asset = scan_playback_fixture(executable, media, data, environment)
             with closing(sqlite3.connect(data / "database/ledger.db")) as connection, connection:
                 connection.execute("CREATE TABLE overlay_upgrade_fixture(value TEXT)")
                 connection.execute("INSERT INTO overlay_upgrade_fixture VALUES ('retained')")
@@ -165,11 +194,12 @@ def main() -> int:
                 stdout=log, stderr=log)
             try:
                 verify(opener, base, data, media, original, password, args.from_version, "", log_path)
+                exact, memory_path, position = _seed_resume(opener, base, asset, args.from_version)
                 if args.kind == "installer":
                     # 让安装器停止正在运行的旧版，并通过登记记住的目录原位安装。
                     install(new, application, installer_environment, root / "install-new.log", reuse=True)
                     launcher.wait(timeout=15)
-                    wait_for(lambda: not artifact_processes(executable), "安装器停止旧版全部进程", timeout=20)
+                    wait_for(lambda: not artifact_processes(executable), t("smoke_overlay_upgrade.waitOldProcesses"), timeout=20)
                     registered = installation()
                     assert registered["DisplayVersion"] == args.to_version, registered
                     assert Path(registered["Inno Setup: App Path"]).resolve() == application, registered
@@ -184,10 +214,12 @@ def main() -> int:
                     stdout=log, stderr=log)
                 health = verify(opener, base, data, media, original, password,
                     args.to_version, args.to_commit, log_path)
+                resume_check = _verify_resume(opener, base, asset, exact, memory_path, position)
                 print(json.dumps({"ok": True, "phase": "overlay", "kind": args.kind,
                     "data_location": args.data_location,
                     "version": health["version"], "build_commit": health["build_commit"],
-                    "checks": ["config", "password", "ledger", "media", "data-root", "login", "ready", "items"]}), flush=True)
+                    "checks": ["config", "password", "ledger", "media", "data-root", "login", "ready", "items",
+                               resume_check]}), flush=True)
             finally:
                 stop_tray(executable, root, environment, log, launcher)
             if args.kind == "installer":

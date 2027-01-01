@@ -6,6 +6,7 @@
  *
  * 宽字形（「Aa」是 1.4:1）的 viewBox 跟着 symbol 的比例走，同遗留层 `icon()` 的
  * 共用几何定义；宿主决定高度，宽度由字形比例决定。 */
+import { cx } from '@/utils/cx';
 import type { ComponentType } from 'react';
 import { iconGeometry } from '../../core/icon-geometry';
 
@@ -20,13 +21,13 @@ export function spriteGlyph(name: string): Glyph {
   const Sprite: Glyph = wide
     ? ({ className }) => (
       <svg aria-hidden viewBox={viewBox}
-        className={`iconwide shrink-0 fill-current ${className ?? 'h-4 w-auto'}`}>
+        className={cx('iconwide shrink-0 fill-current', className ?? 'h-4 w-auto')}>
         <use href={`#i-${name}`} />
       </svg>
     )
     : ({ className }) => (
       <svg aria-hidden viewBox="0 0 24 24" fill="none" strokeLinecap="round" strokeLinejoin="round"
-        className={`shrink-0 stroke-current stroke-2 ${className ?? 'size-4'}`}>
+        className={cx('shrink-0 stroke-current stroke-2', className ?? 'size-4')}>
         <use href={`#i-${name}`} />
       </svg>
     );

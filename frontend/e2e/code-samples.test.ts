@@ -104,7 +104,7 @@ describe('番号样张', () => {
     try {
       assert.equal(opened.documents.length, 1, '夹具直接打开目标资料页，页面只导航一次');
       assert.equal(new URL(opened.documents[0]).pathname, `/performers/${encodeURIComponent(NAME)}`);
-      assert.equal(await page.locator('[data-entity-media] [data-media-view="photos"]').getAttribute('aria-pressed'),
+      assert.equal(await page.locator('[data-entity-media] [data-media-view="photos"]').getAttribute('aria-checked'),
         'true');
       assert.deepEqual(await groups(page), [['SSIS-057', 3], ['SSIS-001', 2]]);
       // 第一段的 28px 段距与筛选浮层 22px 的下边距合并成一段，不叠加。

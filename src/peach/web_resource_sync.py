@@ -15,24 +15,29 @@
 """
 from __future__ import annotations
 
-import errno
 import os
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from contextvars import copy_context
+from .task_control import controlled
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Protocol, Sequence
 
-from . import jav_poster_crop
-from .catalog_rules import dir_expr, normalise_code_key, photo_set_title
+from . import jav_poster_crop, media_io
+from .catalog_rules import dir_expr, normalise_code_key
 from .config import LOCATION_ROOT_DECLARATIONS
 from .jobs import BackgroundJob
 from .media import normalized_path
 from .media_sources import SCANNABLE_LOCATIONS
 from .personal_records import VANISHED, mark_vanished, record_holders
-from .platform import is_unmapped, root_online, translate_ledger_path, within_root
+from .platform import is_unmapped, translate_ledger_path, within_root
 from .record_rehome import reattach_vanished
+from .user_messages import UserInterruptedError, UserValueError, message_fields
+from .web_entity import photo_set_heading
 
 #: 「同步删除」回执里，记录已接到另一个版本、旧行已删的那一条。
 REATTACHED = "reattached"
@@ -60,19 +65,58 @@ class ResourceSyncContract(Protocol):
 
 
 def source_is_online(location: str) -> bool:
-    """这个来源整体在不在线。对账前的唯一闸门。"""
+    """这个来源整体在不在线。对账前的唯一闸门；根目录读取超时同样算不在线。"""
     declared = LOCATION_ROOT_DECLARATIONS.get(location)
     if not declared:
         return False
     # 几个根都在才算在线：少一块盘就对账，那块盘上的文件会被整批判成丢失。
     for root in declared:
         resolved = translate_ledger_path(root)
-        if is_unmapped(resolved) or not root_online(resolved):
+        if is_unmapped(resolved):
+            return False
+        try:
+            if not media_io.root_online(resolved):
+                return False
+        except OSError:
             return False
     return True
 
 
 RESOURCE_SCAN_WORKERS = 8
+#: 复核候选时一个读取子进程问的条数；每批之间过一次停点。
+CONFIRM_BATCH = 200
+#: 对账本目录时一个读取子进程连续读的目录数；几个读取线程各领一批。
+SCAN_BATCH = 64
+#: 扫描进度（当前目录、已读目录数）写进任务状态的最短间隔。
+PROGRESS_SECONDS = 1.0
+
+#: 读完一个目录后报一次：目录、这一段已读几个、这一段一共几个（不知道时为 None）。
+Visited = Callable[[Path, int, int | None], None]
+
+
+def _read_directories(paths: Sequence[Path], *, walk: bool = False):
+    """依次列出这些目录（`walk` 时连同各级子目录），逐个产出 `(目录, 条目列表或 OSError)`。
+
+    一个可终止的只读子进程连续读一串目录（`media_io.read_directories`）：网盘目录一直不返回
+    条目时按期限判超时，只记这一个目录读不了，剩下的换一个子进程接着读。
+    """
+    return media_io.read_directories(paths, walk=walk)
+
+
+def _counter(visited: Visited | None, total: int | None) -> Callable[[Path], None]:
+    """给并发的目录读取计数并转给 `visited`；没有 `visited` 时什么都不做。"""
+    lock = threading.Lock()
+    done = 0
+
+    def count(directory: Path) -> None:
+        nonlocal done
+        if visited is None:
+            return
+        with lock:
+            done += 1
+            value = done
+        visited(directory, value, total)
+    return count
 
 
 def configured_resource_locations() -> tuple[str, ...]:
@@ -81,30 +125,25 @@ def configured_resource_locations() -> tuple[str, ...]:
                  if location in SCANNABLE_LOCATIONS and roots)
 
 
-def _scan_resource_directory(
-    item: tuple[Path, dict[str, list[int]]],
-) -> tuple[list[int], int]:
-    parent, expected = item
+def _compare_listing(expected: dict[str, list[int]], listing) -> tuple[list[int], int]:
+    """一个目录的列举结果对账本：返回已不在的行，和读不出来、只能保留的行数。"""
+    if isinstance(listing, FileNotFoundError):
+        return [asset_id for ids in expected.values() for asset_id in ids], 0
+    if isinstance(listing, OSError):
+        # 读不了或超时：保留账本行、记成读不了，不当成用户删掉了这个目录。
+        return [], sum(len(ids) for ids in expected.values())
     present: set[str] = set()
     unreadable = 0
-    try:
-        with os.scandir(parent) as entries:
-            for entry in entries:
-                key = entry.name.casefold()
-                if key not in expected:
-                    continue
-                try:
-                    if entry.is_file():
-                        present.add(key)
-                except OSError:
-                    # The name was returned but its type could not be read.  Preserve the
-                    # ledger row and report it as unreadable instead of declaring deletion.
-                    present.add(key)
-                    unreadable += len(expected[key])
-    except FileNotFoundError:
-        return [asset_id for ids in expected.values() for asset_id in ids], 0
-    except OSError:
-        return [], sum(len(ids) for ids in expected.values())
+    for entry in listing:
+        key = entry.name.casefold()
+        if key not in expected:
+            continue
+        if entry.error:
+            # 名字列出来了、类型或属性读不出：保留账本行，记成读不了。
+            present.add(key)
+            unreadable += len(expected[key])
+        elif not entry.directory:
+            present.add(key)
     return (
         [asset_id for key, ids in expected.items() if key not in present for asset_id in ids],
         unreadable,
@@ -117,7 +156,7 @@ def _directory_key(path: str | os.PathLike[str]) -> str:
 
 
 def _missing_resource_ids(
-    rows: Sequence, unreadable_dirs: set[str] | None = None,
+    rows: Sequence, unreadable_dirs: set[str] | None = None, visited: Visited | None = None,
 ) -> tuple[list[int], int]:
     """Compare ledger paths one directory listing at a time.
 
@@ -126,36 +165,53 @@ def _missing_resource_ids(
     case-insensitive Windows path semantics.  An unreadable directory is skipped rather than
     being mistaken for a directory that the user deleted; ``unreadable_dirs`` collects it.
     """
-    directories: dict[Path, dict[str, list[int]]] = {}
+    directories: dict[str, tuple[Path, dict[str, list[int]]]] = {}
     for row in rows:
         path = translate_ledger_path(row["path"])
-        expected = directories.setdefault(path.parent, {})
+        _parent, expected = directories.setdefault(_directory_key(path.parent), (path.parent, {}))
         expected.setdefault(path.name.casefold(), []).append(int(row["id"]))
 
-    directory_items = list(directories.items())
-    if len(directory_items) <= 1:
-        results = [_scan_resource_directory(item) for item in directory_items]
+    items = list(directories.items())
+    batches = [items[offset:offset + SCAN_BATCH] for offset in range(0, len(items), SCAN_BATCH)]
+    count = _counter(visited, len(directories))
+
+    @controlled
+    def scan(batch: list) -> list[tuple[str, list[int], int]]:
+        # 停点放在目录边界，不逐条目过：逐条目的停点按速度档节流，几万个条目就要几个小时，
+        # 看上去和卡死一样（#655）。
+        from .task_control import checkpoint
+        checkpoint('scan')
+        expected = dict(batch)
+        results = []
+        with closing(_read_directories([parent for parent, _expected in expected.values()])) as listings:
+            for directory, listing in listings:
+                key = _directory_key(directory)
+                results.append((key, *_compare_listing(expected[key][1], listing)))
+                count(Path(directory))
+                checkpoint('scan')
+        return results
+    if len(batches) <= 1:
+        results = [row for batch in batches for row in scan(batch)]
     else:
         # CloudDrive directory reads are latency-bound metadata requests.  Keep concurrency
         # deliberately small: enough to hide round trips without turning a scan into a media
         # download or overwhelming either mounted provider.
         with ThreadPoolExecutor(
-            max_workers=min(RESOURCE_SCAN_WORKERS, len(directory_items)),
+            max_workers=min(RESOURCE_SCAN_WORKERS, len(batches)),
             thread_name_prefix="PeachResourceScan",
         ) as executor:
-            results = list(executor.map(_scan_resource_directory, directory_items))
-    missing = [asset_id for ids, _unreadable in results for asset_id in ids]
-    unreadable = sum(count for _ids, count in results)
+            futures = [executor.submit(copy_context().run, scan, batch) for batch in batches]
+            results = [row for future in futures for row in future.result()]
+    missing = [asset_id for _key, ids, _unreadable in results for asset_id in ids]
+    unreadable = sum(count for _key, _ids, count in results)
     if unreadable_dirs is not None:
-        unreadable_dirs.update(_directory_key(parent)
-                               for (parent, _expected), (_ids, count) in zip(directory_items, results)
-                               if count)
+        unreadable_dirs.update(key for key, _ids, count in results if count)
     return missing, unreadable
 
 
 def vanished_asset_rows(
     contract: ResourceSyncContract, location: str, *,
-    unreadable_dirs: set[str] | None = None,
+    unreadable_dirs: set[str] | None = None, visited: Visited | None = None,
 ) -> list:
     """这个来源上文件已经不在的行，回收站里的也算，已标「已消失」的不算。
 
@@ -174,12 +230,12 @@ def vanished_asset_rows(
             "WHERE path IS NOT NULL AND location=? AND COALESCE(disposal,'')<>? ORDER BY id",
             (location, VANISHED),
         ).fetchall()
-    missing, _unreadable = _missing_resource_ids(rows, unreadable_dirs)
+    missing, _unreadable = _missing_resource_ids(rows, unreadable_dirs, visited)
     gone = set(missing)
-    return _confirm_vanished([row for row in rows if int(row["id"]) in gone])
+    return _confirm_vanished([row for row in rows if int(row["id"]) in gone], visited)
 
 
-def _confirm_vanished(rows: Sequence) -> list:
+def _confirm_vanished(rows: Sequence, visited: Visited | None = None) -> list:
     """逐条单独问一次「这个文件在不在」，只留还是答不在的。
 
     目录枚举在网盘挂载上会静默漏报。
@@ -192,64 +248,74 @@ def _confirm_vanished(rows: Sequence) -> list:
     """
     if not rows:
         return []
+    batches = [rows[offset:offset + CONFIRM_BATCH] for offset in range(0, len(rows), CONFIRM_BATCH)]
+    count = _counter(visited, len(batches))
 
-    def present(row) -> bool:
-        try:
-            return translate_ledger_path(row["path"]).exists()
-        except OSError:
-            # 读不出来不等于不存在；答不上来的一律留着。
-            return True
+    @controlled
+    def gone(batch: Sequence) -> list:
+        from .task_control import checkpoint
+        checkpoint('scan')
+        paths = [translate_ledger_path(row["path"]) for row in batch]
+        # 一批交给一个可终止的读取子进程问；卡住超过期限的那条答 None。
+        answers = media_io.paths_present(paths)
+        count(paths[-1].parent)
+        # 读不出来、没答上不等于不存在；只有明确答「不在」的才算。
+        return [row for row, answer in zip(batch, answers) if answer is False]
 
     with ThreadPoolExecutor(
-        max_workers=min(RESOURCE_SCAN_WORKERS, len(rows)),
+        max_workers=min(RESOURCE_SCAN_WORKERS, len(batches)),
         thread_name_prefix="PeachVanishedCheck",
     ) as executor:
-        verdicts = list(executor.map(present, rows))
-    return [row for row, here in zip(rows, verdicts) if not here]
+        futures = [executor.submit(copy_context().run, gone, batch) for batch in batches]
+        return [row for future in futures for row in future.result()]
 
 
 def _source_roots(location: str) -> list[Path]:
     return [translate_ledger_path(root) for root in LOCATION_ROOT_DECLARATIONS.get(location, ())]
 
 
-def _hollow_directory(path: Path) -> bool:
-    """CloudDrive 上的空目录：`scandir` 报找不到，`listdir` 却说目录在、里面是空的。
-
-    挂载层给空目录列不出 `.` 与 `..`，`FindFirstFileW` 于是回 `ERROR_FILE_NOT_FOUND`；
-    `os.listdir` 把它当成空目录，`os.scandir`（`os.walk` 走的就是它）当成错误。2026-09-27
-    """
-    try:
-        return path.is_dir() and not path.is_symlink() and not os.listdir(path)
-    except OSError:
-        return False
-
-
-def _empty_directories(roots: Sequence[Path], unreadable_dirs: set[str]) -> list[Path]:
+def _empty_directories(
+    roots: Sequence[Path], unreadable_dirs: set[str], visited: Visited | None = None,
+) -> list[Path]:
     """自底向上找出来源根下的空目录；删掉子目录后会变空的父目录也算，来源根本身不算。
 
-    判空只用 `os.walk` 已经列出来的名字，不再逐个目录多列一次：网盘挂载上每列一次
-    就是一次网络往返。目录链接不跟进，也不算空。读不了的目录记进 `unreadable_dirs`。
+    每个目录只列一次，判空只用列出来的名字：网盘挂载上每列一次就是一次网络往返。整棵树由
+    一个读取子进程连续读（`_read_directories`），读不了或超时的目录记进 `unreadable_dirs`、
+    不算空，它的上级也就不算空。CloudDrive 上列目录报找不到的空目录（错误带 `hollow`）算空。
+    目录链接不跟进，也不算空。每读完一个目录过一次停点，取消在下一个目录前生效。
     """
-    empty: set[str] = set()
+    from .task_control import checkpoint
     found: list[Path] = []
+    count = _counter(visited, None)
     for root in roots:
-        # 自底向上时子目录的 onerror 先于父目录产出，空目录在这里记下，父目录照常判空。
-        def on_walk_error(error: OSError, root: Path = root) -> None:
-            path = Path(error.filename) if isinstance(error, FileNotFoundError) and error.filename else None
-            if path is not None and path != root and _hollow_directory(path):
-                empty.add(_directory_key(path))
-                found.append(path)
-            else:
-                unreadable_dirs.add(_directory_key(error.filename or root))
-
-        for directory, subdirectories, files in os.walk(
-                root, topdown=False, onerror=on_walk_error, followlinks=False):
-            candidate = Path(directory)
-            if files or candidate == root or candidate.is_symlink():
+        root_key = _directory_key(root)
+        empty: set[str] = set()
+        listed: list[tuple[Path, bool, list[Path]]] = []
+        with closing(_read_directories([root], walk=True)) as listings:
+            for directory, listing in listings:
+                directory = Path(directory)
+                key = _directory_key(directory)
+                count(directory)
+                if isinstance(listing, OSError):
+                    if (isinstance(listing, FileNotFoundError) and key != root_key
+                            and getattr(listing, "hollow", False)):
+                        empty.add(key)
+                        found.append(directory)
+                    else:
+                        unreadable_dirs.add(key)
+                else:
+                    subdirectories = [Path(entry.path) for entry in listing
+                                      if entry.directory and not entry.symlink and not entry.error]
+                    # 文件、目录链接、读不出类型的条目都让这个目录不空。
+                    listed.append((directory, len(subdirectories) < len(listing), subdirectories))
+                checkpoint('scan')
+        # 自顶向下的次序倒过来，每个目录都排在它所有下级之后。
+        for directory, occupied, subdirectories in reversed(listed):
+            if occupied or _directory_key(directory) == root_key:
                 continue
-            if all(_directory_key(os.path.join(directory, name)) in empty for name in subdirectories):
-                empty.add(_directory_key(candidate))
-                found.append(candidate)
+            if all(_directory_key(path) in empty for path in subdirectories):
+                empty.add(_directory_key(directory))
+                found.append(directory)
     return found
 
 
@@ -268,7 +334,7 @@ def _keeps_records(contract: ResourceSyncContract, rows: Sequence) -> set[int]:
 def _scan_sources(
     contract: ResourceSyncContract,
     progress: Callable[[dict], None] | None = None,
-    *, resume_state=None, checkpoint=None,
+    *, resume_state=None, checkpoint=None, visited: Visited | None = None,
 ) -> dict:
     """只读核对每个在线来源：文件已不在盘上的行（分删除与标已消失两档）、空文件夹、读不了的目录。"""
     with contract.read_connection() as connection:
@@ -288,8 +354,8 @@ def _scan_sources(
         part = dict(source=source, vanished_ids=[], keep_ids=[], empty_dirs=[])
         if online:
             unreadable: set[str] = set()
-            gone = vanished_asset_rows(contract, location, unreadable_dirs=unreadable)
-            empties = _empty_directories(_source_roots(location), unreadable)
+            gone = vanished_asset_rows(contract, location, unreadable_dirs=unreadable, visited=visited)
+            empties = _empty_directories(_source_roots(location), unreadable, visited)
             part['vanished_ids'] = [int(row['id']) for row in gone]
             keep = _keeps_records(contract, gone)
             part['keep_ids'] = sorted(keep)
@@ -301,7 +367,7 @@ def _scan_sources(
         if progress is not None:
             progress(source)
         if checkpoint and not checkpoint(scan_checkpoint={'parts': parts}, sources=sources):
-            raise InterruptedError('资源检查已停止')
+            raise UserInterruptedError("errors.webResourceSync.scanStopped")
     sources = [part['source'] for part in parts.values()]
     vanished_ids = sorted({value for part in parts.values() for value in part['vanished_ids']})
     keep_ids = {value for part in parts.values() for value in part['keep_ids']}
@@ -340,22 +406,30 @@ def _cache_owners(
     contract: ResourceSyncContract, excluded_ids: Sequence[int] = (),
     retired_ids: Sequence[int] = (),
 ) -> tuple[set[int], set[str], set[Path]]:
-    """缓存还有主人的三把键：按 id 认的、按番号认的、快照路径。
+    """缓存还有主人的三把键：按 id 认的、按封面键认的、快照路径。
 
     `excluded_ids` 是这一轮要永久删除的行，它们的缓存全都不算有主。`retired_ids` 是这一轮
     要标「已消失」的行，已经标过的也一样：快照与封面留给孤儿记录列表认片（ADR-0087），
     按 id 生成的转码、分片、时间轴与海报帧对一个读不到的文件没有用处，照孤儿清掉。
+
+    封面键除了馆藏的番号，还有没有番号的作品的 `ASSET-ID-<id>`，以及关注里没忽略的新作、
+    想要清单里还没入库的番号：库外这两类的封面由补封面装进同一个目录，详情页和卡片照样读。
     """
+    from .western_artwork import artwork_key
     with contract.read_connection() as connection:
         rows = connection.execute(
             "SELECT id,code,snapshot_path,disposal FROM asset WHERE COALESCE(disposal,'')!='trash'",
         ).fetchall()
+        outside = connection.execute(
+            "SELECT code FROM feed_discovery WHERE ignored_at IS NULL"
+            " UNION ALL SELECT code_key FROM want_item WHERE state<>'acquired'").fetchall()
     excluded = {int(item) for item in excluded_ids}
     retired = {int(item) for item in retired_ids}
     rows = [row for row in rows if int(row["id"]) not in excluded]
     active_ids = {int(row["id"]) for row in rows
                   if row["disposal"] is None and int(row["id"]) not in retired}
-    active_codes = {normalise_code_key(row["code"]) for row in rows if row["code"]}
+    active_codes = {artwork_key(int(row["id"]), row["code"]) for row in rows}
+    active_codes.update(normalise_code_key(row[0]) for row in outside if row[0])
     active_codes.discard("")
     translate = contract.snapshot_root is not None
     active_snapshots = {normalized_path(row["snapshot_path"]) if translate else Path(row["snapshot_path"])
@@ -462,17 +536,81 @@ def _resource_orphan_plan(
     }
 
 
+def _purged_cache_plan(contract: ResourceSyncContract, purged: Sequence[tuple[int, str | None]]) -> dict:
+    """只算这一次永久删除的资产留下的可重建产物，形状同 `_resource_orphan_plan`。
+
+    按 id 生成的文件与目录直接按名字认，只有海报帧与转码缓存要把各自目录列一次；快照随
+    账本行由 `_finish_purge` 删掉。封面按封面键认，还有别的行或库外清单用着就留下。
+    """
+    files: list[tuple[str, Path, int]] = []
+    cleanup_dirs: set[Path] = set()
+    ids = {int(asset_id) for asset_id, _code in purged}
+    if not ids or not contract.resource_cleanup_enabled:
+        return {"files": files, "dirs": cleanup_dirs}
+
+    def managed(root):
+        return root is not None and _managed_cache_root(contract, root) and root.is_dir()
+
+    for root, kind, pattern in (
+        (contract.poster_root, "posters", re.compile(r"^(\d+)_\d+\.jpg$")),
+        (contract.transcode_root, "transcodes", re.compile(r"^(\d+)-.+\.(?:mp4|mp4hdr)$")),
+    ):
+        if managed(root):
+            for path in root.iterdir():
+                match = pattern.match(path.name)
+                if match and int(match.group(1)) in ids and path.is_file():
+                    _cache_file(path, kind, files)
+    for root, kind in ((contract.photo_root, "photo-thumbs"), (contract.avatar_root, "asset-avatars")):
+        if managed(root):
+            for asset_id in ids:
+                if (root / f"{asset_id}.jpg").is_file():
+                    _cache_file(root / f"{asset_id}.jpg", kind, files)
+    from .timeline_sheets import sheet_dir
+    for root, kind, folder in ((contract.stream_root, "stream-segments", lambda root, asset_id: root / str(asset_id)),
+                               (contract.timeline_root, "timeline", sheet_dir)):
+        if managed(root):
+            for asset_id in ids:
+                directory = folder(root, asset_id)
+                if directory.is_dir():
+                    cleanup_dirs.add(directory)
+                    for path in directory.rglob("*"):
+                        if path.is_file():
+                            _cache_file(path, kind, files)
+    if managed(contract.cover_root):
+        from .western_artwork import artwork_key
+        _active_ids, active_codes, _snapshots = _cache_owners(contract)
+        for key in {artwork_key(int(asset_id), code) for asset_id, code in purged} - active_codes:
+            for name in (f"{key}.jpg", f"{key}.face.json", f"{key}{jav_poster_crop.SIDECAR_SUFFIX}"):
+                if (contract.cover_root / name).is_file():
+                    _cache_file(contract.cover_root / name, "covers", files)
+    return {"files": files, "dirs": cleanup_dirs}
+
+
+def clean_purged_caches(contract: ResourceSyncContract, purged: Sequence[tuple[int, str | None]]) -> dict:
+    """永久删除之后，只清这几部留下的可重建产物；回执形状同 `clean_resource_orphans`。
+
+    原先删完一批要把整个派生目录扫一遍（快照目录几万个文件），而这一步排在删除请求里。
+    其他原因留下的孤儿由资源同步那一轮的 `clean_resource_orphans` 兜底。
+    """
+    return _apply_cleanup(_purged_cache_plan(contract, purged))
+
+
 def clean_resource_orphans(contract: ResourceSyncContract, *, progress=None, checkpoint=None, resume_state=None) -> dict:
     if progress:
-        progress(checked=0, total=None, message="正在核对可重建缓存清单")
-    plan = _resource_orphan_plan(contract)
+        progress(checked=0, total=None, **message_fields("jobMessage.webResourceSync.checkingCache"))
+    return _apply_cleanup(_resource_orphan_plan(contract), progress=progress, checkpoint=checkpoint,
+                          resume_state=resume_state)
+
+
+def _apply_cleanup(plan: dict, *, progress=None, checkpoint=None, resume_state=None) -> dict:
     previous = (resume_state or {}).get('cache_checkpoint') or {}
     removed = previous.get('cache_removed', 0)
     reclaimed = previous.get('bytes_reclaimed', 0)
     blocked = list(previous.get('cache_blocked') or [])
     for index, (kind, path, size) in enumerate(plan["files"]):
         if progress:
-            progress(checked=index, total=len(plan["files"]), message=f"清理缓存：已处理 {index} / {len(plan['files'])} 个")
+            progress(checked=index, total=len(plan["files"]), **message_fields(
+                "jobMessage.webResourceSync.cleaningCache", {"checked": index, "total": len(plan["files"])}))
         try:
             path.unlink(missing_ok=True)
             removed += 1
@@ -482,9 +620,9 @@ def clean_resource_orphans(contract: ResourceSyncContract, *, progress=None, che
                             "reason": error.strerror or str(error)})
         if checkpoint and not checkpoint(cache_checkpoint=dict(cache_removed=removed, bytes_reclaimed=reclaimed,
                                                                 cache_blocked=blocked)):
-            raise InterruptedError('缓存清理已停止')
+            raise UserInterruptedError("errors.webResourceSync.cacheCleanupStopped")
     if progress:
-        progress(checked=0, total=None, message="正在整理缓存目录并汇总释放空间")
+        progress(checked=0, total=None, **message_fields("jobMessage.webResourceSync.tidyingCache"))
     for directory in sorted(plan["dirs"], key=lambda item: len(item.parts), reverse=True):
         try:
             shutil.rmtree(directory)
@@ -509,7 +647,8 @@ def _resource_scan_public(state: dict) -> dict:
         "sources": [dict(source) for source in state["sources"]],
         "completed_sources": len(state["sources"]),
         "total_sources": len(configured_resource_locations()),
-        **({"error": state["error"]} if state["status"] == "failed" else {}),
+        **({key: state[key] for key in ("error", "error_code", "error_params") if key in state}
+           if state["status"] == "failed" else {}),
     }
 
 
@@ -523,8 +662,23 @@ def _run_resource_scan(contract: ResourceSyncContract, scan_id: str) -> None:
                 state['sources'] = [row for row in state['sources'] if row['location'] != source['location']]
                 state["sources"].append(dict(source))
 
+    lock = threading.Lock()
+    reported = 0.0
+
+    def visited(directory: Path, done: int, total: int | None) -> None:
+        # 读完一个目录就可能来一次，几个读取线程共用节流：心跳与当前目录约一秒一更。
+        nonlocal reported
+        now = time.monotonic()
+        with lock:
+            if now - reported < PROGRESS_SECONDS:
+                return
+            reported = now
+        job.update(scan_id, checked=done, total=total,
+                   current={"label": getattr(directory, "name", "") or os.fspath(directory)})
+
     scan = _scan_sources(contract, progress, resume_state=job.snapshot(),
-                         checkpoint=lambda **fields: job.checkpoint(scan_id, **fields))
+                         checkpoint=lambda **fields: job.checkpoint(scan_id, **fields),
+                         visited=visited)
     # 候选名单和空目录路径只留在任务状态里，不进 `result`：公开投影整个下发 `result`，
     # 物理路径不出服务端。
     job.update(scan_id, status="complete", result=_scan_result(contract, scan),
@@ -572,10 +726,10 @@ def w_resource_sync_scan(contract: ResourceSyncContract, body=None):
                 }
             return _resource_scan_public(state)
         if not configured_resource_locations():
-            raise ValueError("请先在配置页添加媒体目录")
+            raise UserValueError("api.resourceSync.addMediaDirectory")
         return _background_resource_scan(contract, restart=body.get("restart") is True)
     if not configured_resource_locations():
-        raise ValueError("请先在配置页添加媒体目录")
+        raise UserValueError("api.resourceSync.addMediaDirectory")
     return _scan_result(contract, _scan_sources(contract))
 
 
@@ -617,26 +771,28 @@ def _recheck_vanished(contract: ResourceSyncContract, asset_ids: Sequence[int]) 
     return [row for row in confirmed if row["location"] in still_online]
 
 
-def _remove_empty_directories(paths: Sequence[Path], roots: Sequence[Path]) -> tuple[int, int]:
+def _remove_empty_directories(paths: Sequence[Path], roots: Sequence[Path],
+                              progress: Callable[[int, int], None] | None = None) -> tuple[int, int]:
     """按深度从深到浅删检查报出的空目录；来源根和根外的路径一律不碰。
 
-    `rmdir` 只删得掉空目录：检查之后又放进东西的目录照样留着，不算失败。
+    `rmdir` 只删得掉空目录：检查之后又放进东西的目录、目录链接照样留着，不算失败。删除交给
+    可终止的子进程连续做（`media_io.remove_directories`），网盘上卡住的那个只记一次失败，
+    剩下的照删；每删完一个过一次停点，取消在下一个目录前生效。
     """
-    removed = errors = 0
-    for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
-        if (path in roots or path.is_symlink()
-                or not any(within_root(path, root) for root in roots)):
-            continue
-        try:
-            path.rmdir()
-        except FileNotFoundError:
-            # CloudDrive 会在最后一个子项消失时自己收掉空的一层；删文件那一步也会顺手清空父目录。
-            continue
-        except OSError as error:
-            if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+    from .task_control import checkpoint
+    targets = [path for path in sorted(paths, key=lambda item: len(item.parts), reverse=True)
+               if path not in roots and any(within_root(path, root) for root in roots)]
+    removed = errors = done = 0
+    with closing(media_io.remove_directories(targets)) as results:
+        for _path, result in results:
+            done += 1
+            if result == "removed":
+                removed += 1
+            elif isinstance(result, OSError):
                 errors += 1
-            continue
-        removed += 1
+            if progress is not None:
+                progress(done, len(targets))
+            checkpoint(None)
     return removed, errors
 
 
@@ -662,7 +818,8 @@ def _apply_missing_records(contract, state, report, checkpoint, resume_state):
     """逐批复核失效记录，保存完成集合与累计回执。"""
     saved = (resume_state or {}).get('apply_checkpoint') or {}
     processed = set(saved.get('processed') or [])
-    report(checked=len(processed), total=len(state['vanished_ids']), message="正在逐条复核失效记录")
+    report(checked=len(processed), total=len(state['vanished_ids']),
+           **message_fields("jobMessage.webResourceSync.recheckingRecords"))
     marked, reattached = list(saved.get('marked') or []), list(saved.get('reattached') or [])
     purge = dict(saved.get('purge') or {'purged': 0, 'blocked': [], 'empty_dirs_removed': 0})
     pending = [value for value in state['vanished_ids'] if value not in processed]
@@ -678,10 +835,11 @@ def _apply_missing_records(contract, state, report, checkpoint, resume_state):
                 purge[field] += int(result.get(field) or 0)
             purge['blocked'].extend(result.get('blocked') or [])
         processed.update(selected)
-        report(checked=len(processed), total=len(state['vanished_ids']), message='正在处理失效记录')
+        report(checked=len(processed), total=len(state['vanished_ids']),
+               **message_fields("jobMessage.webResourceSync.processingRecords"))
         if checkpoint and not checkpoint(apply_checkpoint=dict(processed=sorted(processed), marked=marked,
                                                                 reattached=reattached, purge=purge)):
-            raise InterruptedError('资源清理已停止')
+            raise UserInterruptedError("errors.webResourceSync.cleanupStopped")
     return marked, reattached, purge
 
 
@@ -694,35 +852,39 @@ def w_resource_sync_apply(contract: ResourceSyncContract, body, *, progress=None
     `blocked`；删除这一档不可撤销，所以只认检查给的候选集合。
     """
     if not configured_resource_locations():
-        raise ValueError("请先在配置页添加媒体目录")
+        raise UserValueError("api.resourceSync.addMediaDirectory")
     if body.get("confirm") is not True:
         raise ValueError("resource sync requires confirmation")
     scan_id = str(body.get("scan_id") or "")
-    from .job_recovery import current_job_id, read
-    recovering = (read(contract.db_path, 'resource-apply').get('checkpoint') or {}) if current_job_id.get() else {}
-    if not recovering.get('apply_receipt'):
-        _completed_scan(contract, scan_id)
     if body.get("background"):
+        _completed_scan(contract, scan_id)
         job = contract.resource_apply_job
         def work(job_id):
             result = w_resource_sync_apply(contract, {**body, "background": False},
                 progress=lambda **fields: job.update(job_id, **fields),
                 checkpoint=lambda **fields: job.checkpoint(job_id, **fields), resume_state=job.snapshot())
             job.update(job_id, **result, status="complete", completed_at=time.time())
-        return job.start(work, restart=True, initial={"message": "正在逐条复核失效记录"}, recovery=body)
+        return job.start(work, restart=True, initial=message_fields("jobMessage.webResourceSync.recheckingRecords"))
     if (resume_state or {}).get('apply_receipt'):
         return resume_state['apply_receipt']
     state = _completed_scan(contract, scan_id)
     report = progress or (lambda **_fields: None)
     marked, reattached, purge = _apply_missing_records(
         contract, state, report, checkpoint, resume_state)
-    report(checked=0, total=None, message="正在删除空文件夹")
+    report(checked=0, total=None, **message_fields("jobMessage.webResourceSync.removingEmptyFolders"))
     dirs_removed, dir_errors = 0, 0
+    reported = 0.0
+
+    def removing(done: int, total: int) -> None:
+        nonlocal reported
+        if time.monotonic() - reported >= PROGRESS_SECONDS:
+            reported = time.monotonic()
+            report(checked=done, total=total, **message_fields("jobMessage.webResourceSync.removingEmptyFolders"))
     for location, paths in state["empty_dirs"].items():
         if location not in configured_resource_locations() or not source_is_online(location):
             continue
         removed, errors = _remove_empty_directories([Path(path) for path in paths],
-                                                    _source_roots(location))
+                                                    _source_roots(location), removing)
         dirs_removed += removed
         dir_errors += errors
     contract.cache_bust()
@@ -730,8 +892,9 @@ def w_resource_sync_apply(contract: ResourceSyncContract, body, *, progress=None
                                     resume_state=resume_state) if body.get("clean_cache", True) else {
         "cache_removed": 0, "bytes_reclaimed": 0, "cache_blocked": [],
     }
-    blocked = [{"id": item["id"], "name": PureWindowsPath(item["path"]).name,
-                "reason": item["reason"]} for item in purge["blocked"]]
+    blocked = [{"id": item["id"], "name": PureWindowsPath(item["path"]).name, "reason": item["reason"],
+                **{key: item[key] for key in ("reason_code", "reason_params") if key in item}}
+               for item in purge["blocked"]]
     # 这一轮的清单已经照着清过：读数不再是盘上的现状，结果区换成清理回执。
     receipt = {
         "ok": True, "sources": state["result"]["sources"],
@@ -762,9 +925,8 @@ def w_purge_missing(contract: ResourceSyncContract, body):
     一行都不碰。CloudDrive 掉线后挂载点目录仍然存在，`root_online` 因此判的是
     「能否列出一个条目」而不是「目录在不在」。
 
-    判缺失和全量扫描共用 `_missing_resource_ids`：整个目录一次列举出结果。逐条
-    `is_file()` 在云挂载上每条都是一次元数据往返——已删除的路径尤其贵，CloudDrive
-    对「不存在」没有负缓存；目录暂时读不了时保留账本行，不当成已删。
+    和全量扫描一样，先枚举目录缩小范围，再逐条核对疑似缺失的文件。
+    目录暂时读不了时保留账本行。
     """
     asset_id = int(body["id"])
     with contract.read_connection() as connection:
@@ -788,13 +950,15 @@ def w_purge_missing(contract: ResourceSyncContract, body):
 
     missing_ids, unreadable = _missing_resource_ids(rows)
     gone = set(missing_ids)
+    confirmed = _confirm_vanished([row for row in rows if int(row["id"]) in gone])
+    if confirmed and not source_is_online(location):
+        return {"ok": False, "error": "source offline", "location": location}
     missing = [
         {"id": row["id"], "name": row["name"]}
-        for row in rows
-        if int(row["id"]) in gone
+        for row in confirmed
     ]
     if not missing:
-        return {"ok": True, "directory": photo_set_title(directory),
+        return {"ok": True, **photo_set_heading(directory, "directory"),
                 "checked": len(rows), "removed": 0, "trashed": 0, "vanished": 0,
                 "reattached": 0, "unreadable": unreadable, "items": []}
 
@@ -815,7 +979,7 @@ def w_purge_missing(contract: ResourceSyncContract, body):
         item["disposal"] = (REATTACHED if item["id"] in reattached
                             else VANISHED if item["id"] in kept else "trash")
     return {
-        "ok": True, "directory": photo_set_title(directory),
+        "ok": True, **photo_set_heading(directory, "directory"),
         "checked": len(rows), "removed": len(missing),
         "trashed": len(missing) - len(kept), "vanished": len(kept) - len(reattached),
         "reattached": len(reattached), "unreadable": unreadable, "items": missing,

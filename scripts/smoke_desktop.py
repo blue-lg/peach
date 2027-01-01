@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -54,8 +55,27 @@ def assert_av1_decoder(ffmpeg: Path, root: Path) -> None:
 
 
 def assert_public_resources(application: Path) -> None:
-    """发行资源不包含本机实体导出。"""
-    assert not (application / "_internal/resources/seed").exists(), "发行包包含私有实体导出"
+    """发行资源包含完整的公共实体种子包。"""
+    path = application / "_internal/resources/seed/entities.json"
+    assert path.is_file(), "发行包缺少公共实体种子"
+    pack = json.loads(path.read_text(encoding="utf-8"))
+    assert pack.get("format") == 2 and pack.get("source") == "auto:seed", "公共实体种子格式无效"
+    expected = pack.pop("content_sha256", None)
+    content = json.dumps(pack, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    assert expected == hashlib.sha256(content.encode('utf-8')).hexdigest(), "公共实体种子摘要不一致"
+
+
+def assert_amane_runtime(opener, base: str, runtime: Path) -> None:
+    """空数据目录使用随包采集工具，实际服务返回相同的固定版本与程序路径。"""
+    from build_amane_runtime import verify
+    verify(runtime)
+    manifest = json.loads((runtime / 'manifest.json').read_text(encoding='utf-8'))
+    with opener.open(base + '/api/scraping/amane-bridge', timeout=15) as response:
+        facts = json.load(response)
+    assert facts['installed'] and not facts['problem'], facts
+    assert facts['revision'] == manifest['revision'], facts
+    assert facts['installed_version'] == manifest['version'], facts
+    assert Path(facts['python']).resolve() == (runtime / manifest['executable']).resolve(), facts
 
 
 def assert_bundled_media_tools(application: Path) -> None:
@@ -220,7 +240,8 @@ def smoke_environment(data: Path) -> dict[str, str]:
     (state / 'remote-reporting.json').write_text(json.dumps({
         'usage': False, 'errors': False, 'revision': 'desktop-smoke',
     }), encoding='utf-8')
-    environment = dict(os.environ, PEACH_DATA_ROOT=str(data), PYTHONIOENCODING="utf-8")
+    environment = dict(os.environ, PEACH_DATA_ROOT=str(data), PYTHONIOENCODING="utf-8",
+                       PEACH_STARTUP_DIAGNOSTIC_REASON="workflow_probe")
     environment["LOCALAPPDATA"] = str(data.parent / "local-app-data")
     environment.pop("PYTHONPATH", None)
     environment["PATH"] = os.environ.get("SystemRoot", "/usr") + ("/System32" if os.name == "nt" else "/bin")
@@ -387,6 +408,40 @@ def complete_first_run(opener, base: str, media: Path, port: int, password: str,
         assert json.load(response)["url"]
 
 
+def assert_startup_capture(opener, base: str) -> None:
+    with opener.open(base + "/api/diagnostics/startup", timeout=10) as response:
+        report = json.load(response)
+    assert report["capture"]["reason"] == "workflow_probe", report
+    assert report["capture"]["status"] == "completed", report
+
+
+def scan_playback_fixture(executable: Path, media: Path, data: Path, environment: dict) -> int:
+    """Register the existing media fixture through the shipped scanner."""
+    fixture = media / "resume-fixture.mkv"
+    fixture.write_bytes(base64.b64decode(_AV1_SAMPLE))
+    subprocess.run([str(executable), "scan", "configured"], env=environment, check=True, timeout=60)
+    with closing(sqlite3.connect(data / "database/ledger.db")) as connection:
+        asset = connection.execute("SELECT id FROM asset WHERE name=?", (fixture.name,)).fetchone()
+    assert asset is not None, fixture
+    return asset[0]
+
+
+def playback_request(opener, base: str, path: str, body: dict | None = None, method: str | None = None) -> dict:
+    request = urllib.request.Request(base + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Origin": base, "Content-Type": "application/json"})
+    with opener.open(request, timeout=15) as response:
+        return json.load(response)
+
+
+def assert_playback_fixture_stream(opener, base: str, asset: int) -> None:
+    """Read the original asset bytes after restart without starting a conversion."""
+    request = urllib.request.Request(base + f"/stream?id={asset}&original=1", headers={"Range": "bytes=0-15"})
+    with opener.open(request, timeout=15) as response:
+        assert response.status == 206
+        assert response.read(16) == base64.b64decode(_AV1_SAMPLE)[:16]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("executable", type=Path)
@@ -436,6 +491,8 @@ def main() -> int:
                     headers={"Origin": base})
                 with opener.open(login, timeout=10) as response:
                     assert response.status == 200
+                assert_startup_capture(opener, base)
+                assert_amane_runtime(opener, base, executable.parent / '_internal/tools/amane-runtime')
                 for path in ("/", "/app.css", "/dist/peach-app.js", "/dist/peach-app.css", "/api/items"):
                     with opener.open(base + path, timeout=10) as response:
                         assert response.status == 200, path
@@ -459,7 +516,7 @@ def main() -> int:
                 assert (data / "config.previous.toml").is_file()
                 assert (data / "state" / "configuration-reload.request").is_file()
                 print(json.dumps({"ok": True, "version": health.get("version"),
-                                  "checks": ["oobe", "migrations", "lan-bind", "mdns", "password-login", "unauthenticated-api", "pages", "island", "items", "clouddrive-configuration", "cloudflared-sidecar", "bundled-media-tools", "public-resources"]}))
+                                  "checks": ["oobe", "migrations", "lan-bind", "mdns", "password-login", "unauthenticated-api", "pages", "island", "items", "clouddrive-configuration", "cloudflared-sidecar", "bundled-media-tools", "bundled-amane-runtime", "public-resources"]}))
             finally:
                 process.terminate()
                 process.wait(timeout=15)

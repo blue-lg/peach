@@ -1,9 +1,7 @@
 # Geist Tabs 的两个变体与分段器的分界（实测）
 
 不登记进 `docs/reference-sources.json`：这里是浏览器实测的 DOM 计算值，给不出可重抓的上游字节。
-对应的上游正文已登记，见 `docs/reference-snapshots/upstream/vercel-geist-tabs.md`
-（来源 id `vercel-geist-tabs-secondary`）与 `docs/reference-snapshots/upstream/vercel-geist-switch.md`
-（来源 id `vercel-geist-switch-segmented`）。
+对应的上游页面已登记，来源 id 是 `vercel-geist-tabs-secondary` 与 `vercel-geist-switch-segmented`。
 
 取证方式：2026-09-03 在浏览器打开 `https://vercel.com/geist/tabs` 与 `https://vercel.com/geist/switch`，
 对 `[role="tablist"]` 及其 `[role="tab"]` 逐个读 `getComputedStyle` 与 `getBoundingClientRect`。
@@ -35,7 +33,7 @@
 
 ## 上游对「什么该是 Tabs」的两条判据
 
-原文在已登记的 `upstream/vercel-geist-tabs.md`，与本项目的落点直接相关：
+出自已登记的 Tabs 页面（`vercel-geist-tabs-secondary`），与本项目的落点直接相关：
 
 - 数量上限：桌面一排 5–7 项、移动 3–4 项，超过就合并或把次要视图收进 `Menu`。
 - 语义前提：Tabs 表示这些视图共享 scope、URL parent 和 **data model**；页面之间的导航用子菜单，不用 Tabs。

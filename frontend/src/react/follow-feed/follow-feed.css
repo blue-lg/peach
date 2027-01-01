@@ -26,9 +26,9 @@
   .peach-react [data-follow-title] { font: var(--board-figure); }
 }
 .peach-react [data-follow-head-actions] { display: inline-flex; flex: none; align-items: center; gap: 8px; }
-/* 「管理关注」「抓更早的一页」同遗留层 `.fbtn`：左边留 12px，图标 14px，与文字隔 4px（文字自带的内边距）。 */
+/* 「管理关注」「抓更早的一页」同遗留层 `.fbtn`：左边留 12px，图标与文字同行、随字号缩放，与文字隔 4px（文字自带的内边距）。 */
 .peach-react button:is([data-follow-manage], [data-follow-older]):has(> svg) { gap: 0; padding-left: 12px; }
-.peach-react button:is([data-follow-manage], [data-follow-older]) > svg { width: 14px; height: 14px; }
+.peach-react button:is([data-follow-manage], [data-follow-older]) > svg { width: var(--icon-inline); height: var(--icon-inline); }
 
 /* ── 创作者行与题材行 ──
  * 同首页那两排（`catalog-filter.css` 的 `[data-tier-performer]`、`[data-tier-studio]`）：圆头像 48px、名字一行 Caption；题材是 40px 高的
@@ -143,14 +143,6 @@
   outline: 2px solid var(--tungsten);
   outline-offset: 2px;
 }
-/* 图片视图的下排多出布局与「仅显示图片」几枚键，窄屏放不下时整排横滚，同遗留层 `.followcount`，
-   不把页面撑宽。 */
-.peach-react [data-follow-filter-glass] > [data-filter-row="bottom"] {
-  overflow-x: auto;
-  overscroll-behavior-inline: contain;
-  scrollbar-width: none;
-}
-.peach-react [data-follow-filter-glass] > [data-filter-row="bottom"]::-webkit-scrollbar { display: none; }
 /* 窄屏里横滚的是整排，排序键那格不再裁落影，左边那 2px 留边收掉，换一批键贴着读数排。 */
 @media (max-width: 760px) {
   .peach-react [data-follow-filter-glass] [data-entity-sorts] { padding-left: 0; }
@@ -163,8 +155,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: var(--control-h-compact);
+  height: var(--control-h-compact);
   padding: 0;
   border: 1px dashed var(--glass-low);
   border-radius: var(--tag-radius);
@@ -175,16 +167,16 @@
 .peach-react button[data-follow-provider][aria-pressed="true"] {
   border-style: solid;
   border-color: var(--field-ring);
-  background: var(--picked);
+  background: var(--glass-control-selected);
 }
 .peach-react [data-follow-provider] > img { width: 18px; height: 18px; margin: 0; border-radius: var(--badge-radius); object-fit: contain; }
-/* 标签药丸按来源的类型着色，没记类型的按 general 那一档蓝。 */
+/* 标签药丸按来源的类型着色，没记类型的按 general 那一档蓝；色值是 `../styles.css` 的 `--tag-cat-*`。 */
 /* 名字与计数之间 6px，同遗留层 `.pill .n` 的左外边距。 */
-.peach-react [data-follow-filter-glass] [data-follow-tag] { --tag-color: #55a7ff; gap: 6px; color: var(--glass-text); }
-.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-artist"]) { --tag-color: #e36c6c; }
-.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-character"]) { --tag-color: #68c76f; }
-.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-copyright"]) { --tag-color: #d675d6; }
-.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-metadata"]) { --tag-color: #f5a24a; }
+.peach-react [data-follow-filter-glass] [data-follow-tag] { --tag-color: var(--tag-cat-general); gap: 6px; color: var(--glass-text); }
+.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-artist"]) { --tag-color: var(--tag-cat-r34-artist); }
+.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-character"]) { --tag-color: var(--tag-cat-r34-character); }
+.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-copyright"]) { --tag-color: var(--tag-cat-r34-copyright); }
+.peach-react [data-follow-filter-glass] [data-follow-tag]:is([data-tag-cat="r34-metadata"]) { --tag-color: var(--tag-cat-r34-metadata); }
 .peach-react [data-follow-filter-glass] [data-follow-tag]:hover { border-color: var(--field-ring); }
 .peach-react [data-follow-filter-glass] [data-follow-tag][aria-pressed="true"] {
   border-style: solid;
@@ -193,23 +185,23 @@
   color: var(--glass-text, var(--ink));
 }
 .peach-react [data-follow-filter-glass] [data-follow-tag] [data-count-badge] {
-  color: color-mix(in srgb, var(--glass-text) 55%, transparent);
+  color: var(--glass-text-secondary);
   font-family: "Cascadia Mono", Consolas, ui-monospace, "Microsoft YaHei UI", "PingFang SC", monospace;
   font-size: 11px;
 }
-/* 「仅显示图片」：一枚 30px 的方键，按下时垫一块滑动玻璃那种料。 */
+/* 「仅显示图片」：一枚紧凑档的方键，按下时垫一块滑动玻璃那种料。 */
 .peach-react button[data-follow-images-only] {
   position: relative;
   display: grid;
   flex: none;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: var(--control-h-compact);
+  height: var(--control-h-compact);
   padding: 0;
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: color-mix(in srgb, var(--glass-text) 60%, transparent);
+  color: var(--glass-text-secondary);
   cursor: pointer;
 }
 .peach-react button[data-follow-images-only]:is(:hover, [aria-pressed="true"]) { color: var(--glass-text); }
@@ -231,14 +223,6 @@
 
 /* ── 提示与页脚 ── */
 .peach-react [data-follow-broken] > [role="alert"] { margin: 10px 0 14px; }
-.peach-react [data-follow-broken] [data-follow-manage] {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--tungsten);
-  font: inherit;
-  cursor: pointer;
-}
 .peach-react [data-follow-pagination] {
   display: flex;
   flex-wrap: wrap;
@@ -251,7 +235,7 @@
 }
 .peach-react [data-follow-page-action] { display: inline-flex; align-items: center; gap: 12px; }
 .peach-react [data-follow-pagination] [data-entity-more] { gap: 4px; min-width: 0; margin: 0; }
-/* 忙态里转圈与「抓取中…」隔开 4px，同遗留层 `.fbtn` 的间距。 */
+/* 忙态里转圈与「抓取中」隔开 4px，同遗留层 `.fbtn` 的间距。 */
 .peach-react :is([data-follow-older], [data-follow-recheck]) > span { gap: 4px; }
 /* 任务在跑时两枚键只标 `aria-busy`，重复点击由 `start` 拦住：「检查更新」保持主键那块蓝，
    「抓更早的一页」铺遗留层次级键的忙态面（`--ground` 底、`--line` 边、`--muted` 字、不带影），悬停也不变。 */
@@ -267,10 +251,9 @@
 .peach-react [data-follow-list] {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--tile)), 1fr));
-  gap: 24px 16px;
+  gap: 24px;
 }
 .peach-react [data-follow-list]:not([data-follow-wall]) > [data-media-card] { align-self: stretch; }
-.peach-react [data-follow-list] > [data-follow-empty] { grid-column: 1 / -1; }
 
 /* 图片墙：列数同资料页照片墙那一套，小图 5 列、大图 3 列，逐档收窄。 */
 .peach-react [data-follow-wall] {
@@ -292,6 +275,11 @@
   .peach-react [data-follow-wall] { --photo-columns: 2; gap: 12px 8px; }
   .peach-react [data-follow-wall][data-size="big"] { --photo-columns: 1; }
 }
+/* 文字区的最小高度是给等高网格对齐同一行卡片的；瀑布流每列各自往下排，按内容定高，卡片底下不留空。 */
+.peach-react [data-follow-wall][data-layout="masonry"] [data-follow-item] [data-media-meta] {
+  min-height: 0;
+  contain-intrinsic-block-size: none;
+}
 .peach-react [data-follow-wall][data-layout="masonry"]:has(> [data-media-card]) {
   row-gap: 0;
 }
@@ -304,27 +292,43 @@
 .peach-react [data-follow-item] [data-media-meta] {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr);
-  gap: 12px 10px;
-  grid-template-rows: auto auto;
+  gap: 6px 10px;
+  grid-template-rows: auto;
   align-content: start;
   align-items: start;
   --card-meta-byline: max(1lh, 21px);
-  --card-meta-tags: calc(var(--fs-xs) * 1.45 + var(--tag-pad-y) * 2 + 2px + 12px);
+  --card-meta-tags: calc(var(--fs-xs) * 1.45 + var(--tag-pad-y) * 2 + 2px + 6px);
 }
-body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follow-item] [data-media-meta] {
+body[data-density="dense"] .peach-react [data-follow-item] [data-media-meta] {
   --card-meta-block: calc(var(--fs-md) * 1.35 + 6px + var(--card-meta-byline) + var(--card-meta-tags));
 }
-body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follow-item] [data-media-text] {
-  display: flex; flex-direction: column; height: auto; margin: 0; padding: 0; gap: 6px;
-}
-body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follow-item] [data-follow-labels] {
-  height: calc(var(--fs-xs) * 1.45 + var(--tag-pad-y) * 2 + 2px + 8px);
-}
-.peach-react [data-follow-labels] { grid-column: 1 / -1; }
-.peach-react [data-follow-item] [data-media-meta] > [data-follow-labels] { pointer-events: none; }
 .peach-react [data-follow-list]:not([data-follow-wall]) [data-follow-item] [data-media-meta] {
   min-height: calc(var(--card-meta-block) + 16px);
   contain-intrinsic-block-size: auto var(--card-meta-block);
+}
+/* 宽松档的关注卡元信息区不跳过渲染，按实际内容定高：标题一行或两行、日期随卡宽折到第二行，
+   有「署名含」时再多一行，固定估计套不上，跳过时卡片进视口才长高，上方的卡一长视口就被挪开。
+   封面照旧跳过；密集档的标题与署名各钉一行，估计准，照旧跳过。 */
+body:not([data-density="dense"]) .peach-react [data-follow-list]:not([data-follow-wall]) [data-follow-item] [data-media-meta] {
+  content-visibility: visible;
+  contain-intrinsic-block-size: none;
+}
+/* 窄屏关注卡按实际内容定高，紧凑视图的长标题保留两行。 */
+@media (max-width: 760px) {
+  body .peach-react [data-follow-list] [data-follow-item] [data-media-meta] {
+    min-height: 0; content-visibility: visible; contain-intrinsic-block-size: none;
+  }
+  /* 关注卡也是 `data-media-card`，密集档把标题行钉成 1.35em 的那条网格会把两行标题切成一行；
+     同首页单列卡改回按内容排的竖列。 */
+  body[data-density] .peach-react [data-follow-list] [data-follow-item] [data-media-text] {
+    display: flex; flex-direction: column; height: auto;
+  }
+  body[data-density] .peach-react [data-follow-item] [data-media-title] {
+    display: -webkit-box; min-height: 0; white-space: normal; -webkit-line-clamp: 2;
+  }
+  /* 同首页单列卡（`../components/media-card.css` 的 `[data-single-column]`）：署名行 20px 一行，
+     密集档也一样，要压过密集档钉成 1.35em 的那条。 */
+  body[data-density] .peach-react [data-follow-list] [data-follow-item] [data-media-byline] { height: auto; min-height: 20px; line-height: 20px; }
 }
 /* 已看的卡片保持原样：看过不等于不想再看，只有忽略的才淡下去。 */
 .peach-react [data-follow-item][data-status="ignored"] { opacity: .62; }
@@ -366,9 +370,9 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   color: var(--muted);
   font: 600 11px/1 var(--board-font);
 }
-.peach-react [data-follow-image] [data-media-pic] { aspect-ratio: 4 / 3; min-height: 0; background: var(--sunk); }
-.peach-react [data-follow-image] [data-media-pic] > img { background: var(--sunk); object-fit: cover; }
-.peach-react [data-follow-image] :is([data-mix-faces], [data-mix-face] img) { background: var(--sunk); }
+.peach-react [data-follow-image] [data-media-pic] { aspect-ratio: 4 / 3; min-height: 0; background: var(--media-placeholder); }
+.peach-react [data-follow-image] [data-media-pic] > img { object-fit: cover; }
+.peach-react [data-follow-image] [data-mix-faces] { background: var(--media-placeholder); }
 .peach-react [data-follow-image] [data-mix-face] img { object-fit: cover; }
 .peach-react [data-follow-wall][data-layout="masonry"] [data-follow-image] [data-media-pic] { aspect-ratio: 1; }
 /* 带 width/height 属性的图按固有比例占位，没有尺寸的使用 1:1 框，加载后立即使用固有尺寸。
@@ -393,8 +397,8 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
  * 排在计数下面。 */
 .peach-react [data-follow-corner] {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: var(--pic-badge-inset);
+  right: var(--pic-badge-inset);
   z-index: 7;
   display: flex;
   flex-direction: column;
@@ -409,7 +413,7 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   min-height: 28px;
   padding: 4px 9px;
   border: 0;
-  border-radius: var(--control-radius);
+  border-radius: var(--pic-inner-radius);
   background: rgb(12 8 8 / .72);
   color: #fff;
   font: inherit;
@@ -419,7 +423,7 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   -webkit-backdrop-filter: blur(10px);
   transition: opacity .15s ease;
 }
-.peach-react [data-follow-collection] svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; }
+.peach-react [data-follow-collection] svg { width: var(--icon-inline); height: var(--icon-inline); fill: none; stroke: currentColor; stroke-width: 2; }
 .peach-react [data-follow-actions] {
   display: flex;
   align-items: center;
@@ -428,11 +432,12 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   pointer-events: none;
   transition: opacity .15s ease;
 }
+/* 卡片悬浮动作取紧凑档，与首页卡片上的稍后看、未入库卡的动作键同高。 */
 .peach-react [data-follow-actions] button {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
+  width: var(--control-h-compact);
+  height: var(--control-h-compact);
   padding: 0;
   border: 1px solid rgb(255 255 255 / .16);
   border-radius: 50%;
@@ -463,16 +468,17 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   .peach-react [data-follow-wall] [data-follow-item] [data-follow-actions] > :not([data-follow-save]) { display: none; }
 }
 
-/* 元信息区：作者、时间和署名补充同行，标签从卡片左沿开始。 */
+/* 元信息区：署名行与标签行是作品卡的同一份零件（`../components/card-meta.tsx`），几何与字形归
+   `../components/media-card.css`；这里只写头像、作者页链接和「署名含」这几格自己多出来的样子。 */
 .peach-react [data-follow-avatar] { display: grid; place-items: center; cursor: default; }
 .peach-react [data-follow-avatar] > img { border-radius: 50%; }
 .peach-react a[data-follow-avatar] { cursor: pointer; }
-.peach-react a[data-follow-author] { color: inherit; text-decoration: none; }
+/* 作者名的颜色取署名行的 `data-media-who`（同作品卡），链接这里只去掉下划线。 */
+.peach-react a[data-follow-author] { text-decoration: none; }
 .peach-react a:is([data-follow-avatar], [data-follow-author]):focus-visible {
   outline: 2px solid var(--tungsten);
   outline-offset: 2px;
 }
-.peach-react [data-follow-byline] a[data-follow-author]:hover { text-decoration: underline; }
 /* 作品卡的首字母用 Bahnschrift，关注卡同遗留层 `.fsourceavatar .favatar.none` 走正文字体。 */
 .peach-react [data-follow-avatar] > span:first-child {
   display: grid;
@@ -482,30 +488,6 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   color: var(--muted);
   font-family: var(--board-font);
   font-size: var(--fs-sm);
-}
-.peach-react [data-follow-byline] {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 21px;
-  overflow: hidden;
-  color: var(--muted);
-}
-.peach-react [data-follow-byline] > [data-follow-author] {
-  min-width: 0;
-  overflow: hidden;
-  color: inherit;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.peach-react [data-follow-byline] > time {
-  flex: none;
-  font-family: "Cascadia Mono", Consolas, ui-monospace, "Microsoft YaHei UI", "PingFang SC", monospace;
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 .peach-react [data-follow-credit] {
   flex: 0 1 auto;
@@ -517,14 +499,13 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
   white-space: nowrap;
   padding-left: 8px;
   border-left: 1px solid var(--border-15);
-  font-style: italic;
 }
 .peach-react [data-follow-badges] { display: flex; flex: none; flex-wrap: nowrap; gap: 5px; min-width: 0; overflow: hidden; }
 /* 卡片、两排与详情共用的几处字样，HTML 由 `follow-marks.ts` 拼。站点图标在角标、来源条那几格里
    另有尺寸，这里是行内默认的那一档。SFW 模式下它不跟着内容图一起糊，豁免写在 `17-overlay.css`。 */
 .peach-react [data-follow-site-icon] {
-  width: 14px;
-  height: 14px;
+  width: var(--icon-inline);
+  height: var(--icon-inline);
   margin-right: 5px;
   border-radius: 0;
   object-fit: contain;
@@ -538,7 +519,7 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
 .peach-react [data-follow-edition="voiced"] { color: var(--keep); background: color-mix(in srgb, var(--keep) 16%, transparent); }
 .peach-react [data-follow-edition="silent"] { color: var(--muted); border-style: dashed; }
 /* 来源与另见共用左上角的玻璃标记。 */
-.peach-react [data-follow-sources] { position: absolute; top: 6px; left: 6px; z-index: 2; display: flex; gap: 4px; max-width: calc(100% - 120px); }
+.peach-react [data-follow-sources] { position: absolute; top: var(--pic-badge-inset); left: var(--pic-badge-inset); z-index: 2; display: flex; gap: 4px; max-width: calc(100% - 120px); }
 .peach-react [data-follow-sources] [data-media-badge] { position: static; flex: none; }
 .peach-react [data-follow-sources] > [data-follow-badges] { flex: 0 1 auto; }
 .peach-react [data-follow-sources] [data-follow-seealso-label] { display: none; }
@@ -554,25 +535,13 @@ body[data-density="dense"]:not([data-surface="/trash"]) .peach-react [data-follo
 }
 .peach-react [data-follow-seealso] [data-follow-site-icon] { margin: 0; }
 .peach-react [data-follow-sources] [data-follow-seealso] {
-  min-height: 24px; padding: 4px; border: 0; border-radius: var(--control-radius);
-  background: var(--glass-fill); box-shadow: inset 0 1px 0 var(--glass-rim), var(--glass-shadow);
-  backdrop-filter: blur(16px) saturate(145%); color: var(--color-text-secondary); font: var(--board-caption);
+  border: 0;
   pointer-events: auto;
 }
-.peach-react [data-follow-sources] [data-follow-site-icon] { width: 18px; height: 18px; }
-/* 卡上的标签：线与底取类型色，没记类型的按 general 那一档蓝。 */
-.peach-react [data-follow-item] [data-media-tag] {
-  --tag-color: #55a7ff;
-  border-color: color-mix(in srgb, var(--tag-color) 42%, transparent);
-  background: color-mix(in srgb, var(--tag-color) 10%, transparent);
-  cursor: default;
-}
-.peach-react [data-follow-item] [data-media-tag][data-tag-cat="r34-artist"] { --tag-color: #e36c6c; }
-.peach-react [data-follow-item] [data-media-tag][data-tag-cat="r34-character"] { --tag-color: #68c76f; }
-.peach-react [data-follow-item] [data-media-tag][data-tag-cat="r34-copyright"] { --tag-color: #d675d6; }
-.peach-react [data-follow-item] [data-media-tag][data-tag-cat="r34-metadata"] { --tag-color: #f5a24a; }
-.peach-react [data-follow-issue] { display: block; margin: 18px 0 8px; color: var(--drop); font-size: var(--fs-sm); line-height: 1.7; overflow-wrap: anywhere; }
-.peach-react [data-follow-state] { flex: 1 1 100%; color: var(--drop); font-size: var(--fs-xs); }
+/* 站点图标和作品卡角标里的媒体库图标同一档（20px），两种卡左上角那一枚等大。 */
+.peach-react [data-follow-sources] [data-follow-site-icon] { width: 20px; height: 20px; }
+.peach-react [data-follow-issue] { margin: 8px 0 0; }
+.peach-react [data-follow-state] { flex: 1 1 100%; }
 @media (max-width: 760px) {
   .peach-react [data-follow-list]:not([data-follow-wall]) [data-follow-item] [data-media-meta] {
     min-height: 0; content-visibility: visible; contain-intrinsic-block-size: none; grid-template-rows: none;

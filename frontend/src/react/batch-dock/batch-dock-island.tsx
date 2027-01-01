@@ -8,13 +8,13 @@
  * `.peach-react`，不占盒子。
  *
  * 浮条上的键是透明 `<button>`：尺寸、描边、字号与 17px 字形照 ADR-0031 的迁移前基线，全部写在
- * `batch-dock.css`；BoardUI `Button` 的 medium 档是 20px 字形、8px 内边距，对不上。危险键挂
- * `data-danger`，红色读 `../styles.css` 里全站那一份危险键规则。 */
-import { useSyncExternalStore } from 'react';
+ * `batch-dock.css`；BoardUI `Button` 的 medium 档是 20px 字形、8px 内边距。 */
+import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 
 import { SelectionDock } from '../components/selection-dock';
 import { batchActions, type BatchDockApi, type BatchDockHost, type BatchDockProps } from './batch-dock-api';
+import { t } from '../../i18n';
 import './batch-dock.css';
 
 let host: BatchDockHost | null = null;
@@ -48,12 +48,18 @@ export function BatchDockSurface() {
 }
 
 function BatchDock({ host: at, props: view }: { host: BatchDockHost; props: BatchDockProps }) {
+  /* 浮条在不在由 `<body>` 上的 `data-batch-dock-open` 说给样式表（`batch-dock.css` 给网格与详情底部
+   * 让位）。写成 `body:has(...)` 的话，播放墙平移、卡片插进页面时每批节点都让整棵 body 子树重算样式，
+   * 实测一次 40–60ms。 */
+  const open = view.count > 0;
+  useLayoutEffect(() => { document.body.toggleAttribute('data-batch-dock-open', open) }, [open]);
+  useLayoutEffect(() => () => { document.body.removeAttribute('data-batch-dock-open') }, []);
   return (
     <div className="peach-react" data-batch-scope="" data-context={view.context}>
-      <SelectionDock label="所选项目操作" visible={view.count > 0} count={`已选 ${view.count.toLocaleString()} 项`}>
+      <SelectionDock label={t('manage:batchDock.label')} visible={view.count > 0} count={t('manage:batchDock.selected', { count: view.count })} actions={[]}>
         {batchActions(view.context, view.junkDismissed).map((action) => (
           <button key={`${action.group}:${action.operation}`} type="button" data-batch-group={action.group}
-            data-batch-action={action.operation} data-danger={action.danger ? '' : undefined}
+            data-batch-action={action.operation}
             onClick={(event) => at.run(action.group, action.operation, event.currentTarget)}>
             <svg aria-hidden viewBox="0 0 24 24"><use href={`#i-${action.glyph}`} /></svg>
             {action.label}

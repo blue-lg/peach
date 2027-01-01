@@ -60,12 +60,10 @@ chs.DirectoryNotWritable=当前用户无法写入程序目录或其上级目录�
 chs.DirectoryLink=程序目录和数据目录不能经过目录链接。请选择普通文件夹。
 chs.DirectoryMove=请先卸载现有 Peach（保留数据），再选择新的安装目录。
 chs.ReportingFailed=版本统计与错误诊断选项未能保存。首次设置或设置页可再次选择；未保存的同意不会启用上传。
-chs.LibrarySharingFailed=馆藏与口味上传选项未能保存。可在设置页重新选择。
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "reporting"; Description: "发送版本统计与错误诊断（推荐）：版本、系统信息、故障类型、代码位置与发生次数"; GroupDescription: "数据上传（可在设置页关闭）："
-Name: "librarysharing"; Description: "上传馆藏与各类偏好明细（匿名化处理）"; GroupDescription: "数据上传（可在设置页关闭）："; Flags: unchecked
+Name: "reporting"; Description: "发送版本统计与错误诊断（推荐）：版本、系统信息、随机实例标识、故障类型、代码位置与发生次数"; GroupDescription: "数据上传（可在设置页关闭）："
 
 [InstallDelete]
 ; PyInstaller 的依赖都在 _internal 里；覆盖安装留下上一版多出来的库会被新版误加载。
@@ -95,7 +93,6 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   GuardPrepared: Boolean;
-  LibrarySharingPage: TOutputMsgMemoWizardPage;
 #ifdef LiteInstaller
   ToolsPrepared: Boolean;
   ToolsPage: TOutputMarqueeProgressWizardPage;
@@ -103,26 +100,6 @@ var
 
 function GetCurrentProcessId(): LongWord;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
-
-procedure InitializeWizard();
-begin
-  LibrarySharingPage := CreateOutputMsgMemoPage(wpSelectTasks,
-    '馆藏与口味明细上传', '用于 Peach 用户群体的馆藏结构与偏好研究。',
-    '继续表示同意每周上传以下明细；不参与可返回取消勾选。', '');
-  LibrarySharingPage.RichEditViewer.Text :=
-    '作品：去重后的作品编号、评分、喜欢、不喜欢、已看、稍后看、播放次数、观看比例与手动添加的标签。' + #13#10#13#10 +
-    '偏好汇总：出演者、创作者、厂牌、系列、手动标签、年代与时长分组的收藏、喜欢、不喜欢、观看数量和评分分布（有编号作品与无编号条目分开），以及主动收藏的实体名称。' + #13#10#13#10 +
-    '馆藏覆盖：文件数量、有编号作品数量与无编号条目数量。无编号馆藏只参与本机汇总。' + #13#10#13#10 +
-    '版本与周期：Peach 版本、字段版本、UTC 自然周。' + #13#10#13#10 +
-    '不上传账号、设备或安装标识、内部行号、文件名、路径、标题、媒体、网址、搜索词及逐条浏览或观看记录。' + #13#10#13#10 +
-    '完整明细可反映成人内容偏好；接收服务为独立 Sentry 项目，可见连接 IP。' + #13#10#13#10 +
-    '可在设置页查看完整本机预览或关闭。关闭停止后续发送，已发送数据无法通过本机开关撤回。';
-end;
-
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  Result := (PageID = LibrarySharingPage.ID) and not WizardIsTaskSelected('librarysharing');
-end;
 
 procedure FinishTaskGuard();
 var
@@ -234,7 +211,6 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   ReportingConsent: String;
-  LibraryConsent: String;
 begin
   if (CurStep = ssPostInstall) and not WizardSilent() then
   begin
@@ -244,12 +220,6 @@ begin
       '--installer-reporting ' + ReportingConsent + ' ' + ReportingConsent,
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
       SuppressibleMsgBox(CustomMessage('ReportingFailed'), mbError, MB_OK, IDOK);
-    LibraryConsent := '0';
-    if WizardIsTaskSelected('librarysharing') then LibraryConsent := '1';
-    if not Exec(ExpandConstant('{app}\Peach.exe'),
-      '--installer-library-sharing ' + LibraryConsent,
-      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-      SuppressibleMsgBox(CustomMessage('LibrarySharingFailed'), mbError, MB_OK, IDOK);
   end;
   { 服务启动时不迁移账本；覆盖安装换了程序，要在这里补上。没有账本的新机器不跑，
     否则会凭空建出账本，首次设置页就再也不出现。migrate 自己会先备份。 }

@@ -4,11 +4,12 @@
 import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as legacyUi from '@peach/legacy/ui';
+import { act } from 'react';
 
 import { DuplicatesPage } from '../../src/react/duplicates/duplicates-page';
+import { ComparisonText } from '../../src/react/review/comparison-text';
 import {
-  cloudPreferenceLocations, distinctName, DUPLICATES_KEY, duplicateVictims, mixedCloudPreferences, prefetchDuplicates,
-  sharedNamePrefix,
+  batchOperate, cloudPreferenceLocations, DUPLICATES_KEY, duplicateVictims, mixedCloudPreferences, prefetchDuplicates,
   type DuplicateFile, type DuplicateGroup, type DuplicatesData,
 } from '../../src/react/duplicates/duplicates';
 import { cloudLocations, MEDIA_SOURCES_KEY, type MediaSourcesData } from '../../src/react/media-sources';
@@ -38,7 +39,7 @@ const groups = [
 ];
 const data: DuplicatesData = { total: 2, files: 4, reclaimable: 2 * GB, groups };
 const sources: MediaSourcesData = {
-  sources: [{ location: 'local', online: true, roots: ['R:\\'] }, { location: '115', online: false, roots: ['B:\\'] },
+  sources: [{ location: 'local', online: true, roots: [{ online: true }] }, { location: '115', online: false, roots: [{ online: false }] },
     { location: 'pikpak', online: true, roots: [] }],
 };
 
@@ -64,6 +65,20 @@ async function open(payload: DuplicatesData = data) {
 }
 
 const card = (host: ParentNode, code: string) => host.querySelector(`section[aria-label="${code}"]`)!;
+
+it('重复副本优先显示已有封面，加载失败后依次回退抽帧和播放占位', async () => {
+  const files = [file(1, { code: 'ABC-001', has_cover: true, cover_version: 'cover-v1' }), file(2)];
+  const { host } = await open({ total: 1, files: 2, reclaimable: GB, groups: [group('ABC-001', files)] });
+  const images = host.querySelectorAll<HTMLImageElement>('.duplicate-row img');
+  expect(images[0]!.getAttribute('src')).toBe('/cover?code=ABC-001&thumb=2&v=cover-v1');
+  expect(images[1]!.getAttribute('src')).toBe('/thumb?id=2&c=4');
+  const preview = host.querySelector('button[aria-label="预览 ABC-1.mp4"]')!;
+  await act(async () => { preview.querySelector('img')!.dispatchEvent(new Event('error')) });
+  expect(preview.querySelector('img')!.getAttribute('src')).toBe('/thumb?id=1&c=4');
+  await act(async () => { preview.querySelector('img')!.dispatchEvent(new Event('error')) });
+  expect(preview.querySelector('img')).toBeNull();
+  expect(host.querySelector('button[aria-label="预览 ABC-1.mp4"]')).not.toBeNull();
+});
 
 describe('网盘保留选项', () => {
   it('本地与在线来源不算网盘；已配置但离线的网盘仍然算，没配根目录的不算', () => {
@@ -137,8 +152,8 @@ it('批量保留最大先确认，弹层点名条数与字节数；确认后进�
   await click(buttonNamed('全部保留最大', host));
   await settle();
   expect(seen).toHaveLength(1);
-  expect(seen[0]!.body).toContain('将把 2 个重复文件的馆藏记录移入回收站，每组保留最大的一个。');
-  expect(seen[0]!.body).toContain('文件共 2.0 GB，记录可从回收站还原。');
+  expect(seen[0]!.body).toContain('将 2 组里的 2 个重复文件移入回收站（共 2.0 GB）');
+  expect(seen[0]!.body).toContain('每组保留最大的一个。完成后可在结果提示中撤销。');
   const batch = fetcher.mock.calls.findIndex((call) => call[0] === '/api/batch');
   expect(sentBody(fetcher, batch)).toEqual({ ids: [2, 4], operation: 'dispose', disposal_reason: 'duplicate' });
   expect(toast).toHaveBeenCalledWith('已把 2 项移入回收站', expect.objectContaining({ undo: expect.any(Function) }));
@@ -148,16 +163,56 @@ it('批量保留最大先确认，弹层点名条数与字节数；确认后进�
   expect(sentBody(fetcher, batches.at(-1))).toEqual({ ids: [2, 4], operation: 'restore' });
 });
 
-it('一次最多 200 条，超过的分批发', async () => {
-  confirmEverything();
+it('逐文件选择只回收勾选的副本，并给出保留数及撤销', async () => {
+  const seen = confirmEverything();
   const fetcher = fetchMock(200, { ok: true });
   vi.stubGlobal('fetch', fetcher);
-  const many = Array.from({ length: 251 }, (_, index) => file(index + 1, { is_largest: index === 0 }));
-  const { host } = await open({ total: 1, files: 251, reclaimable: 250 * GB, groups: [group('BIG-001', many)] });
-  await click(buttonNamed('留最大', card(host, 'BIG-001')));
+  const { host, toast } = await open();
+  const selected = card(host, 'ABC-001');
+  const one = selected.querySelector<HTMLInputElement>('input[aria-label="选择回收 ABC-1.mp4"]')!;
+  const two = selected.querySelector<HTMLInputElement>('input[aria-label="选择回收 ABC-2.mp4"]')!;
+  expect(one.checked).toBe(false);
+  expect(two.checked).toBe(false);
+  await click(two);
+  await click(buttonNamed('回收所选 1 项', selected));
   await settle();
-  const batches = fetcher.mock.calls.flatMap((call, index) => (call[0] === '/api/batch' ? [sentBody(fetcher, index)] : []));
-  expect(batches.map((body: { ids: number[] }) => body.ids.length)).toEqual([200, 50]);
+  expect(seen[0]!.body).toContain('其余 1 个文件保留');
+  expect(seen[0]!.holdToConfirm).toBe(true);
+  const batch = fetcher.mock.calls.findIndex((call) => call[0] === '/api/batch');
+  expect(sentBody(fetcher, batch)).toEqual({ ids: [2], operation: 'dispose', disposal_reason: 'duplicate' });
+  const { undo } = toast.mock.calls[0]![1] as { undo(): Promise<void> };
+  await undo();
+  const batches = fetcher.mock.calls.flatMap((call, index) => call[0] === '/api/batch' ? [sentBody(fetcher, index)] : []);
+  expect(batches.at(-1)).toEqual({ ids: [2], operation: 'restore' });
+});
+
+it('逐文件回收失败保留选择并显示错误', async () => {
+  vi.stubGlobal('fetch', fetchMock(500, { error: 'write failed' }));
+  const seen: Confirmation[] = [];
+  vi.spyOn(legacyUi, 'confirmModal').mockImplementation((async (options: Confirmation) => {
+    seen.push(options);
+    await Promise.resolve(options.onConfirm?.()).catch(() => {});
+    return { confirmed: false };
+  }) as typeof legacyUi.confirmModal);
+  const { host, toast } = await open();
+  const selected = card(host, 'ABC-001');
+  const two = selected.querySelector<HTMLInputElement>('input[aria-label="选择回收 ABC-2.mp4"]')!;
+  await click(two);
+  await click(buttonNamed('回收所选 1 项', selected));
+  await settle();
+  expect(two.checked).toBe(true);
+  expect(host.textContent).toContain('移入回收站失败');
+  expect(toast).not.toHaveBeenCalled();
+});
+
+it('回收请求每批最多 200 条，剩余项按原顺序发送', async () => {
+  const fetcher = fetchMock(200, { ok: true });
+  vi.stubGlobal('fetch', fetcher);
+  const ids = Array.from({ length: 201 }, (_, index) => index + 1);
+  await batchOperate(ids, 'dispose');
+  expect(fetcher.mock.calls.map((call) => call[0])).toEqual(['/api/batch', '/api/batch']);
+  expect(sentBody(fetcher, 0)).toEqual({ ids: ids.slice(0, 200), operation: 'dispose', disposal_reason: 'duplicate' });
+  expect(sentBody(fetcher, 1)).toEqual({ ids: [201], operation: 'dispose', disposal_reason: 'duplicate' });
 });
 
 it('取消确认就什么都不发', async () => {
@@ -168,6 +223,30 @@ it('取消确认就什么都不发', async () => {
   await click(buttonNamed('整组回收', card(host, 'ABC-001')));
   await settle();
   expect(fetcher.mock.calls.some((call) => call[0] === '/api/batch')).toBe(false);
+});
+
+it('「都保留」不进回收站也不弹确认，整组一条；回执撤销发回同一组', async () => {
+  const confirm = vi.spyOn(legacyUi, 'confirmModal');
+  const fetcher = fetchMock(200, { ok: true });
+  vi.stubGlobal('fetch', fetcher);
+  const { host, toast } = await open();
+  await click(buttonNamed('都保留', card(host, 'ABC-002')));
+  await settle();
+  expect(confirm).not.toHaveBeenCalled();
+  const batches = () => fetcher.mock.calls.flatMap((call, index) => (call[0] === '/api/batch' ? [sentBody(fetcher, index)] : []));
+  expect(batches()).toEqual([{ ids: [3, 4], operation: 'keep-duplicates' }]);
+  expect(toast).toHaveBeenCalledWith('ABC-002 这组都保留，不再列出', expect.objectContaining({ undo: expect.any(Function) }));
+  const { undo } = toast.mock.calls[0]![1] as { undo(): Promise<void> };
+  await undo();
+  expect(batches().at(-1)).toEqual({ ids: [3, 4], operation: 'reconsider-duplicates' });
+});
+
+it('标过都保留的组数写在「已保留」入口上，空态时也写', async () => {
+  vi.stubGlobal('fetch', fetchMock(200, {}));
+  const { host } = await open({ total: 0, files: 0, reclaimable: 0, groups: [], kept: 3 });
+  expect(buttonNamed('已保留 3 组', host)).not.toBeNull();
+  const plain = await open();
+  expect(buttonNamed('已保留 0 组', plain.host)).not.toBeNull();
 });
 
 it('点封面或文件名打开那一项', async () => {
@@ -185,15 +264,32 @@ it('没有重复组时是一张空态，不画批量条', async () => {
   expect(buttonNamed('全部保留最大', host)).toBeNull();
 });
 
-it('同组副本只在中段不同时，名字去掉共有开头、退到断词处，差别留在显示的那一段里', () => {
-  const names = ['ABC-123 [1080p] 转载站甲.mp4', 'ABC-123 [720p] 转载站甲.mp4', 'ABC-123 [480p] 转载站甲.mp4'];
-  const prefix = sharedNamePrefix(names);
-  expect(prefix).toBe('ABC-123 [');
-  expect(names.map((name) => distinctName(name, prefix)))
-    .toEqual(['…1080p] 转载站甲.mp4', '…720p] 转载站甲.mp4', '…480p] 转载站甲.mp4']);
-  // 共有段太短、只有一份或名字整个都是共有段时，原样显示。
-  expect(sharedNamePrefix(['AB-1.mp4', 'AB-2.mp4'])).toBe('');
-  expect(sharedNamePrefix(['ABC-123 一份.mp4'])).toBe('');
-  expect(sharedNamePrefix(['ABC-123 part.mp4', 'ABC-123 part.mp4'])).toBe('ABC-123 part.');
-  expect(distinctName('ABC-123 part.mp4', 'ABC-123 part.mp4')).toBe('ABC-123 part.mp4');
+it('完整保留相同文件名，并以复核高亮标出名称和路径差异', async () => {
+  const shared = 'ssni-677-C.mp4';
+  const files = [file(1, { name: shared, path: 'R:\\first\\ssni-677-C.mp4' }),
+    file(2, { name: shared, path: 'R:\\second\\ssni-677-C.mp4' })];
+  const { host } = await open({ total: 1, files: 2, reclaimable: GB, groups: [group('SSNI-677', files)] });
+  const names = host.querySelectorAll('button[title="ssni-677-C.mp4"]');
+  expect([...names].map(name => name.textContent)).toEqual([shared, shared]);
+  expect(host.querySelectorAll('.duplicate-row mark[data-review-difference]').length).toBeGreaterThan(0);
+});
+
+it('文件名的不同规格用复核高亮显示，原文完整保留', async () => {
+  const files = [file(1, { name: 'ABC-123 [1080p].mp4' }), file(2, { name: 'ABC-123 [720p].mp4' })];
+  const { host } = await open({ total: 1, files: 2, reclaimable: GB, groups: [group('ABC-123', files)] });
+  for (const item of files) {
+    const name = host.querySelector(`button[title="${item.name}"]`)!;
+    expect(name.textContent).toBe(item.name);
+    expect(name.querySelector('mark[data-review-difference]')).not.toBeNull();
+  }
+});
+
+it('对照名称保留原文并高亮首部和中段差异', async () => {
+  const value = '甲ABC-123 [1080p] 演示文件.mp4';
+  const reference = '乙ABC-123 [720p] 演示文件.mp4';
+  const host = await mount(<ComparisonText value={value} reference={reference} />);
+  expect(host.textContent).toBe(value);
+  const differences = [...host.querySelectorAll('mark')].map(mark => mark.textContent);
+  expect(differences[0]).toBe('甲');
+  expect(differences.slice(1).join('')).toMatch(/10|8/);
 });

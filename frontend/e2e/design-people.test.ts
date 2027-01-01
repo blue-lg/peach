@@ -4,21 +4,58 @@ import { describe, it } from 'node:test';
 import type { Browser } from 'playwright-core';
 import { expectBody, layout, requiredEnv, settle, visit, VIEWPORTS } from './harness.ts';
 import {
-  DESKTOP, MOBILE, tokenColor, PIXEL, TASTE_FACE, WIDE, openCatalog, openCatalogFixture, openFollowManage,
+  DESKTOP, MOBILE, tokenColor, PIXEL, TASTE_FACE, WIDE, openCatalog, openCatalogFixture, catalogVideo, openFollowManage,
   openPerformer, openPhotoWall, photoWallFaces, PROFILED, openProfiledPerformer, popmenuShadow, SUGGEST,
   stubSuggest, installDesignBrowser,
 } from './design-fixture.ts';
 
+const performerCard = catalogVideo(91_100, {
+  creator: '', performers: ['演示演员'], performer_total: 1, performer_entities: [{ id: 90_000, has_image: false }],
+});
+
 describe('设计决定：人物与厂牌资料页', () => {
   let browser: Browser;
   installDesignBrowser((next) => { browser = next; });
+
+  it('取景前的懒加载头像保留可见性，加载后显示人像', { timeout: 60_000 }, async () => {
+    const opened = await openProfiledPerformer(browser, DESKTOP);
+    try {
+      const page = opened.page;
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      await page.route('**/avatar-loading-probe', async route => {
+        await pending;
+        await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="green"/></svg>' });
+      });
+      const state = await page.evaluate(() => {
+        const ring = document.createElement('span');
+        ring.style.cssText = 'position:fixed;top:20px;left:20px;width:80px;height:80px';
+        ring.innerHTML = '<img id="avatar-loading-probe" loading="lazy" width="128" height="128" data-facebox="0.5 0.5 60 128 128" src="/avatar-loading-probe">';
+        document.body.append(ring);
+        const image = ring.querySelector('img')!;
+        return { visibility: getComputedStyle(image).visibility, opacity: getComputedStyle(image).opacity };
+      });
+      release();
+      assert.deepEqual(state, { visibility: 'visible', opacity: '0' });
+      await page.waitForFunction(() => {
+        const image = document.querySelector<HTMLImageElement>('#avatar-loading-probe')!;
+        return image.naturalWidth > 0 && getComputedStyle(image).opacity === '1';
+      });
+    } finally {
+      await opened.close();
+    }
+  });
 
   for (const [viewport, split] of [[WIDE, true], [MOBILE, false]] as const) {
     it(`搜索下拉按种类分页签；宽屏分两栏、人名带头像与近作、视频排成封面格，窄屏一栏（${viewport.name}）`, { timeout: 60_000 }, async () => {
       const opened = await visit(browser, '/', viewport);
       try {
         const page = opened.page;
-        const kinds = await stubSuggest(page);
+        await stubSuggest(page);
+        await page.route(url => url.pathname === '/api/suggest' && url.searchParams.get('kind') === 'performer', route =>
+          route.fulfill({ json: {
+            q: SUGGEST.q, groups: [{ ...SUGGEST.groups[0], label: '女优补全结果' }],
+          } }));
         await expectBody(page, '/', [page.locator('#grid [data-media-card][data-id]').first()]);
         await settle(page);
         if (viewport.mobile) await page.locator('#searchBtn').click();
@@ -86,15 +123,15 @@ describe('设计决定：人物与厂牌资料页', () => {
         assert.ok(page_.scrollWidth <= page_.viewportWidth, `下拉把页面撑出了横向滚动：${page_.offenders.join('，')}`);
 
         await menu.getByRole('tab', { name: /^女优/ }).click();
+        await menu.getByRole('heading', { name: '女优补全结果', exact: true }).waitFor({ state: 'visible' });
         await page.waitForFunction(() => document.querySelectorAll('#searchMenu [data-search-group][data-kind]').length === 1);
         assert.equal(await menu.isVisible(), true, '点页签把下拉栏收掉了');
-        assert.ok(kinds.includes('performer'), '选了一类没有按这一类去拉满');
         assert.equal(await menu.getByRole('tab', { name: /^女优/ }).getAttribute('aria-selected'), 'true');
 
         // 人名那一行点开的是资料页，不是按名字再搜一遍。
         await page.keyboard.press('ArrowDown');
+        await menu.locator('[data-search-option="person"][data-active]').waitFor({ state: 'visible' });
         await page.keyboard.press('Enter');
-        await page.waitForURL(/\/performers\//, { timeout: 5_000 });
         await page.waitForURL('**/performers/90301');
         assert.deepEqual(opened.problems, []);
       } finally {
@@ -191,7 +228,7 @@ describe('设计决定：人物与厂牌资料页', () => {
     }
   });
 
-  it('空搜索的头像与封面分栏，搜索记录位于推荐之后，分隔线覆盖两栏', { timeout: 60_000 }, async () => {
+  it('空搜索的头像与封面分栏，搜索记录排在左栏最下面，分隔线覆盖两栏', { timeout: 60_000 }, async () => {
     const opened = await visit(browser, '/', WIDE);
     try {
       const page = opened.page;
@@ -202,21 +239,28 @@ describe('设计决定：人物与厂牌资料页', () => {
       await settle(page);
       await page.locator('#q').click();
       await page.locator('#searchMenu [data-search-recommendations] [data-search-results][data-split]').waitFor({ state: 'visible', timeout: 5_000 });
+      // 推荐是预取好的、打开就在；搜索记录随后才到，排进左栏末尾。
+      await page.waitForFunction(() => [...document.querySelectorAll('#searchMenu [data-search-col]:first-child > [data-search-group] > h3')]
+        .some((title) => title.textContent === '搜索记录'), undefined, { timeout: 5_000 });
       const split = await page.evaluate(() => {
         const results = document.querySelector('#searchMenu [data-search-results]')!;
         const [left, right] = [...results.querySelectorAll(':scope > [data-search-col]')].map((col) => col.getBoundingClientRect());
         const box = results.getBoundingClientRect();
         const line = getComputedStyle(results, '::before');
-        const history = document.querySelector('#searchMenu [data-search-root] > [data-search-group]')!;
+        // 搜索记录比推荐晚到，排在左栏末尾，到了也不把上面的往下推。
+        const groups = [...results.querySelectorAll(':scope > [data-search-col]:first-child > [data-search-group]')];
+        const history = groups.at(-1)!;
         return {
           box: box.height, leftWidth: left.width, rightWidth: right.width, line: parseFloat(line.height),
-          historyAfter: history.getBoundingClientRect().top >= box.bottom,
+          historyLabel: history.querySelector('h3')?.textContent,
+          historyAfter: history.getBoundingClientRect().top >= groups.at(-2)!.getBoundingClientRect().bottom,
           historyCount: history.querySelectorAll('[data-search-option]').length,
           offset: parseFloat(line.left) + parseFloat(line.width) / 2 - ((left.right + right.left) / 2 - box.left),
         };
       });
       assert.ok(split.rightWidth > split.leftWidth, '封面栏应比头像栏宽');
-      assert.equal(split.historyAfter, true, '搜索记录应在推荐之后');
+      assert.equal(split.historyLabel, '搜索记录', '左栏最后一组应是搜索记录');
+      assert.equal(split.historyAfter, true, '搜索记录应排在左栏推荐之后');
       assert.equal(split.historyCount, 10);
       assert.ok(Math.abs(split.line - split.box) <= 1, `分隔线高 ${split.line}px，两栏高 ${split.box}px`);
       assert.ok(Math.abs(split.offset) <= 1, `分隔线偏离两栏之间的缝 ${split.offset}px`);
@@ -243,13 +287,13 @@ describe('设计决定：人物与厂牌资料页', () => {
       const shown = await pop.evaluate((element) => {
         const box = element.getBoundingClientRect();
         return {
-          topLayer: element.matches(':popover-open'),
+          outsideCard: !element.closest('[data-entity-card]'),
           inView: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
           title: element.querySelector('[data-hero-pop-head]')?.textContent?.trim(),
           tags: [...element.querySelectorAll('[data-fact-tag]')].map((tag) => tag.textContent!.trim()),
         };
       });
-      assert.equal(shown.topLayer, true, '标签浮层没进顶层，会被资料卡的 overflow:hidden 裁掉');
+      assert.equal(shown.outsideCard, true, '标签浮层挂在资料卡里，会被它的 overflow:hidden 裁掉');
       assert.ok(shown.inView, '标签浮层越出了视口');
       assert.equal(shown.title, '9 个标签');
       assert.deepEqual(shown.tags, PROFILED.profile.tags);
@@ -268,32 +312,31 @@ describe('设计决定：人物与厂牌资料页', () => {
     }
   });
 
-  it('换头像的加号量在圆框上：整行比圆框高时也贴着圆框右下角', { timeout: 60_000 }, async () => {
-    const opened = await openProfiledPerformer(browser, { name: 'wide', width: 1440, height: 900, mobile: false });
+  it('从标题旁打开编辑资料，再进入原有换头像流程', { timeout: 60_000 }, async () => {
+    const opened = await openProfiledPerformer(browser, DESKTOP);
     try {
       const page = opened.page;
-      const button = page.locator('[data-entity-portrait-wrap] [data-avatar-picker] button');
-      await button.waitFor({ timeout: 15_000 });
-      // 行有多高看她有多少资料、别名那一行折不折；这里直接把身份列撑高，量的是加号跟不跟圆框。
-      await page.addStyleTag({ content: '[data-entity-identity]{padding-block:40px}' });
-      const box = await page.evaluate(() => {
-        const rect = (element: Element) => element.getBoundingClientRect();
-        const wrap = rect(document.querySelector('[data-entity-portrait-wrap]')!);
-        const circle = rect(document.querySelector('[data-entity-portrait]')!);
-        const plus = rect(document.querySelector('[data-entity-portrait-wrap] [data-avatar-picker] button')!);
-        return { wrap: wrap.height, circle: { right: circle.right, bottom: circle.bottom, height: circle.height },
-          plus: { right: plus.right, bottom: plus.bottom } };
+      await page.route('**/api/avatar-choices?*', async route => {
+        const query = new URL(route.request().url()).searchParams;
+        await route.fulfill({ json: { kind: 'performer', entity_id: Number(query.get('id')), names: [],
+          matched_names: [], choices: [], index_age_hours: 0, index_stale: false } });
       });
-      assert.ok(box.wrap > box.circle.height + 8, `这一行没有比圆框高，用例量不出偏移（行 ${box.wrap}，圆框 ${box.circle.height}）`);
-      // Tailwind 的 `right-1 bottom-1`：按钮离圆框外框右、下各 4px。
-      assert.ok(Math.abs(box.circle.bottom - box.plus.bottom - 4) < 1, `加号没有贴着圆框底边：${JSON.stringify(box)}`);
-      assert.ok(Math.abs(box.circle.right - box.plus.right - 4) < 1, `加号没有贴着圆框右边：${JSON.stringify(box)}`);
+      await page.locator('[data-entity-title] [data-profile-edit-open]').click();
+      const editor = page.locator('[data-profile-editor="performer"]');
+      const choices = page.waitForRequest(request => new URL(request.url()).pathname === '/api/avatar-choices');
+      await editor.locator('[data-profile-avatar]').click();
+      await editor.getByRole('heading', { name: '更换头像' }).waitFor();
+      const upload = editor.locator('[data-modal-footer="tools"] [data-file-drop]');
+      const uploadBox = await upload.boundingBox();
+      assert.equal(uploadBox?.height, 36);
+      assert.equal(new URL((await choices).url()).searchParams.get('kind'), 'performer');
+      await page.keyboard.press('Escape');
+      await editor.locator('[data-profile-avatar]').waitFor();
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();
     }
   });
-
   it('女优页头深色主题：资料表与别名浮层跟着主题取墨色和浮层底', { timeout: 60_000 }, async () => {
     const opened = await openProfiledPerformer(browser, DESKTOP, 'dark');
     try {
@@ -323,7 +366,7 @@ describe('设计决定：人物与厂牌资料页', () => {
     }
   });
 
-  it('详情出演区每一组的标题、头像和名字共用一条左边缘', { timeout: 60_000 }, async () => {
+  it('详情出演区每一组的标题与头像共用一条左边缘，名字在头像正下方居中', { timeout: 60_000 }, async () => {
     const opened = await visit(browser, '/', DESKTOP);
     try {
       const page = opened.page;
@@ -345,6 +388,9 @@ describe('设计决定：人物与厂牌资料页', () => {
         body: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#888"/></svg>' };
       await page.route(/\/entity-image\?/, (route) => route.fulfill(square));
       await page.route(/\/logo\?/, (route) => route.fulfill(square));
+      // 换成番号作品后详情会问来源资料；这条只量出演区，资料由桩回答，服务不去问外站。
+      await page.route(/\/api\/jav\/detail\?/, (route) => route.fulfill({ json: {
+        code: new URL(route.request().url()).searchParams.get('code'), state: 'ready', preview_count: 0 } }));
       await page.goto(new URL(`/assets/${requiredEnv('PEACH_E2E_ITEM')}`, page.url()).href, { waitUntil: 'load' });
       await page.locator('[data-item-identity] [data-id-group="studio"] [data-id-name]').waitFor({ timeout: 15_000 });
       const edges = await page.evaluate(() => Object.fromEntries(
@@ -352,15 +398,18 @@ describe('设计决定：人物与厂牌资料页', () => {
           const group = document.querySelector(`[data-item-identity] [data-id-group="${kind}"]`)!;
           const name = document.createRange();
           name.selectNodeContents(group.querySelector('[data-id-name]')!);
+          const face = group.querySelector('[data-id-face]')!.getBoundingClientRect();
+          const text = name.getBoundingClientRect();
           return [kind, {
             label: group.querySelector('[data-id-label]')!.getBoundingClientRect().left,
-            face: group.querySelector('[data-id-face]')!.getBoundingClientRect().left,
-            name: name.getBoundingClientRect().left,
+            face: face.left, faceCenter: face.left + face.width / 2,
+            nameCenter: text.left + text.width / 2,
           }];
         })));
       for (const [kind, edge] of Object.entries(edges)) {
         assert.ok(Math.abs(edge.face - edge.label) < 0.5, `${kind} 组头像左缘 ${edge.face} 不在标题左缘 ${edge.label}`);
-        assert.ok(Math.abs(edge.name - edge.label) < 0.5, `${kind} 组名字左缘 ${edge.name} 不在标题左缘 ${edge.label}`);
+        assert.ok(Math.abs(edge.nameCenter - edge.faceCenter) < 0.5,
+          `${kind} 组名字中线 ${edge.nameCenter} 不在头像中线 ${edge.faceCenter}`);
       }
       assert.deepEqual(opened.problems, []);
     } finally {
@@ -482,33 +531,59 @@ describe('设计决定：人物与厂牌资料页', () => {
       }
     });
 
-    it(`名字菜单：当前统称抬一档底色并打勾，其余行的勾位空着；手机上开关画 32px、命中区 44px，菜单行 44px（${viewport.name}）`, { timeout: 60_000 }, async () => {
+    it(`资料编辑入口可用键盘打开，名称、别名和简介在同一个窗口内（${viewport.name}）`, { timeout: 60_000 }, async () => {
       const opened = await openProfiledPerformer(browser, viewport);
       try {
         const page = opened.page;
-        const toggle = page.locator('[data-namepick-toggle]');
-        const hit = await toggle.evaluate((element) => {
-          const box = element.getBoundingClientRect(), after = getComputedStyle(element, '::after');
-          return { drawn: [Math.round(box.width), Math.round(box.height)], hit: [after.width, after.height] };
+        const trigger = page.locator('[data-profile-edit-open]');
+        await trigger.focus();
+        await page.keyboard.press('Enter');
+        const editor = page.locator('[data-profile-editor]');
+        await editor.waitFor();
+        assert.equal(await editor.locator('button[aria-haspopup="listbox"]').count(), 1);
+        assert.equal(await editor.locator('textarea:visible').count(), 2);
+        await page.keyboard.press('Escape');
+        await editor.waitFor({ state: 'hidden' });
+        assert.deepEqual(opened.problems, []);
+      } finally {
+        await opened.close();
+      }
+    });
+  }
+
+  for (const viewport of [DESKTOP, MOBILE]) {
+    it(`删除入口悬停保留红底白字，三个长按范围与右侧取消键完整可见（${viewport.name}）`, { timeout: 60_000 }, async () => {
+      const opened = await openProfiledPerformer(browser, viewport);
+      try {
+        const page = opened.page;
+        await page.route('**/api/entity-batch/plan?*', route => route.fulfill({ status: 200,
+          contentType: 'application/json', body: JSON.stringify({names:[PROFILED.name],assets:3,bytes:1024,shared:1,token:'demo'}) }));
+        await page.locator('[data-profile-edit-open]').click();
+        const entry = page.locator('[data-profile-delete]');
+        await entry.hover();
+        const hover = await entry.evaluate(element => ({
+          background: getComputedStyle(element).backgroundImage,
+          color: getComputedStyle(element).color,
+        }));
+        assert.notEqual(hover.background, 'none');
+        assert.equal(hover.color, 'rgb(255, 255, 255)');
+        await entry.click();
+        const modal = page.locator('[data-confirm-modal][data-modal-choices]');
+        await modal.waitFor({state:'visible'});
+        assert.equal(await modal.locator('[data-modal-confirm][data-hold-confirm]').count(), 3);
+        const bounds = await modal.evaluate(element => {
+          const modal = element.getBoundingClientRect();
+          const cancel = element.querySelector('[data-modal-cancel]')!.getBoundingClientRect();
+          const body = element.querySelector('[data-modal-body]')!;
+          return {modal:{left:modal.left,right:modal.right},cancelRight:cancel.right,
+            expectedRight:body.getBoundingClientRect().right-parseFloat(getComputedStyle(body).paddingRight),
+            overflow:body.scrollWidth-body.clientWidth};
         });
-        assert.deepEqual(hit.drawn, [32, 32], '名字旁那枚开关画出来不是 32px');
-        if (viewport.mobile) assert.deepEqual(hit.hit, ['44px', '44px'], '手机上开关的命中区不到 44px');
-        await toggle.click();
-        await page.locator('[data-namepick-menu]').waitFor({ state: 'visible', timeout: 5_000 });
-        const rows = await page.locator('[data-namepick-menu] [role="menuitemradio"]').evaluateAll((items) => items.map((item) => ({
-          checked: item.getAttribute('aria-checked') === 'true', fill: getComputedStyle(item).backgroundColor,
-          tick: getComputedStyle(item.querySelector('svg')!).visibility, height: item.getBoundingClientRect().height,
-          menu: getComputedStyle(item.closest('[data-namepick-menu]')!).backgroundColor,
-        })));
-        assert.deepEqual(rows.map((row) => row.checked), [true, false], '菜单里当前统称不是第一行，或不止一行被选中');
-        const [current, other] = rows;
-        assert.notEqual(current!.fill, 'rgba(0, 0, 0, 0)', '当前统称那一行没有抬底');
-        assert.notEqual(current!.fill, current!.menu, '当前统称那一行的底色和菜单面同色，看不出来');
-        assert.deepEqual([current!.tick, other!.tick], ['visible', 'hidden'], '勾没有只给当前统称，或未选中那行不留勾位');
-        assert.equal(other!.fill, 'rgba(0, 0, 0, 0)', '未选中那一行也抬了底');
-        const least = viewport.mobile ? 44 : 36;
-        const alias = await page.locator('[data-namepick-alias]').evaluate((item) => item.getBoundingClientRect().height);
-        assert.ok([...rows.map((row) => row.height), alias].every((height) => height >= least - 0.5), `菜单行矮于 ${least}px`);
+        assert.ok(bounds.modal.left >= 0 && bounds.modal.right <= viewport.width);
+        assert.ok(Math.abs(bounds.cancelRight-bounds.expectedRight)<1);
+        assert.ok(bounds.overflow <= 1);
+        await page.mouse.click(1, 1);
+        await modal.waitFor({state:'hidden'});
         assert.deepEqual(opened.problems, []);
       } finally {
         await opened.close();
@@ -528,13 +603,15 @@ describe('设计决定：人物与厂牌资料页', () => {
           const count = classification.nextElementSibling!;
           const label = classification.getBoundingClientRect(), video = count.getBoundingClientRect();
           const glyph = classification.querySelector('svg')!.getBoundingClientRect();
+          // 行内字形取 `--icon-inline`，是所在文字字号的 1.2 倍。
+          const inline = parseFloat(getComputedStyle(classification.querySelector('svg')!).fontSize) * 1.2;
           return { first: element.firstElementChild === classification, top: [label.top, video.top],
-            edges: [label.right, video.left], glyph: [glyph.width, glyph.height] };
+            edges: [label.right, video.left], glyph: [glyph.width, glyph.height].map(side => Math.abs(side - inline) < 0.5) };
         });
         assert.equal(geometry.first, true);
         assert.ok(Math.abs(geometry.top[0]! - geometry.top[1]!) < 1, '分类与视频数量另起了行');
         assert.ok(geometry.edges[0]! <= geometry.edges[1]!, '分类没有排在视频数量左侧');
-        assert.deepEqual(geometry.glyph, [16, 16]);
+        assert.deepEqual(geometry.glyph, [true, true]);
         const measured = await layout(opened.page);
         assert.ok(measured.scrollWidth <= measured.viewportWidth + 1);
         assert.deepEqual(measured.offenders, []);
@@ -578,9 +655,7 @@ describe('设计决定：人物与厂牌资料页', () => {
 
   it('看片那一行：两枚标识隔 32px、按 22px 字高对齐；MISSAV 按它站上的排字，AV 用它的粉；第二枚带序号', { timeout: 60_000 }, async () => {
     const name = '七沢みあ';
-    const opened = await visit(browser, '/', DESKTOP);
-    try {
-      const page = opened.page;
+    const opened = await visit(browser, `/performers/${encodeURIComponent(name)}`, DESKTOP, async page => {
       await page.route(/\/api\/entity\?/, (route) => route.fulfill({ json: {
         id: 90_001, kind: 'performer', canonical_name: name, aliases: [], display_aliases: [],
         user_aliases: [], asset_count: 0, tags: [], related_performers: [], links: [], metadata: {},
@@ -590,7 +665,9 @@ describe('设计决定：人物与厂牌资料页', () => {
           { site: 'missav', label: 'MISSAV', ordinal: '2', slot: 'mark', mark: '', url: 'https://missav.ws/actresses/x' },
         ],
       } }));
-      await page.goto(new URL(`/performers/${encodeURIComponent(name)}`, page.url()).href, { waitUntil: 'load' });
+    });
+    try {
+      const page = opened.page;
       await page.locator('[data-missav-mark]').waitFor({ timeout: 15_000 });
       const marks = await page.locator('[data-entry-marks]').evaluate((row) => {
         const wordmark = row.querySelector('[data-missav-mark]')!;
@@ -668,9 +745,10 @@ describe('设计决定：人物与厂牌资料页', () => {
     }
   });
 
-  it('人物页骨架第一帧就带着这一位有的新作行与同台艺人，数据到了一次换齐、高度不变、封面不再等第二遍', { timeout: 60_000 }, async () => {
+  it('人物页首帧保留新作和同台艺人的高度，文字先呈现、封面独立加载', { timeout: 60_000 }, async () => {
     const name = '七沢みあ';
     const opened = await visit(browser, '/', DESKTOP);
+    let releaseCover = () => {};
     try {
       await opened.page.route(/\/api\/entity\/shapes/, (route) => route.fulfill({ json: {
         ok: true, entities: [{ id: 90_001, kind: 'performer', names: [name], parts: ['feed', 'costars'] }] } }));
@@ -718,9 +796,10 @@ describe('设计决定：人物与厂牌资料页', () => {
           has_cover: true, cover_frame: null, poster_box: null, release_date: '2026-09-01',
           studio: '厂牌', performers: name, source_name: '', read: false, ignored: false,
           scrape_error: null }] } }));
-      // 封面比数据晚到一截：整页要等它，而不是先换上真卡、再在封面格里微光一遍。
+      // 封面尚未返回时，身份、标题和操作仍应可见。
+      const coverWaiting = new Promise<void>(resolve => { releaseCover = resolve });
       await opened.page.route(/\/cover\?code=ABC-001/, async (route) => {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await coverWaiting;
         await route.fulfill({ contentType: 'image/png', body: Buffer.from(PIXEL, 'base64') });
       });
       await opened.page.goto(new URL(`/performers/${encodeURIComponent(name)}`,
@@ -749,12 +828,13 @@ describe('设计决定：人物与厂牌资料页', () => {
       assert.equal(sheen, '1', '新作骨架卡的微光晚于骨架出现，中间露出封面格的黑底');
       assert.ok(before.footHeight > 0, '骨架的资料卡底没有同台艺人那一条');
       assert.equal(before.sheen, before.plain, '新作骨架的微光另起了一种颜色');
-      // 画好的页面上那一行一出现就得是真卡：再露一回它自己的骨架，就是同一行等了两遍。
+      // 身份就绪后新作可以独立等待；真卡出现后不能再退回骨架。
       await opened.page.evaluate(() => {
-        const seen = { second: false };
+        const seen = { ready: false, second: false };
         (window as unknown as { feedSeen: typeof seen }).feedSeen = seen;
         new MutationObserver(() => {
-          if (document.querySelector('[data-feed-new] .feednewskeleton')) seen.second = true;
+          if (document.querySelector('[data-feed-new] [data-feed-id]')) seen.ready = true;
+          if (seen.ready && document.querySelector('[data-feed-new] .feednewskeleton')) seen.second = true;
         }).observe(document.querySelector('#index')!, { childList: true, subtree: true });
       });
       release();
@@ -769,9 +849,14 @@ describe('设计决定：人物与厂牌资料页', () => {
       assert.equal(after.footHeight, before.footHeight, '同台艺人那一条占位和真的不一样高，资料卡会伸缩');
       assert.equal(after.busy, null);
       assert.equal(after.second, false, '整页画出来之后新作那一行又单独骨架了一轮');
-      assert.equal(after.waiting, 0, '骨架退场后封面格里又微光了一遍');
+      assert.equal(after.waiting, 1, '封面独立等待时保留卡片标题和操作');
+      releaseCover();
+      await opened.page.waitForFunction(() => !document.querySelector('[data-feed-id] .pic.imgwait'));
+      assert.equal(await row.locator('[data-feed-id] img').first().evaluate(image =>
+        (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0), true);
       assert.deepEqual(opened.problems, []);
     } finally {
+      releaseCover();
       await opened.close();
     }
   });
@@ -819,16 +904,31 @@ describe('设计决定：人物与厂牌资料页', () => {
     }
   });
 
-  it('跳过渲染的元信息区不裁掉贴着边的头像悬停描边和焦点环', { timeout: 60_000 }, async () => {
-    /* 演示库的作品都未归属，头像是不可聚焦的 `<span>`；首张卡归给一位女优，头像才是按钮。 */
-    const opened = await openCatalogFixture(browser, (payload) => {
-      const item = payload.items[0];
-      if (!item) throw new Error('演示目录没有可替换的卡片');
-      item.creator = '';
-      item.performers = ['演示演员'];
-      item.performer_total = 1;
-      item.performer_entities = [{ id: 90_000, name: '演示演员', has_image: false }];
+  it('相邻两张稍后看卡的底色之间隔着整段列距', { timeout: 60_000 }, async () => {
+    const opened = await openCatalogFixture(browser, {
+      items: [catalogVideo(91_100, { watch_later: true }), catalogVideo(91_101, { watch_later: true })],
     });
+    try {
+      await opened.page.mouse.move(0, 0);
+      const geometry = await opened.page.evaluate(() => {
+        const [first, second] = [...document.querySelectorAll<HTMLElement>('#grid [data-media-grid] > [data-media-card][data-watch-later]')];
+        const spread = (element: HTMLElement) => Number(/0px 0px 0px (\d+(?:\.\d+)?)px/.exec(getComputedStyle(element).boxShadow)?.[1] ?? 0);
+        return {
+          sameRow: Math.abs(first!.getBoundingClientRect().top - second!.getBoundingClientRect().top) < 1,
+          clearance: second!.getBoundingClientRect().left - spread(second!) - (first!.getBoundingClientRect().right + spread(first!)),
+          columnGap: parseFloat(getComputedStyle(first!.parentElement!).columnGap),
+        };
+      });
+      assert.ok(geometry.sameRow, '前两张稍后看卡不在同一排');
+      assert.equal(geometry.clearance, geometry.columnGap, `两张稍后看卡的底色之间只剩 ${geometry.clearance}px`);
+      assert.deepEqual(opened.problems, []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('跳过渲染的元信息区不裁掉贴着边的头像悬停描边和焦点环', { timeout: 60_000 }, async () => {
+    const opened = await openCatalogFixture(browser, { items: [performerCard] });
     try {
       /* 视口外跳过渲染连带 paint containment，元信息区里画出 padding box 的像素一律裁掉；
          几何照算，所以这里比的是描边外沿与 padding box，不是与内容盒。头像贴着内容盒的
@@ -870,16 +970,7 @@ describe('设计决定：人物与厂牌资料页', () => {
   });
 
   it('头像圆框里的图按人脸框写进的内联尺寸不被岛里的预检夹回框宽', { timeout: 60_000 }, async () => {
-    /* 演示库没有实体图，往首张卡的头像框里塞一张按人脸框放大的图：宽超过框宽时图就该那么宽，
-       由圆框的 overflow 裁；被夹回框宽的话脸偏到左边，右侧露出底下的首字母。 */
-    const opened = await openCatalogFixture(browser, (payload) => {
-      const item = payload.items[0];
-      if (!item) throw new Error('演示目录没有可替换的卡片');
-      item.creator = '';
-      item.performers = ['演示演员'];
-      item.performer_total = 1;
-      item.performer_entities = [{ id: 90_000, name: '演示演员', has_image: false }];
-    });
+    const opened = await openCatalogFixture(browser, { items: [performerCard] });
     try {
       const avatar = opened.page.locator('#grid [data-media-grid] > [data-media-card] [data-media-meta] > button[data-media-avatar]').first();
       const framed = await avatar.evaluate((element) => {
@@ -912,7 +1003,7 @@ describe('设计决定：人物与厂牌资料页', () => {
         await opened.page.mouse.move(0, 0);
         const dimensions = await opened.page.evaluate(() => {
           const holder = document.createElement('div');
-          holder.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:10000';
+          holder.style.cssText = 'position:fixed;left:16px;bottom:16px;z-index:10000';
           const button = document.createElement('button');
           button.className = 'geist-button';
           button.dataset.buttonProbe = '';
@@ -998,7 +1089,7 @@ describe('设计决定：人物与厂牌资料页', () => {
           })),
         } }));
         await page.reload({ waitUntil: 'load' });
-        await page.getByRole('tab', { name: 'JAV 订阅源', exact: true }).click();
+        await page.getByRole('tab', { name: '关注列表', exact: true }).waitFor();
         const card = page.getByRole('region', { name: 'JAV 订阅列表', exact: true });
         await card.getByText('1–20 / 25 个订阅源', { exact: true }).waitFor();
         assert.equal(await card.locator('[role="row"][data-key]').count(), 20);
@@ -1028,7 +1119,7 @@ describe('设计决定：人物与厂牌资料页', () => {
         assert.deepEqual(opened.problems, []);
       } finally { await opened.close(); }
     });
-    it(`关注分类使用 Pills，添加关注结果带描边（${viewport.name}）`, { timeout: 60_000 }, async () => {
+    it(`关注分类使用 Pills，两种搜索结果沿用别名表外观（${viewport.name}）`, { timeout: 60_000 }, async () => {
       const opened = await openFollowManage(browser, viewport);
       try {
         const page = opened.page;
@@ -1038,9 +1129,16 @@ describe('设计决定：人物与厂牌资料页', () => {
             document.documentElement.dataset.theme = value;
             document.documentElement.classList.toggle('dark', value === 'dark');
           }, theme);
-          await tabs.getByRole('tab', { name: 'JAV 订阅源', exact: true }).click();
+          await tabs.getByRole('tab', { name: '添加关注', exact: true }).click();
+          await page.waitForFunction(() => {
+            const host = document.querySelector('[role="tablist"][aria-label="关注管理区域"]')!;
+            const selected = host.querySelector('[aria-selected=true]')!.getBoundingClientRect();
+            const surface = host.querySelector('[data-pill-thumb]')?.getBoundingClientRect();
+            return surface && Math.abs(selected.left - surface.left) <= 1
+              && Math.abs(selected.width - surface.width) <= 1;
+          });
           const face = await tabs.evaluate((element) => {
-            const selected = element.querySelector('[aria-selected=true]')!;
+            const selected = element.querySelector('[data-pill-thumb]')!;
             return { track: getComputedStyle(element).backgroundColor,
               selected: getComputedStyle(selected).backgroundColor,
               shadow: getComputedStyle(selected).boxShadow };
@@ -1048,37 +1146,67 @@ describe('设计决定：人物与厂牌资料页', () => {
           assert.equal(face.track, 'rgba(0, 0, 0, 0)', 'Pills 容器应透明');
           assert.notEqual(face.selected, face.track, '当前分类应有独立底色');
           assert.equal(face.shadow, 'none', 'Pills 不使用浮起滑块');
-          await tabs.getByRole('tab', { name: 'JAV 订阅源', exact: true }).focus();
+          await tabs.getByRole('tab', { name: '添加关注', exact: true }).focus();
           await page.keyboard.press('Home');
           await page.keyboard.press('Enter');
           assert.equal(await tabs.getByRole('tab', { name: '关注列表', exact: true }).getAttribute('aria-selected'), 'true');
           const dimensions = await layout(page);
           assert.ok(dimensions.scrollWidth <= dimensions.viewportWidth + 1, JSON.stringify(dimensions));
         }
+        const creatorUrl = 'https://example.com/creator/a-long-address-that-must-stay-on-one-line';
         await page.route('**/api/follow/resolve', (route) => route.fulfill({
           status: 200, contentType: 'application/json', body: JSON.stringify({
             status: 'done', results: [{ line: '主题测试来源', candidates: [{
-              provider: 'kemono', provider_label: 'Kemono', label: '主题测试候选', url: 'https://example.com/creator',
+              provider: 'kemono', provider_label: 'Kemono', label: '主题测试候选', url: creatorUrl,
             }] }],
           }),
         }));
+        const actorUrl = 'https://javdb.com/actors/LongActorId';
+        await page.route(/\/api\/feeds\/lookup\?/, (route) => route.fulfill({
+          status: 200, contentType: 'application/json', body: JSON.stringify({
+            q: '示例演员', candidates: [{ id: 'LongActorId', names: ['示例演员'], url: actorUrl, subscription: 'missing' }],
+            suggested: ['LongActorId'], known: null,
+          }),
+        }));
         await tabs.getByRole('tab', { name: '添加关注', exact: true }).click();
-        await page.getByRole('textbox', { name: '来源链接、名字或 id' }).fill('主题测试来源');
-        await page.getByRole('button', { name: '查找', exact: true }).click();
-        const result = page.getByText('主题测试来源', { exact: true }).locator('..');
-        await result.waitFor();
+        await page.getByRole('combobox', { name: '来源链接、名字或 id' }).fill('主题测试来源');
+        await page.getByRole('region', { name: '添加创作者关注', exact: true }).getByRole('button', { name: '查找', exact: true }).click();
+        const actor = page.getByRole('region', { name: '添加 JAV 订阅' });
+        await actor.getByRole('combobox', { name: '女优名' }).fill('示例演员');
+        await actor.getByRole('combobox', { name: '女优名' }).press('Enter');
+        const tables = ['主题测试来源', 'JAV 订阅查找结果'].map(name => page.getByRole('grid', { name, exact: true }));
+        const aliases = page.getByRole('grid', { name: '已保存创作者别名' });
+        for (const table of [...tables, aliases]) await table.waitFor();
         for (const theme of ['light', 'dark']) {
           await page.evaluate((value) => {
             document.documentElement.dataset.theme = value;
             document.documentElement.classList.toggle('dark', value === 'dark');
           }, theme);
-          const surface = await result.evaluate((element) => {
-            const s = getComputedStyle(element);
-            return { shadow: s.boxShadow, width: s.borderTopWidth, border: s.borderTopColor, bg: s.backgroundColor };
-          });
-          assert.equal(surface.shadow, 'none');
-          assert.equal(surface.width, '1px');
-          assert.notEqual(surface.border, surface.bg, '结果分组必须有可辨认边界');
+          const surface = (element: Element) => {
+            const s = getComputedStyle(element.closest('[data-table-surface]') || element);
+            const header = getComputedStyle(element.querySelector('thead th')!);
+            return { shadow: s.boxShadow, width: s.borderTopWidth, border: s.borderTopColor,
+              bg: s.backgroundColor, radius: s.borderTopLeftRadius, header: header.backgroundColor };
+          };
+          const expected = await aliases.evaluate(surface);
+          assert.equal(expected.width, '1px');
+          assert.notEqual(expected.border, expected.bg);
+          for (const [index, table] of tables.entries()) {
+            assert.deepEqual(await table.evaluate(surface), expected);
+            const url = [creatorUrl, actorUrl][index]!;
+            const link = table.locator(`a[href="${url}"]`);
+            const address = await link.evaluate(node => {
+              const text = node.querySelector('span')!;
+              return { height: text.getBoundingClientRect().height,
+                lineHeight: parseFloat(getComputedStyle(text).lineHeight), title: node.getAttribute('title'),
+                overflow: node.scrollWidth - node.clientWidth };
+            });
+            assert.ok(Math.abs(address.height - address.lineHeight) <= 1, '源地址保留一行');
+            assert.ok(address.overflow <= 1, '源地址和外链图标都在列内');
+            assert.equal(address.title, url);
+          }
+          const dimensions = await layout(page);
+          assert.ok(dimensions.scrollWidth <= dimensions.viewportWidth + 1, JSON.stringify(dimensions));
         }
         assert.deepEqual(opened.problems, []);
       } finally { await opened.close(); }
@@ -1087,7 +1215,7 @@ describe('设计决定：人物与厂牌资料页', () => {
       const opened = await openFollowManage(browser, viewport);
       try {
         const page = opened.page;
-        await page.getByRole('button', { name: /^来源与订阅设置/ }).click();
+        await page.getByRole('link', { name: /^来源与订阅设置/ }).click();
         await page.getByRole('tab', { name: '来源与订阅', exact: true, selected: true }).waitFor();
         await page.getByRole('region', { name: '可配置凭据', exact: true }).waitFor();
         await settle(page);

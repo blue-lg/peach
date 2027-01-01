@@ -23,6 +23,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from .user_messages import UserRuntimeError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -33,6 +34,8 @@ CERT_DAYS = 397
 RENEW_BEFORE_DAYS = 30
 #: 根证书十年有效期。它只在首次运行时生成一次，之后指纹不能变。
 CA_DAYS = 3650
+#: 单次 openssl 调用的期限（秒）；签发、读证书都是瞬时操作。
+OPENSSL_SECONDS = 60.0
 
 _SAN_DNS = re.compile(r"DNS:([^,\s]+)")
 _SAN_IP = re.compile(r"IP Address:([^,\s]+)")
@@ -59,25 +62,42 @@ class CertificateFiles:
 
 def _openssl(*args: str, stdin: bytes | None = None) -> str:
     binary = shutil.which("openssl") or "/usr/bin/openssl"
-    result = subprocess.run(
-        [binary, *args], input=stdin, capture_output=True,
-        # 显式给 encoding：text=True 会用平台默认编码，中文输出会静默丢成空 stdout。
-        text=stdin is None, encoding=None if stdin is not None else "utf-8",
-        errors=None if stdin is not None else "replace",
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    if not Path(binary).is_file():
+        raise UserRuntimeError("errors.certs.opensslMissing")
+    try:
+        result = subprocess.run(
+            # 不给输入时接 DEVNULL：要口令之类的交互提示读到 EOF 就失败，不会等一个没人敲的终端。
+            [binary, *args], input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
+            capture_output=True, timeout=OPENSSL_SECONDS,
+            # 显式给 encoding：text=True 会用平台默认编码，中文输出会静默丢成空 stdout。
+            text=stdin is None, encoding=None if stdin is not None else "utf-8",
+            errors=None if stdin is not None else "replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        raise UserRuntimeError("errors.certs.opensslFailed", {
+            "command": args[0], "detail": f"timed out after {OPENSSL_SECONDS:g}s"}) from None
     if result.returncode != 0:
         detail = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(
             "utf-8", "replace")
-        raise RuntimeError(f"openssl {args[0]} 失败：{detail.strip()[:200]}")
+        raise UserRuntimeError("errors.certs.opensslFailed", {"command": args[0], "detail": detail.strip()[:200]})
     return result.stdout if isinstance(result.stdout, str) else result.stdout.decode(
         "utf-8", "replace")
 
 
+def require_openssl() -> None:
+    """在必须启用 TLS 的首次设置保存前，核对签发工具可执行。"""
+    _openssl("version")
+
+
 def subject_alt_names(cert: Path) -> tuple[set[str], set[str]]:
-    """返回 (DNS 名字集合, IP 集合)。读不出来就当成空，调用方会据此重签。"""
+    """返回 (DNS 名字集合, IP 集合)。读不出来就当成空，调用方会据此重签。
+
+    从 `x509 -text` 的输出里取：OpenSSL 与 macOS 自带的 LibreSSL 都支持这个写法，换成只有一边认的选项，
+    另一边每次都读不出、每次都重签。
+    """
     try:
-        text = _openssl("x509", "-in", str(cert), "-noout", "-ext", "subjectAltName")
+        text = _openssl("x509", "-in", str(cert), "-noout", "-text")
     except (RuntimeError, OSError):
         return set(), set()
     return set(_SAN_DNS.findall(text)), set(_SAN_IP.findall(text))
@@ -96,23 +116,34 @@ def not_after(cert: Path) -> datetime | None:
         return None
 
 
+def has_authority_key_identifier(cert: Path) -> bool:
+    """叶子证书包含严格 X.509 校验要求的颁发者密钥标识。"""
+    try:
+        text = _openssl("x509", "-in", str(cert), "-noout", "-text")
+    except (RuntimeError, OSError):
+        return False
+    return "Authority Key Identifier" in text
+
+
 def reissue_reason(
     files: CertificateFiles, names: set[str], addresses: set[str], now: datetime | None = None,
 ) -> str | None:
-    """需要重签就返回原因，不需要返回 None。"""
+    """需要重签就返回原因（英文，只进日志），不需要返回 None。"""
     if not files.cert.is_file() or not files.key.is_file():
-        return "服务器证书不存在"
+        return "server certificate missing"
+    if not has_authority_key_identifier(files.cert):
+        return "certificate lacks an authority key identifier"
     have_names, have_addresses = subject_alt_names(files.cert)
     missing = (names - have_names) | (addresses - have_addresses)
     if missing:
-        return "证书未覆盖：" + "、".join(sorted(missing))
+        return "certificate does not cover: " + ", ".join(sorted(missing))
     expiry = not_after(files.cert)
     if expiry is None:
-        return "读不出证书有效期"
+        return "certificate expiry unreadable"
     stamp = now or datetime.now(timezone.utc)
     remaining = (expiry - stamp).days
     if remaining <= RENEW_BEFORE_DAYS:
-        return f"证书还有 {remaining} 天到期"
+        return f"certificate expires in {remaining} days"
     return None
 
 
@@ -132,6 +163,8 @@ def reissue(
         "keyUsage = critical, digitalSignature, keyEncipherment\n"
         "extendedKeyUsage = serverAuth\n"
         "basicConstraints = critical, CA:FALSE\n"
+        "subjectKeyIdentifier = hash\n"
+        "authorityKeyIdentifier = keyid, issuer\n"
     )
     with tempfile.TemporaryDirectory() as raw:
         work = Path(raw)
@@ -172,7 +205,7 @@ def create_local_ca(files: CertificateFiles, days: int = CA_DAYS) -> Path:
              "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
              "-addext", "keyUsage=critical,keyCertSign,cRLSign",
              "-addext", "subjectKeyIdentifier=hash")
-    LOGGER.info("已生成本机 CA：%s", files.ca_cert)
+    LOGGER.info("Generated local CA: %s", files.ca_cert)
     return files.ca_cert
 
 
@@ -213,6 +246,37 @@ def ensure_certificate(
     reason = reissue_reason(files, names, wanted)
     if reason is None:
         return None
-    LOGGER.info("重签服务器证书：%s", reason)
+    LOGGER.info("Reissued server certificate: %s", reason)
     reissue(files, common_name, names, wanted)
     return reason
+
+
+@dataclass(frozen=True)
+class PublicCa:
+    """给其他设备安装的根证书：只有公开部分，私钥从不经过这里。"""
+    pem: bytes
+    fingerprint: str
+    not_after: datetime
+
+
+def public_ca(ca_cert: Path) -> PublicCa | None:
+    """读本机 CA 的公开证书；文件不在返回 None，内容不是证书时抛 ValueError。
+
+    下发的字节由 `cryptography` 解析后重新编码，不是把文件原样吐出去：哪怕有人把私钥拼进了
+    这份 `.crt`，发出去的也只有证书本身。指纹按 openssl `-fingerprint -sha256` 的写法给出，
+    冒号分隔、大写，便于和手机上看到的逐字比对。
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+
+    try:
+        data = ca_cert.read_bytes()
+    except FileNotFoundError:
+        return None
+    certificate = x509.load_pem_x509_certificate(data)
+    digest = certificate.fingerprint(hashes.SHA256()).hex().upper()
+    return PublicCa(
+        pem=certificate.public_bytes(serialization.Encoding.PEM),
+        fingerprint=":".join(digest[index:index + 2] for index in range(0, len(digest), 2)),
+        not_after=certificate.not_valid_after_utc,
+    )

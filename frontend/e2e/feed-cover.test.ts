@@ -1,13 +1,79 @@
 import assert from 'node:assert/strict';
 import {after,before,describe,it} from 'node:test';
-import type {Browser} from 'playwright-core';
-import {launch,layout,requiredEnv,VIEWPORTS} from './harness.ts';
+import type {Browser,Route} from 'playwright-core';
+import {isolateBrowseSettings,launch,layout,requiredEnv,VIEWPORTS} from './harness.ts';
 
 describe('新作封面显示时机',()=>{
  let browser:Browser;
  before(async()=>{browser=await launch()});
  after(async()=>{await browser?.close()});
  for(const viewport of VIEWPORTS){
+  it(`${viewport.name} 离开目录后卸载首页新作，晚到封面轮询不会出现在其他页面`,{timeout:180000},async()=>{
+   const context=await browser.newContext({viewport:{width:viewport.width,height:viewport.height},reducedMotion:'reduce'});
+   try{
+    await context.addInitScript(()=>localStorage.setItem('peach.settings.v1',JSON.stringify({detailAutoplay:false,feedAutoScroll:false})));
+    const page=await context.newPage();
+    await page.route(/\/api\/entity\/shapes/,route=>route.fulfill({json:{home:{feed:true},entities:[]}}));
+    let first=true;
+    let pending:Route|null=null;
+    const row={items:[{id:1,code:'EXM-001',title:'示例新作',cover_state:'fetching'}]};
+    await page.route(/\/api\/feeds\/discoveries\?/,async route=>{
+     if(first){first=false;await route.fulfill({json:row})}
+     else pending=route;
+    });
+    await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/stats');
+    const paths=['/jav?tab=wants','/jav?tab=releases','/jav?tab=discover','/performers','/performers/1','/studios','/studios/1','/tags',
+     '/stats','/tasks','/follow','/playlists','/trash','/junk-files','/?browse=folders'];
+    for(const path of paths){
+     first=true;
+     await page.evaluate(()=>{history.pushState({},'','/');window.dispatchEvent(new PopStateEvent('popstate'))});
+     await page.locator('#feedNew [data-feed-id]').waitFor({state:'visible'});
+     // 等下一次封面轮询发出后离开，响应在目标页面出现之后才返回。
+     await page.waitForRequest(request=>request.url().includes('/api/feeds/discoveries?'));
+     await page.evaluate(path=>{history.pushState({},'',path);window.dispatchEvent(new PopStateEvent('popstate'))},path);
+     await page.waitForFunction(()=>{
+      const host=document.getElementById('feedNew');
+      return host?.hidden&&host.childElementCount===0&&!host.hasAttribute('aria-busy');
+     });
+     assert.ok(pending,`${path} 已发出封面轮询`);
+     const response=page.waitForResponse(response=>response.url().includes('/api/feeds/discoveries?'));
+     await (pending as Route).fulfill({json:{items:[{...row.items[0],title:'封面轮询已返回',cover_state:'missing'}]}});
+     pending=null;
+     await response;
+     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+     assert.deepEqual(await page.locator('#feedNew').evaluate(host=>({hidden:(host as HTMLElement).hidden,children:host.childElementCount})),
+      {hidden:true,children:0},`${path} 不恢复首页新作`);
+    }
+   }finally{await context.close()}
+  });
+
+  it(`${viewport.name} 新作首屏在途时离开再返回，旧响应不能替换新页面`,{timeout:60000},async()=>{
+   const context=await browser.newContext({viewport:{width:viewport.width,height:viewport.height},reducedMotion:'reduce'});
+   try{
+    const page=await context.newPage();
+    const pending:Route[]=[];
+    await page.route(/\/api\/entity\/shapes/,route=>route.fulfill({json:{home:{feed:true},entities:[]}}));
+    await page.route(/\/api\/feeds\/discoveries\?/,route=>{pending.push(route)});
+    await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/stats');
+    const entering=page.waitForRequest(request=>request.url().includes('/api/feeds/discoveries?'));
+    await page.evaluate(()=>{history.pushState({},'','/');window.dispatchEvent(new PopStateEvent('popstate'))});
+    await entering;
+    await page.evaluate(()=>{history.pushState({},'','/jav?tab=wants');window.dispatchEvent(new PopStateEvent('popstate'))});
+    await page.waitForFunction(()=>document.getElementById('feedNew')?.hidden);
+    const returning=page.waitForRequest(request=>request.url().includes('/api/feeds/discoveries?'));
+    await page.evaluate(()=>{history.pushState({},'','/');window.dispatchEvent(new PopStateEvent('popstate'))});
+    await returning;
+    assert.equal(pending.length,2,'返回目录开启新的首屏读取');
+    await pending[1]!.fulfill({json:{items:[{id:2,code:'EXM-002',title:'当前新作'}]}});
+    await page.locator('#feedNew [data-feed-id="2"]').waitFor({state:'visible'});
+    const oldResponse=page.waitForResponse(response=>response.url().includes('/api/feeds/discoveries?'));
+    await pending[0]!.fulfill({json:{items:[{id:1,code:'EXM-001',title:'上一页新作'}]}});
+    await oldResponse;
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await page.locator('#feedNew [data-feed-id]').evaluateAll(cards=>cards.map(card=>card.getAttribute('data-feed-id'))),['2']);
+   }finally{await context.close()}
+  });
+
   it(`${viewport.name} 新作正封完整居中并补底，整幅大封不使用模糊`,{timeout:60000},async()=>{
    const context=await browser.newContext({viewport:{width:viewport.width,height:viewport.height},reducedMotion:'reduce'});
    try{
@@ -20,8 +86,8 @@ describe('新作封面显示时机',()=>{
      {width:1800,height:1000,front:850,wide:true},
      {width:2184,height:1638,front:2184,layout:'still'},
     ];
-    await page.route('https://covers.example.test/fit/*',route=>{
-     const one=cases[Number(route.request().url().split('/').pop())]!;
+    await page.route(/\/cover-image\?code=EXM-00\d+$/,route=>{
+     const one=cases[Number(new URL(route.request().url()).searchParams.get('code')!.slice(-1))-1]!;
      return route.fulfill({contentType:'image/svg+xml',body:`<svg xmlns="http://www.w3.org/2000/svg" width="${one.width}" height="${one.height}"><rect width="${one.width}" height="${one.height}" fill="#f00"/><rect x="${one.width-one.front}" width="${one.front}" height="${one.height}" fill="#0f0"/></svg>`});
     });
     await page.route(/\/api\/entity\/shapes/,route=>route.fulfill({json:{home:{feed:true},entities:[]}}));
@@ -74,14 +140,23 @@ describe('新作封面显示时机',()=>{
     assert.equal(await card.locator('.mav img').count(),1);
     assert.equal(await avatar.getAttribute('href'),'/performers/42');
     assert.equal(await avatar.evaluate(el=>getComputedStyle(el).pointerEvents),'auto');
-    const names=await card.locator('.feednewperformers').boundingBox();
-    const date=await card.locator('.meta .s>span').last().boundingBox();
+    const credit=card.getByRole('link',{name,exact:true});
+    assert.equal(await credit.getAttribute('href'),await avatar.getAttribute('href'));
+    const names=await credit.boundingBox();
+    const date=await card.locator('.feednewdate').boundingBox();
     assert.ok(names&&date&&names.width>=30&&date.y>=names.y+names.height-1,'姓名和完整日期各有可见的一行');
     assert.equal(await page.locator('#feedNew [data-feed-id="2"] .mav .ini').textContent(),'未');
     const geometry=await layout(page);
     assert.ok(geometry.scrollWidth<=geometry.viewportWidth+1);
     await page.screenshot({path:`../build/feed-avatars-${viewport.name}.png`});
-    await avatar.click();
+    await credit.hover();
+    const feedback=await credit.evaluate(link=>({
+     credit:getComputedStyle(link,'::before').backgroundColor,
+     card:getComputedStyle(link.closest('[data-feed-id]')!).boxShadow,
+    }));
+    assert.notEqual(feedback.credit,'rgba(0, 0, 0, 0)');
+    assert.equal(feedback.card,'none');
+    await credit.click();
     await page.waitForURL('**/performers/42');
    }finally{await context.close()}
   });
@@ -106,14 +181,14 @@ describe('新作封面显示时机',()=>{
      requestAnimationFrame(sample);
     });
     const page=await context.newPage();
-    const remote='https://covers.example.test/framing.svg';
+    const remote='https://covers.example.test/framing.svg',proxied=requiredEnv('PEACH_E2E_ORIGIN')+'/cover-image?code=EXM-001';
     const audits=await context.newCDPSession(page), lazyIssues:string[]=[];
     audits.on('Audits.issueAdded',({issue})=>{
-     if(issue.code==='LazyLoadImageIssue'&&issue.details.lazyLoadImageIssueDetails?.url===remote)
+     if(issue.code==='LazyLoadImageIssue'&&issue.details.lazyLoadImageIssueDetails?.url===proxied)
       lazyIssues.push(issue.details.lazyLoadImageIssueDetails.url);
     });
     await audits.send('Audits.enable');
-    await page.route(remote,async route=>{
+    await page.route(/\/cover-image\?code=EXM-001$/,async route=>{
      if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
      await route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1000"><rect width="796" height="1000" fill="#f00"/><rect x="796" width="704" height="1000" fill="#0f0"/></svg>'});
     });
@@ -152,12 +227,13 @@ describe('新作封面显示时机',()=>{
    try{
     await context.addInitScript(()=>localStorage.setItem('peach.settings.v1',JSON.stringify({detailAutoplay:false,homeLayout:'big',javLayout:'big'})));
     const page=await context.newPage();
+    await isolateBrowseSettings(page, {catalogView:'cards',homeLayout:'big',javLayout:'big'});
     await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/');
     await page.locator('#grid [data-media-card]').first().waitFor({state:'visible'});
     if(viewport.name==='mobile')await page.locator('#filterBtn').click();
     await page.locator('#settingsBtn').click();
     await page.locator('#settingsPanel').getByRole('tab',{name:'浏览与播放',exact:true}).click();
-    await page.locator('#javSizeSetting label:has(input[value="small"])').click();
+    await page.locator('#javSizeSetting [data-preference-choice="small"]').click();
     const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('peach.settings.v1')||'{}'));
     assert.equal(saved.homeLayout,'small');assert.equal(saved.javLayout,'small');
     await page.locator('#settingsClose').click();
@@ -171,7 +247,7 @@ describe('新作封面显示时机',()=>{
    const context=await browser.newContext({viewport:{width:viewport.width,height:viewport.height}});
    try{
     const page=await context.newPage(),remote='https://covers.example.test/front.svg';
-    await page.route(remote,route=>route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="632" height="900"><rect width="632" height="900" fill="#0f0"/></svg>'}));
+    await page.route(/\/cover-image\?code=EXM-001$/,route=>route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="632" height="900"><rect width="632" height="900" fill="#0f0"/></svg>'}));
     await page.route(/\/api\/feeds\/discoveries\?/,route=>route.fulfill({json:{ok:true,items:[{id:1,code:'EXM-001',title:'示例新作',has_cover:false,cover_url:remote}]}}));
     await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/');
     const image=page.locator('#feedNew img.cover[data-frame="front"]');await image.waitFor({state:'visible'});

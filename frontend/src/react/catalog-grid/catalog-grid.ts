@@ -11,12 +11,14 @@
 import type { InfiniteData, QueryKey } from '@tanstack/react-query';
 
 import { apiGet } from '../../api';
+import { readColumnFilters } from '../../column-filters';
 import { javImageKind } from '../../jav-artwork';
 import type { CatalogGridProps, MediaItem, MediaPage } from './types';
 import { queryClient } from '../query';
-import { catalogView } from './catalog-view';
+import { PORTRAIT } from '../../core/stored-values';
+import { getCatalogListPosition } from './catalog-list-position';
 
-/** 竖屏带一条放几张。 */
+/** 竖屏带一条默认放几张；设置里可改（`shortsLimit`），默认值同 `appearance/settings.ts`。 */
 export const SHORTS_BATCH = 18;
 /** Mix 卡插在每一页的这一位，也就是第 8 张。 */
 export const MIX_SLOT = 7;
@@ -25,6 +27,7 @@ export const MIX_SLOT = 7;
  *  「没有符合的」。 */
 export interface GridPage extends MediaPage {
   offset: number;
+  batch?: number;
   libraryEmpty?: boolean;
 }
 
@@ -36,19 +39,45 @@ export function catalogParams(filters: Readonly<Record<string, string>>, exclude
   return params.toString();
 }
 
+export function catalogListScope(props: Pick<CatalogGridProps, 'mode' | 'filters' | 'listScope' | 'entityKey' | 'wall'>): string {
+  const params = new URLSearchParams(catalogParams(props.filters || {}, false));
+  if (!new URLSearchParams(globalThis.location?.search).has('seed')) params.delete('seed');
+  if (props.mode === 'catalog' && !props.wall && props.filters?.state !== 'trash') {
+    params.delete('sort');
+    params.delete('dir');
+  }
+  return `${props.mode}:${props.listScope || props.entityKey || ''}:${params}`;
+}
+
+/** 资料页表格与侧栏共用当前作品集合的列筛选。 */
+export function entityWorksListKey(kind: string, name: string, filters: Readonly<Record<string, string>>, jav: boolean, seed: string): string {
+  return JSON.stringify([kind, name, filters, jav, filters.sort === 'seed' ? seed : '']);
+}
+
+/** 启用列筛选的卡片统一取主网格，竖屏作品同样按这一批条件取数。 */
+export function catalogCardProps(props: CatalogGridProps, columnFilters: string | undefined): CatalogGridProps {
+  if (!columnFilters || props.wall) return props;
+  return { ...props, filters: { ...props.filters, column_filters: mergeCatalogColumns(props.filters?.column_filters, columnFilters) },
+    initial: null, excludeVertical: false, mix: false, shorts: false };
+}
+
+export function mergeCatalogColumns(address: string | undefined, local: string): string {
+  return address ? JSON.stringify({ ...readColumnFilters(address), ...readColumnFilters(local) }) : local;
+}
+
 export const catalogKey = (params: string, revision: number): QueryKey => ['catalog-grid', 'catalog', params, revision];
 export const entityKey = (key: string, revision: number): QueryKey => ['catalog-grid', 'entity', key, revision];
 
 /** 目录的一页。第一页为空、又不是回收站时，再问一次整个馆藏有没有东西。 */
 export async function fetchCatalogPage(
-  params: string, offset: number, batch: number, trash: boolean, signal: AbortSignal,
+  params: string, offset: number, batch: number, trash: boolean, signal: AbortSignal, includeTotal = true,
 ): Promise<GridPage> {
   const query = new URLSearchParams(params);
   query.set('limit', String(batch));
   query.set('offset', String(offset));
-  if (offset) query.set('count', '0');
+  if (offset || !includeTotal) query.set('count', '0');
   const page = await apiGet<MediaPage>(`/api/items?${query}`, signal);
-  const result: GridPage = { ...page, items: page.items || [], offset };
+  const result: GridPage = { ...page, items: page.items || [], offset, batch };
   if (!offset && !result.items.length && !trash) {
     const library = await apiGet<MediaPage>('/api/items?limit=1&thumb=0', signal);
     result.libraryEmpty = library.total === 0;
@@ -58,9 +87,31 @@ export async function fetchCatalogPage(
 
 /** 下一页从哪儿取。第一页按总数判断，往后的页不带总数，看 `has_more`。 */
 export const nextOffset = (batch: number) => (last: GridPage): number | undefined => {
-  const more = last.offset === 0 ? last.items.length < (last.total || 0) : !!last.has_more;
-  return more ? last.offset + batch : undefined;
+  const more = last.has_more ?? (last.items.length < (last.total || 0));
+  return more ? last.offset + (last.batch ?? batch) : undefined;
 };
+
+/** 首批覆盖当前视口；后续仍按用户设置的每批条数补齐。 */
+export function visibleCatalogBatch(columns: number, room: number, cardHeight: number, gap: number, maximum: number): number {
+  return Math.max(1, Math.min(maximum, Math.max(1, columns) * Math.max(1, Math.ceil((room + gap) / (cardHeight + gap)))));
+}
+
+function firstCatalogBatch(maximum: number): number {
+  const grid = document.querySelector<HTMLElement>('#grid .skeletonpanel[data-fill]>div, #grid [data-media-grid]');
+  const first = grid?.firstElementChild;
+  if (!grid || !first) return Math.min(maximum, 18);
+  const style = getComputedStyle(grid);
+  const height = first.getBoundingClientRect().height;
+  if (!height || style.display !== 'grid') return Math.min(maximum, 18);
+  return visibleCatalogBatch(style.gridTemplateColumns.split(' ').filter(Boolean).length,
+    window.innerHeight - grid.getBoundingClientRect().top, height, parseFloat(style.rowGap) || 0, maximum);
+}
+
+export function catalogSummary(params: string, signal: AbortSignal): Promise<MediaPage> {
+  const query = new URLSearchParams(params);
+  query.set('summary_only', '1');
+  return apiGet<MediaPage>(`/api/items?${query}`, signal);
+}
 
 /** 资料页作品区的下一页：壳给的第一页可能带 `has_more`，也可能只有总数。 */
 export const nextEntityOffset = (last: GridPage, pages: GridPage[]): number | undefined => {
@@ -73,21 +124,42 @@ export function catalogQuery(props: CatalogGridProps) {
   const params = catalogParams(props.filters || {}, !!props.excludeVertical);
   const batch = props.batchSize || 60;
   const trash = props.filters?.state === 'trash';
+  const progressive = !trash && !props.wall;
   return {
     queryKey: catalogKey(params, props.revision || 0),
     queryFn: ({ pageParam, signal }: { pageParam: number; signal: AbortSignal }) =>
-      fetchCatalogPage(params, pageParam, batch, trash, signal),
+      fetchCatalogPage(params, pageParam, progressive && !pageParam ? firstCatalogBatch(batch) : batch, trash, signal, !progressive),
     initialPageParam: 0,
     getNextPageParam: nextOffset(batch),
   };
 }
 
+/** 目录卡片网格的首屏：取到第一页再挂，岛挂上就是最终样子，壳铺的骨架一直留到数据到，不再交接给岛自己的
+ *  另一份骨架。同一个键缓存里还有（回到看过的筛选），或岛会认领上一代分页（恢复导航、沉浸墙）时不取，
+ *  与 `GridBody` 的初值一致。列表视图与资料页各有自己的取数。 */
+export async function prefetchCatalogGrid(props: CatalogGridProps, view: string, signal: AbortSignal): Promise<void> {
+  if (props.mode === 'items' || props.mode === 'entity' || (view === 'list' && !props.wall)) return;
+  const scope = catalogListScope(props);
+  const query = catalogQuery(catalogCardProps(props, getCatalogListPosition(scope).filters.column_filters));
+  if (queryClient.getQueryData(query.queryKey) !== undefined) return;
+  if ((props.restoreNavigation || props.wall) && latestCatalogPages(query.queryKey)) return;
+  await queryClient.fetchInfiniteQuery({
+    queryKey: query.queryKey,
+    queryFn: ({ pageParam }) => query.queryFn({ pageParam: pageParam as number, signal }),
+    initialPageParam: 0,
+    getNextPageParam: query.getNextPageParam,
+  });
+}
+
 export function entityQuery(props: CatalogGridProps) {
+  const columnFilters = props.filters?.column_filters;
+  const key = props.entityKey || '';
+  const revision = props.revision || 0;
   return {
-    queryKey: entityKey(props.entityKey || '', props.revision || 0),
+    queryKey: entityKey(columnFilters ? `${key}:${columnFilters}` : key, revision),
     queryFn: async ({ pageParam, signal }: { pageParam: number; signal: AbortSignal }) => {
       if (!props.fetchPage) return { items: [], total: 0, offset: pageParam } as GridPage;
-      const page = await props.fetchPage(pageParam, signal);
+      const page = await props.fetchPage(pageParam, signal, columnFilters ? { filters: { column_filters: columnFilters } } : undefined);
       return { ...page, items: page.items || [], offset: pageParam } as GridPage;
     },
     initialPageParam: 0,
@@ -95,21 +167,12 @@ export function entityQuery(props: CatalogGridProps) {
   };
 }
 
-/** 首屏取数（目录网格那条路由的 `prefetch`）。只有目录要等：资料页的作品区第一页跟着资料页递进来，
- *  网格挂上时自己落进缓存（`initialData`）。 */
-export async function prefetchCatalogGrid(props: CatalogGridProps, signal: AbortSignal): Promise<void> {
-  if (props.mode !== 'catalog' || props.wall || catalogView() === 'list') return;
-  const query = catalogQuery(props);
-  await queryClient.fetchInfiniteQuery({
-    ...query, queryFn: ({ pageParam }) => query.queryFn({ pageParam: pageParam as number, signal }),
-  });
-}
-
 /** 同一集合的分页保存在 Query 中；刷新代次之间认领整份分页，不复制作品到界面状态。 */
 export function latestCatalogPages(key: QueryKey): InfiniteData<GridPage, number> | undefined {
   const exact = JSON.stringify(key);
   const cached = queryClient.getQueryCache().findAll({ queryKey: key.slice(0, -1) })
-    .filter(query => JSON.stringify(query.queryKey) !== exact && Array.isArray((query.state.data as InfiniteData<GridPage> | undefined)?.pages))
+    .filter(query => JSON.stringify(query.queryKey) !== exact && !query.state.isInvalidated
+      && Array.isArray((query.state.data as InfiniteData<GridPage> | undefined)?.pages))
     .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt)[0];
   return cached?.state.data as InfiniteData<GridPage, number> | undefined;
 }
@@ -153,7 +216,7 @@ export function mixSeed(visible: readonly MediaItem[], javImage: string): MediaI
 /** 网格里的一格：一张作品卡，或一张 Mix。 */
 export type Tile = { kind: 'card'; item: MediaItem } | { kind: 'mix'; seed: MediaItem };
 
-/** 把已取回的各页排成一列格子。每一页各自折叠、各自插 Mix，和逐页接上来时一样。
+/** 把已取回的各页排成一列格子。首枚 Mix 等累计够八张再插入，随后各页独立插入。
  *  `pageStarts[i]` 是第 i 页在这一列里的起点，竖屏带的落点要落在那一页新增的格子之间。 */
 export function arrangeTiles(
   pages: readonly GridPage[], { collapse, mix, javImage }: { collapse: boolean; mix: boolean; javImage: string },
@@ -169,11 +232,13 @@ export function arrangeTiles(
     const fresh = page.items.filter((item) => !ids.has(item.id) && Boolean(ids.add(item.id)));
     const visible = collapseGroups(fresh, seen, collapse);
     const cards: Tile[] = visible.map((item) => ({ kind: 'card', item }));
-    if (mix && visible.length >= 8) {
-      const seed = mixSeed(visible, javImage);
-      if (seed) cards.splice(MIX_SLOT, 0, { kind: 'mix', seed });
-    }
     tiles.push(...cards);
+    if (mix) {
+      const firstMix = !tiles.some((tile) => tile.kind === 'mix');
+      const pool = firstMix ? tiles.flatMap((tile) => tile.kind === 'card' ? [tile.item] : []) : visible;
+      const seed = pool.length >= 8 ? mixSeed(pool, javImage) : undefined;
+      if (seed) tiles.splice(firstMix ? MIX_SLOT : pageStarts.at(-1)! + MIX_SLOT, 0, { kind: 'mix', seed });
+    }
   }
   return { tiles, pageStarts };
 }
@@ -196,11 +261,11 @@ export interface ShortsCut {
   items: MediaItem[];
 }
 
-/** 竖屏带的查询串：跟着主列表的筛选与排序走，换一批时它也一起换。 */
-export function shortsParams(filters: Readonly<Record<string, string>>, offset: number): string {
+/** 竖屏带的查询串：跟着主列表的筛选与排序走，换一批时它也一起换；一条取 `limit` 张。 */
+export function shortsParams(filters: Readonly<Record<string, string>>, offset: number, limit = SHORTS_BATCH): string {
   const params = new URLSearchParams(Object.entries(filters).filter(([, value]) => value));
-  params.set('orient', '竖屏');
-  params.set('limit', String(SHORTS_BATCH));
+  params.set('orient', PORTRAIT);
+  params.set('limit', String(limit));
   params.set('offset', String(offset));
   return params.toString();
 }
@@ -226,6 +291,12 @@ export function replaceCatalogItem(id: number, patch: Partial<MediaItem>): void 
 
 /** 同上，换的是 `match` 认出来的每一张：一个番号的几段、几个版本共用同一张封面。 */
 export function patchCatalogItems(match: (item: MediaItem) => boolean, patch: Partial<MediaItem>): void {
+  queryClient.setQueriesData<{ cuts: ShortsCut[] }>({ queryKey: ['catalog-short-layout'] }, data => {
+    if (!data || !data.cuts.some(cut => cut.items.some(match))) return data;
+    return { ...data, cuts: data.cuts.map(cut => ({ ...cut,
+      items: cut.items.map(item => match(item) ? { ...item, ...patch } : item),
+    })) };
+  });
   queryClient.setQueriesData<MediaPage>({ queryKey: ['catalog-grid', 'table'] }, data => {
     if (!data?.items.some(match)) return data;
     return { ...data, items: data.items.map(item => match(item) ? { ...item, ...patch } : item) };

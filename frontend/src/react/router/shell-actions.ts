@@ -20,10 +20,12 @@ import type { JunkQueueProps } from '../junk-queue/junk-queue';
 import type { SearchProps } from '../search/search';
 
 export interface ShellActions {
-  openSettings?(section: string): Promise<unknown>;
+  openSettings?(section: string, anchor?: string): Promise<unknown>;
   closeSettings?(): void;
   /** 打开作品详情（舞台）。 */
   openItem(id: number): void;
+  resumePlayback?(kind: 'item' | 'follow', id: number, seconds: number): void;
+  catalogFileAction?(operation: 'like' | 'seen' | 'later', ids: number[], button: HTMLElement): Promise<unknown>;
   /** 打开实体资料页。`kind` 是 `creator`／`performer` 等。 */
   openEntity(kind: string, name: string): void;
   /** 回目录并按这个标签筛选。 */
@@ -48,10 +50,8 @@ export interface ShellActions {
   revealSource(id: number): Promise<string>;
   /** 让安装教程重新出现。 */
   reopenTutorial(): Promise<void>;
-  /** 下一次打开配置页时选中的页签，只交给那一次。 */
-  requestConfigurationSection(section: string): void;
   /** 复核页把分类写回地址栏，不重开。 */
-  routeReview(params: { category: string }): void;
+  routeReview(params: { category: string; queue?: string }): void;
   /** 关注管理页把页签、页码与排序写回地址栏，不重开。 */
   routeFollowManage(params: { tab: string; page: number; sort: string; dir: string }): void;
   /** 关注管理页的偏好改了，存储归壳。 */
@@ -64,6 +64,8 @@ export interface ShellActions {
   savePeopleLayout(patch: { layout: PeopleLayout }): void;
   /** 退出顶栏的选择模式：键归壳。 */
   exitSelectMode(): void;
+  enterSelectMode?(): void;
+  clearMediaSelection?(): void;
   /** 本地名册一格的头像（圆框里那段 HTML 与人脸取景），回落链在壳里只有一份。 */
   personAvatar(item: IndexPerson, entityKind: string, big: boolean): PersonAvatar;
   /** 在线创作者一格的头像 HTML：主页头像优先、归档兜底，都取不到落回首字母。 */
@@ -75,6 +77,7 @@ export interface ShellActions {
   openFollowTag(tag: string): void;
   /** 打开一份播放列表的播放队列（舞台），从 `resumeAssetId` 那一个接着播。 */
   openPlaylist(id: number, resumeAssetId: number): void;
+  playSavedFilter(id: string): void;
   /** 此刻能不能悬停翻页：壳的多选、遮挡、减少动效与滚动中都回 false。 */
   canFlip(): boolean;
   /** 页面组换了一页：路由树里的页面元素挂上、开始取数之前报一次。壳收起上一页留下的面（悬停预览、在途读请求、
@@ -117,7 +120,7 @@ export interface ShellActions {
 export interface FollowFeedShell {
   /** 按地址读一遍筛选。关注页还画在 `#stats` 里（资料页压过来时只藏起来）就铺开它，把筛选、取样种子与一个新的
    *  刷新代次推过去，照片墙跟上、回到顶上，回 true；没画着回 false，由元素整页打开。 */
-  refresh(): boolean;
+  refresh(restored?: Pick<FollowFeedProps, 'view' | 'seed' | 'revision'>): boolean;
   /** 进页骨架。 */
   skeleton(): string;
   /** 整页打开交给页面的 props：筛选、取样种子与刷新代次、选择集、照片墙偏好，以及壳里那一份助手与动作。 */
@@ -134,9 +137,9 @@ export interface CatalogShell {
   /** 按刚写好的 `state` 打开这一页：从别处回到首页（`entering`）先作废顶部三层的缓存；回收站清空搜索框并铺开首页
    *  那一侧，其余页把搜索框对齐 `state.q`；再同步侧栏与顶栏、重画顶部三层、取目录。`retitle`：地址刚由元素改写，
    *  标题与教程状态跟着重读。 */
-  open(path: string, options?: { entering?: boolean; retitle?: boolean }): void;
+  open(path: string, options?: { entering?: boolean; retitle?: boolean }): void | Promise<void>;
   /** 筛选与地址已经由壳写好：按它们重取目录。 */
-  load(): void;
+  load(): void | Promise<void>;
   /** 没有背景的作品详情与队列地址（深链、刷新）下面补画目录网格：网格没被占着、又是启动那一条或还铺着目录骨架时，
    *  按当前地址取一次（不是首页口径，不写筛选）。 */
   fill(): void;
@@ -164,22 +167,30 @@ export type SurfaceKind = 'management' | 'index' | 'entity' | 'catalog' | 'follo
 
 /** 管理区那几页每次打开时交给页面的值，由页面元素从地址、偏好与壳的状态算（`pages/managed.tsx`），按页面分。
  *  管理区那几页画进 `#stats`。 */
-export interface ManagedOpenProps extends Record<ConfigurationPath, { section?: string }> {
+export interface WriterAccess {
+  readOnly: boolean;
+  readOnlyMessage: string;
+  writerUrl: string;
+}
+
+export interface ManagedOpenProps extends Record<ConfigurationPath, { section?: string }>,
+  Record<import('../../cleanup-tools').CleanupToolPath, { writeAccess?: WriterAccess }> {
   '/jav': { tab: string; readOnly: boolean };
-  '/stats': { configurable: boolean };
+  '/ai': Record<string, never>;
+  '/stats': { search: string };
   '/taste': { onboarding: boolean };
-  '/review': { category: string; readOnly: boolean; readOnlyMessage: string; writerUrl: string };
+  '/review': { category: string; queue?: string } & WriterAccess;
   '/data-cleanup': Record<string, never>;
   '/duplicates': Record<string, never>;
   '/quality-goals': Record<string, never>;
   '/sources': Record<string, never>;
-  /** `section`：首帧选中的那一组页签名，取走 `requestConfigurationSection` 记下的那一次（地址带 `#peachProxy` 时是「网络与访问」）。 */
+  /** `section`：首帧选中的那一组页签名，取走壳里 `configurationRequestedSection` 记下的那一次（地址带 `#peachProxy` 时是「网络与访问」）。 */
   '/settings/library': { section?: string };
+  '/settings/maintenance/repairs': Record<string, never>;
   '/tasks': Record<string, never>;
   '/subscriptions': {
     tab: string; page: number; sort: string; dir: string; pageSize: number; layout: string;
-    readOnly: boolean; readOnlyMessage: string; writerUrl: string;
-  };
+  } & WriterAccess;
 }
 
 export type ManagedPath = keyof ManagedOpenProps;

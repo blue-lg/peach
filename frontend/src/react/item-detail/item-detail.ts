@@ -9,10 +9,15 @@
 import type { QueryKey } from '@tanstack/react-query';
 import { esc, foldName } from '@peach/legacy/core';
 import { mixLabel, type FaceRef } from '@peach/card-art';
+import type { AfterPlayback } from '@peach/appearance';
 
-import { apiGet } from '../../api';
+import { apiGet, errorMessage } from '../../api';
+import { appSettingsStore } from '../../appearance/settings';
 import type { MediaCardActions, MediaCardHelpers, MediaCardLayout, MediaItem } from '../catalog-grid/types';
 import { queryClient } from '../query';
+import type { PendingWorkItem } from '../components/pending-work';
+import { t } from '../../i18n';
+import { codedText, partsLabel, type TextPart } from '../../core/server-text';
 
 /* ── 接口形状（`src/peach/web_catalog.py` 的 `q_item`） ── */
 
@@ -28,6 +33,8 @@ export interface DetailEntityRef extends FaceRef {
   logo_version?: string;
   /** 厂牌是某家片商旗下的 label 时（ADR-0049），从近到远的上级片商链。 */
   makers?: DetailEntityRef[];
+  /** 用户在编辑资料里新建的档案（ADR-0165），名字旁带一枚小标记。 */
+  user_created?: boolean;
 }
 
 /** 卡片条目里声明过的那些字段。`MediaItem` 带着 `[field: string]: unknown`，直接 `Omit` 会把
@@ -38,12 +45,17 @@ type CardFields = { [K in keyof MediaItem as string extends K ? never : K]: Medi
 export interface DetailItem extends Omit<CardFields, 'tags'> {
   [field: string]: unknown;
   error?: string;
+  /** 刚入库还在补资料：扫描与采集或云下载后处理还没走完。 */
+  pending_work?: PendingWorkItem[];
+  network_playback_only?: boolean;
   title?: string;
   width?: number | null;
   height?: number | null;
   release_date?: string | null;
   region?: string | null;
   region_label?: string | null;
+  /** 产地显示名的 code（`server:labels.regions.<分区码>`）。 */
+  region_label_code?: string | null;
   region_settled?: boolean;
   rating?: number | null;
   liked?: boolean | number;
@@ -53,28 +65,40 @@ export interface DetailItem extends Omit<CardFields, 'tags'> {
   better_version_reason?: string;
   has_studio_logo?: boolean;
   studio_logo_version?: string;
-  poster_box?: { x0: number; y0: number; x1: number; y1: number; px: number[] } | null;
+  poster_box?: { x0: number; y0: number; x1: number; y1: number; px: number[]; method?: string } | null;
   part_label?: string;
+  part_label_code?: string;
+  part_label_params?: Record<string, unknown>;
   tags?: DetailTag[];
   entity_refs?: Partial<Record<'performer' | 'studio' | 'creator' | 'series', DetailEntityRef[]>>;
   sample_images?: { n: number }[];
+  /** 现在这张封面是编辑资料里换上的（ADR-0165）。 */
+  cover_user?: boolean;
 }
 
-/** 队列里的一条：卡片那一份，外加版次与卷标。 */
-export interface QueueItem extends MediaItem { edition_label?: string; part_label?: string; version_id?: number }
+/** 卷标：数字、字母卷标原样给；FC2 的本篇与特典是服务端按 zh-CN 写好的原文，旁边带 code 与参数。 */
+export interface PartLabelFields { part_label?: string; part_label_code?: string; part_label_params?: Record<string, unknown> }
 
-export type QueueKind = 'mix' | 'parts' | 'editions' | 'playlist';
+/** 队列里的一条：卡片那一份，外加版次与卷标。版本名 `edition_label` 是 zh-CN 原文，`edition_label_parts`
+ *  按段给当前语言拼，`edition` 是版次 id。 */
+export interface QueueItem extends MediaItem, PartLabelFields {
+  edition_label?: string; edition_label_parts?: TextPart[]; edition?: string; version_id?: number;
+}
+
+export type QueueKind = 'mix' | 'parts' | 'editions' | 'playlist' | 'filter';
 
 /** 壳递进来的队列引用。`fresh` 为真表示这一下是从外面进这个队列，要重取；同一个队列里
  *  换一条时为假，读缓存。播放列表每次都重取：它的顺序和内容别处也在改。 */
-export interface QueueRef { kind: QueueKind; seedId?: number; playlistId?: number; fresh?: boolean; autoplay?: boolean }
+export interface QueueRef { kind: QueueKind; seedId?: number; playlistId?: number; filterId?: string; fresh?: boolean; autoplay?: boolean }
 
 export interface DetailQueue {
   kind: QueueKind;
   seedId?: number;
   playlistId?: number;
+  filterId?: string;
   title: string;
   items: QueueItem[];
+  hasMore?: boolean;
   /** 播放列表记下的续播位置。 */
   currentAssetId?: number | null;
   versionCount?: number;
@@ -91,14 +115,13 @@ export interface PlaylistPayload {
 /* ── 取数 ── */
 
 export const itemKey = (id: number): QueryKey => ['item', id];
-export const queueKey = (ref: QueueRef): QueryKey => ['item-queue', ref.kind, ref.kind === 'playlist' ? ref.playlistId : ref.seedId];
+export const queueKey = (ref: QueueRef): QueryKey => ['item-queue', ref.kind, ref.filterId ?? ref.playlistId ?? ref.seedId];
 export const relatedKey = (id: number, limit: number): QueryKey => ['item-related', id, limit];
 
 export const ITEM_URL = (id: number) => `/api/item?id=${id}`;
 export const RELATED_URL = (id: number, limit: number) => `/api/related?id=${id}&limit=${limit}`;
 export const PLAYLIST_URL = '/api/playlist';
 export const FEEDBACK_URL = '/api/feedback';
-export const ITEM_TAG_URL = '/api/item-tag';
 export const WATCH_LATER_URL = '/api/watch-later';
 export const QUALITY_GOAL_URL = '/api/quality-goal';
 export const PREFERENCE_URL = '/api/preference';
@@ -130,10 +153,15 @@ export async function fetchQueue(ref: QueueRef, helpers: Pick<ItemDetailHelpers,
     const playlist = await apiGet<PlaylistPayload>(`${PLAYLIST_URL}?id=${ref.playlistId}`, signal);
     return playlistQueue(playlist);
   }
+  if (ref.kind === 'filter') {
+    const result = await apiGet<{ name: string; items: QueueItem[]; has_more: boolean }>(
+      `/api/library-shortcuts/queue?${new URLSearchParams({ id: ref.filterId! })}`, signal);
+    return { kind: 'filter', filterId: ref.filterId, title: result.name, items: result.items, hasMore: result.has_more };
+  }
   const group = await apiGet<GroupPayload>(`/api/${ref.kind}?id=${ref.seedId}`, signal);
-  if (group.error || !group.items?.length) throw new Error(group.error || '这一组已不存在');
+  if (group.error || !group.items?.length) throw new Error(group.error || t('catalog:detailQueue.groupGone'));
   return {
-    kind: ref.kind, seedId: ref.seedId!, title: `${ref.kind === 'parts' ? '分卷' : '版本'} · ${group.title || ''}`,
+    kind: ref.kind, seedId: ref.seedId!, title: `${ref.kind === 'parts' ? t('catalog:detailQueue.parts') : t('catalog:detailQueue.editions')} · ${group.title || ''}`,
     items: group.items,
     versionCount: ref.kind === 'editions' ? group.count : undefined,
   };
@@ -163,8 +191,9 @@ export function chooseItem(queue: DetailQueue, requested: number | null): number
  *  卷号在深链进来和点开队列另一条时都不出现。 */
 export function withPartLabel(item: DetailItem, queue: DetailQueue | null): DetailItem {
   if (queue?.kind !== 'parts' && queue?.kind !== 'editions') return item;
-  const part_label = queue.items.find((part) => part.id === item.id)?.part_label || '';
-  return item.part_label === part_label ? item : { ...item, part_label };
+  const part = queue.items.find((row) => row.id === item.id);
+  const fields = { part_label: part?.part_label || '', part_label_code: part?.part_label_code, part_label_params: part?.part_label_params };
+  return item.part_label === fields.part_label && item.part_label_code === fields.part_label_code ? item : { ...item, ...fields };
 }
 
 /** 播完一卷只接同一版本的下一卷；选另一个版本由用户发起。 */
@@ -175,6 +204,23 @@ export function nextPart(queue: DetailQueue | null, id: number): QueueItem | nul
   const next = queue.items[index + 1];
   if (!current?.part_label || !next?.part_label) return null;
   return queue.kind === 'parts' || (current.version_id != null && current.version_id === next.version_id) ? next : null;
+}
+
+/** 一条播完之后接哪一条，按「播完之后」那一项。分卷不看这一项，总是接同一版本的下一卷；
+ *  播放列表与 Mix 队列按顺序、列表循环或随机接，已消失的条目跳过。返回当前这一条表示从头再播一遍，
+ *  null 表示停下。单片循环由播放器自己循环，到不了这里。 */
+export function queueNext(queue: DetailQueue | null, id: number, mode: AfterPlayback,
+  random: () => number = Math.random): QueueItem | null {
+  const part = nextPart(queue, id);
+  if (part) return part;
+  if (!queue || (queue.kind !== 'playlist' && queue.kind !== 'mix' && queue.kind !== 'filter') || mode === 'stop' || mode === 'repeat-one') return null;
+  const items = queue.items.filter((item) => !isVanished(item));
+  if (mode === 'shuffle') {
+    const others = items.filter((item) => item.id !== id);
+    return others.length ? others[Math.floor(random() * others.length)]! : null;
+  }
+  const next = items[items.findIndex((item) => item.id === id) + 1];
+  return next ?? (mode === 'repeat-all' ? items[0] ?? null : null);
 }
 
 /** 首屏：先定队列（这一下要不要重取由壳说），再定停在哪一条，最后取那一条。要转走的几种情形
@@ -193,13 +239,17 @@ export async function prefetchItemDetail(props: ItemDetailProps, signal: AbortSi
     } catch (error) {
       if (signal.aborted) throw error;
       if (props.id != null) actions.redirect({ kind: 'item', id: props.id });
+      else if (ref.kind === 'filter') actions.redirect({ kind: 'filter-error', message: errorMessage(error) });
       else actions.redirect({ kind: 'gone' });
       return;
     }
   }
   const id = queue ? chooseItem(queue, props.id) : props.id;
   if (id == null) {
-    actions.redirect(queue?.kind === 'playlist' ? { kind: 'playlists' } : { kind: 'gone' });
+    if (queue?.kind === 'filter') {
+      if (props.id != null) actions.redirect({ kind: 'item', id: props.id });
+      else actions.redirect({ kind: 'filter-error', message: t('catalog:detailQueue.filterEmpty') });
+    } else actions.redirect(queue?.kind === 'playlist' ? { kind: 'playlists' } : { kind: 'gone' });
     return;
   }
   let item: DetailItem;
@@ -220,7 +270,7 @@ export async function prefetchItemDetail(props: ItemDetailProps, signal: AbortSi
 /* ── 壳递进来的那几样 ── */
 
 /** 标签选择器的一个候选：馆藏里带这枚标签的作品数。 */
-export interface TagCount { k: string; n?: number }
+export interface TagCount { k: string; n?: number; cat?: string }
 
 /** 详情里仍由遗留层拼的几段 HTML 与读数。都是全站语义契约的唯一实现，这里不另写一份。
  *  身份格与队列行的图、头像和署名直接取 `@peach/card-art`。 */
@@ -247,11 +297,6 @@ export interface ItemDetailHelpers {
   mixRelated(seedId: number): Promise<QueueItem[]>;
   /** 横排接上拖动滚动（遗留层 `wireDrag`）。 */
   wireDrag(el: HTMLElement): void;
-  /** 播放列表那一列拖着排序（遗留层 `wireDragReorder`）：拖动中的行由它挂 `dragging`、
-   *  `drop-before`／`drop-after`，落下时回调新位置。 */
-  wireDragReorder(root: HTMLElement, options: {
-    selector: string; attribute: string; onMove(from: string, target: string, after: boolean): Promise<void> | void;
-  }): void;
 }
 
 /** 壳要转走的几种情形。 */
@@ -259,6 +304,7 @@ export type ItemDetailRedirect =
   | { kind: 'follow'; id: number }
   | { kind: 'item'; id: number }
   | { kind: 'playlists' }
+  | { kind: 'filter-error'; message: string }
   | { kind: 'gone' };
 
 export interface ItemDetailActions {
@@ -278,7 +324,7 @@ export interface ItemDetailActions {
   /** 盘回来了：按正常路径重开这一条，不在半路挂播放器。 */
   reopen(): void;
   /** 重新检测一个来源挂没挂上。 */
-  checkSource(location: string): Promise<boolean>;
+  checkSource(location: string): Promise<boolean | null>;
   /** 在线作品反查不到关注条目时的出口：打开关注页「已保存」那一档。 */
   openSavedFollow(): void;
   openEntity(kind: string, name: string): void;
@@ -291,7 +337,6 @@ export interface ItemDetailActions {
   /** 保存 Mix 那一屏：壳弹表单，确认时调 `save(name)`；存好了壳转去那份播放列表并给撤销。 */
   saveMix(options: { title: string; count: number; save(name: string): Promise<PlaylistPayload> }): void;
   /** 编辑播放列表：去播放列表页。 */
-  editPlaylist(): void;
   /** 播放列表被移空了：回播放列表页。 */
   openPlaylists(): void;
   /** 定位源文件；回的是失败原因，成功是空串（成功的回执归全站 Toast）。 */
@@ -367,18 +412,7 @@ export function identityGroups(item: DetailItem): IdentityGroups {
    评分落在 `asset.rating`，量纲是 0–100：这一列是 Stash 的 rating100 直接导进来的，taste_history
    也按 rating/20 折算成 0–5 分。所以第 n 颗星送出的是 n*20，不是 n。再点当前那一颗表示撤销，
    送 0，后端写回 NULL——「没评过」和「评了一星」在排序上必须是两件事。 */
-export const RATING_STEP = 20;
-export const clampRating = (value: number | null | undefined) => Math.min(Math.max(value || 0, 0), 100);
-export const ratingStars = (value: number | null | undefined) => Math.round(clampRating(value) / RATING_STEP);
-export const ratingText = (value: number | null | undefined) => {
-  const stars = ratingStars(value);
-  return stars ? `${stars} 星` : '未评分';
-};
-/** 点第 `star` 颗之后要送的值：点的就是当前那一颗是撤销。 */
-export const nextRating = (before: number | null | undefined, star: number) => {
-  const picked = star * RATING_STEP;
-  return picked === (before || 0) ? 0 : picked;
-};
+export { RATING_STEP, clampRating, ratingStars, ratingText, nextRating } from '../components/rating-values';
 
 /* ── 标签 ── */
 
@@ -394,28 +428,15 @@ export function detailTags(item: DetailItem, helpers: Pick<ItemDetailHelpers, 't
   return [...byDisplay.values()].slice(0, 40);
 }
 
-export const hasTag = (item: DetailItem, tag: string) => (item.tags || []).some((own) => foldName(own.k) === foldName(tag));
-export const withoutTag = (item: DetailItem, tag: string): DetailItem =>
-  ({ ...item, tags: (item.tags || []).filter((own) => foldName(own.k) !== foldName(tag)) });
-export const withTag = (item: DetailItem, tag: DetailTag): DetailItem =>
-  (hasTag(item, tag.k) ? item : { ...item, tags: [...(item.tags || []), tag] });
-
-const RECENT_TAGS = 'peach.recentTags';
 export function recentTags(): string[] {
-  try {
-    const value = JSON.parse(localStorage.getItem(RECENT_TAGS) || '[]');
-    return Array.isArray(value) ? value.map(String) : [];
-  } catch {
-    return [];
-  }
+  return appSettingsStore().value.recentTags;
 }
 export function rememberTag(tag: string): void {
-  try {
-    const rest = recentTags().filter((name) => foldName(name) !== foldName(tag));
-    localStorage.setItem(RECENT_TAGS, JSON.stringify([tag, ...rest].slice(0, 12)));
-  } catch {
-    // 存储满了或被禁用：最近使用只是便利，不影响添加本身。
-  }
+  if (!tag.trim() || tag.length > 512) return;
+  const store = appSettingsStore();
+  const rest = store.value.recentTags.filter(name => foldName(name) !== foldName(tag));
+  store.value.recentTags = [tag, ...rest].slice(0, 12);
+  store.save();
 }
 
 export interface PickerSections { recent: TagCount[]; results: TagCount[]; create: string }
@@ -434,36 +455,49 @@ export function pickerSections(query: string, candidates: readonly TagCount[], r
 
 /* ── 队列 ── */
 
-/** 版次徽章的配色跟卡片标题上的那套走。多一个 `有码`：卡片上正片不加角标是对的（没角标就是
- *  正片），但队列里两条并排时「什么都不写」等于让人自己猜哪条是哪条。 */
-export const EDITION_TONE: Record<string, string> = { 中字: 'subtitle', 无码: 'uncensored', 无码破解: 'cracked', 有码: 'censored' };
+/** 版本名按当前语言拼：版次随语言，规格是文件名里的原样。 */
+export const editionLabel = (row: QueueItem) => (row.edition_label ? partsLabel(row.edition_label_parts, row.edition_label) : '');
 
-const QUEUE_LABEL: Record<QueueKind, string> = { mix: 'Mix', parts: '分卷', editions: '版本', playlist: '播放列表' };
+/** 版本名拆成几枚：后端按「 · 」把版次、规格（分辨率与处理标记）、单文件或分卷连成一句，这里在
+ *  分隔段处断开，每段一枚。版次那枚按版次配色，规格与形态用中性灰；没有分段时整句一枚。 */
+export function editionChips(row: QueueItem): { text: string; edition: boolean }[] {
+  if (!row.edition_label) return [];
+  const parts = Array.isArray(row.edition_label_parts) ? row.edition_label_parts : [];
+  if (!parts.length) return [{ text: row.edition_label, edition: true }];
+  const groups: TextPart[][] = [[]];
+  for (const part of parts) {
+    if ('text' in part && part.text.trim() === '·') groups.push([]);
+    else groups[groups.length - 1]!.push(part);
+  }
+  return groups.filter((group) => group.length).map((group) => ({
+    text: partsLabel(group, ''),
+    edition: group.some((part) => 'code' in part && part.code.startsWith('labels.catalogEdition.')),
+  })).filter((chip) => chip.text);
+}
+
+const QUEUE_LABEL: Record<QueueKind, string> = { mix: 'Mix', parts: t('catalog:detailQueue.parts'), editions: t('catalog:detailQueue.editions'), playlist: t('catalog:detailQueue.playlist'), filter: t('catalog:detailQueue.filter') };
 
 /** 队列头那两行：类别与摘要。版次队列的标题是「版本 · 番号」，而番号就印在正上方的详情标题里，
  *  标题栏又已经写着「版本」——三处说同一件事，这里只留数量。别的队列标题带真信息（播放列表名、
  *  Mix 种子），不能一起砍。 */
 export function queueCopy(queue: DetailQueue): { title: string; summary: string } {
-  const count = (queue.kind === 'editions' ? queue.versionCount ?? queue.items.length : queue.items.length).toLocaleString();
-  const countLabel = queue.kind === 'parts' ? `${count} 卷` : queue.kind === 'editions' ? `${count} 个版本` : `${count} 个视频`;
+  const count = queue.kind === 'editions' ? queue.versionCount ?? queue.items.length : queue.items.length;
+  const countLabel = queue.kind === 'parts' ? t('catalog:detailQueue.partCount', { count }) : queue.kind === 'editions' ? t('catalog:detailQueue.editionCount', { count })
+    : queue.hasMore ? t('catalog:detailQueue.firstFilterMatches', { count }) : t('catalog:countLabel.videos', { count });
   return { title: QUEUE_LABEL[queue.kind], summary: queue.kind === 'editions' ? countLabel : `${queue.title} · ${countLabel}` };
 }
 
 /** 同一部片的几卷共用文件名，标题、女优、厂牌逐字相同：详情标题不写卷号的话，在队列里换一卷，
  *  右侧整栏看上去纹丝不动。卷号说的是「第几份文件」而不是版次，用中性灰。数字卷写「第 2 卷」，
  *  字母卷照番号分卷后缀的写法大写成「A 卷」。 */
-export const partLabel = (label = '') => /^\d+$/.test(label) ? `第 ${label} 卷`
-  : /^[a-h]$/i.test(label) ? `${label.toUpperCase()} 卷` : label;
-export const partLabelHtml = (item: DetailItem, queue: DetailQueue | null) =>
-  ((queue?.kind === 'parts' || queue?.kind === 'editions') && item.part_label ? `<small class="javedition partlabel">${esc(partLabel(item.part_label))}</small>` : '');
-
-/** 拖动之后的新顺序：`from` 挪到 `target` 的前面或后面。 */
-export function movedOrder(ids: readonly number[], from: number, target: number, after: boolean): number[] {
-  const rest = ids.filter((id) => id !== from);
-  const at = rest.indexOf(target);
-  rest.splice(at + (after ? 1 : 0), 0, from);
-  return rest;
+export function partLabel(row: PartLabelFields): string {
+  const label = row.part_label || '';
+  if (row.part_label_code) return codedText(row, 'part_label');
+  return /^\d+$/.test(label) ? t('catalog:detailQueue.partNumber', { part: label })
+    : /^[a-h]$/i.test(label) ? t('catalog:detailQueue.partLetter', { part: label.toUpperCase() }) : label;
 }
+export const partLabelHtml = (item: DetailItem, queue: DetailQueue | null) =>
+  ((queue?.kind === 'parts' || queue?.kind === 'editions') && item.part_label ? `<small class="javedition partlabel">${esc(partLabel(item))}</small>` : '');
 
 export const sameOrder = (a: readonly number[], b: readonly number[]) =>
   a.length === b.length && a.every((id, index) => id === b[index]);
@@ -493,8 +527,8 @@ export function realWatched(item: DetailItem): number | null {
 
 /** 反馈键的回执。 */
 export function feedbackReceipt(kind: string, result: { feedback?: string | null; disposal?: string | null }): string {
-  if (kind === 'dislike') return result.feedback === 'dislike' ? '已标记不合口味' : '已取消不合口味';
-  if (kind === 'seen') return result.feedback === 'seen' ? '已标记看过' : '已取消看过';
-  if (kind === 'dispose') return result.disposal === 'trash' ? '已移入回收站' : '已移出回收站';
-  return '已记录一次高潮';
+  if (kind === 'dislike') return result.feedback === 'dislike' ? t('catalog:detailFeedback.disliked') : t('catalog:detailFeedback.dislikeRemoved');
+  if (kind === 'seen') return result.feedback === 'seen' ? t('catalog:detailFeedback.seenMarked') : t('catalog:detailFeedback.seenRemoved');
+  if (kind === 'dispose') return result.disposal === 'trash' ? t('catalog:detailFeedback.movedToTrash') : t('catalog:detailFeedback.restoredFromTrash');
+  return t('catalog:detailFeedback.orgasmRecorded');
 }

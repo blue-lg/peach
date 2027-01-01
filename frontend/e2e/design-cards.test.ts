@@ -1,13 +1,53 @@
 /* 设计决定：作品卡、管理页与复核。读 `getComputedStyle` 断言用户定过的外观；共用的桩与浏览器生命周期在 `design-fixture.ts`。 */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import type { Browser, Locator } from 'playwright-core';
+import type { Browser, Locator, Page } from 'playwright-core';
+import type { MediaItem } from '../src/react/catalog-grid/types.ts';
 import { expectBody, settle, visit } from './harness.ts';
 import {
-  DESKTOP, MOBILE, tokenColor, openReview, lightness, WIDE, JUNK_COUNT, openJunk, junkItem, openJunkWith,
-  openCatalog, openCatalogFixture, openFollowManage, stubFollowManage, holdApi, controlFaces, disabledTokens,
-  waitingActionFaces, assertDisabledFace, installDesignBrowser, PIXEL,
+  DESKTOP, MOBILE, tokenColor, openReview, REVIEW_ROW, lightness, WIDE, JUNK_COUNT, openJunk, junkItem, openJunkWith,
+  openCatalog, openCatalogBars, openCatalogFixture, catalogVideo, openFollowManage, stubFollowManage, holdApi, controlFaces, disabledTokens,
+  waitingActionFaces, assertDisabledFace, installDesignBrowser,
 } from './design-fixture.ts';
+
+function catalogVideos(count: number, firstId = 91_100): MediaItem[] {
+  return Array.from({ length: count }, (_, index) => catalogVideo(firstId + index));
+}
+
+function catalogParts() {
+  const [first, second, ...rest] = catalogVideos(14);
+  const part_group = { key: 'DEMO-PART', title: 'DEMO-PART', count: 2, seed_id: first!.id,
+    item_ids: [first!.id, second!.id], total_duration: 1200, total_size: 1 };
+  return [{ ...first!, part_group }, { ...second!, part_group }, ...rest];
+}
+
+/** 每个视口从未阅读的进度开始；账本跨设备持久化由 API 回归验证。 */
+async function freshTutorial(page: Page) {
+  const state = { version: 1, campaign: 'browser-tutorial', invited: false, completed: false,
+    chapters: {} as Record<string, { next: number; read: string[]; skipped: string[] }> };
+  await page.route('**/api/tutorial-progress', async route => {
+    if (route.request().method() === 'POST') {
+      const action = route.request().postDataJSON();
+      if (action.action === 'dismiss') state.invited = true;
+      else if (action.action === 'complete' || action.action === 'reopen') {
+        state.invited = true;
+        state.completed = action.action === 'complete';
+      } else {
+        const row = state.chapters[action.chapter] ??= { next: 0, read: [], skipped: [] };
+        row.next = action.next;
+        if (action.action === 'step') {
+          row.read = row.read.filter(step => step !== action.step);
+          row.skipped = row.skipped.filter(step => step !== action.step);
+          row[action.skipped ? 'skipped' : 'read'].push(action.step);
+        }
+      }
+    }
+    await route.fulfill({ json: state });
+  });
+}
+
+// 监视器只保留框架异步收尾异常的调用栈，错误仍由 Node 判为失败。
+process.on('uncaughtExceptionMonitor', error => console.error(error.stack));
 
 describe('设计决定：作品卡、管理页与复核', () => {
   let browser: Browser;
@@ -59,28 +99,64 @@ describe('设计决定：作品卡、管理页与复核', () => {
         /0px 0px 0px 8px/, '悬停底色没有在卡片四周向外多铺 8px');
       assert.equal(await card.locator('[data-media-later]').evaluate(
         (element) => getComputedStyle(element).opacity), '1', '移除描边后没有保留悬停反馈');
+      const who = card.locator('[data-media-who]');
+      await who.hover();
+      const credit = await card.evaluate(element => ({
+        shadow: getComputedStyle(element).boxShadow,
+        fill: getComputedStyle(element.querySelector('[data-media-who]')!, '::before').backgroundColor,
+        previewing: element.hasAttribute('data-previewing'),
+      }));
+      assert.doesNotMatch(credit.shadow, /0px 0px 0px 8px/);
+      assert.notEqual(credit.fill, 'rgba(0, 0, 0, 0)');
+      assert.equal(credit.previewing, false);
     } finally {
       await opened.close();
     }
   });
 
-  it('馆藏卡片的字取页面正文那一档，角标、悬停控件、进度条、竖屏带、Mix 与回收站卡面按定下的样子画', { timeout: 90_000 }, async () => {
-    /* 演示库凑不出回收站里的非视频资源：回收站那一页把第二条换成一个压缩包。
-       目录那一页给前三条挂半程观看进度，量进度条的颜色。 */
-    const opened = await openCatalogFixture(browser, (payload, url) => {
-      if (url.searchParams.get('state') !== 'trash') {
-        for (const item of payload.items.slice(0, 3)) Object.assign(item, { duration: 600, play_seconds: 300 });
-        return;
+  it('长悬浮主控在窄卡同步缩小，两颗角落按钮保持同档且不覆盖主控', { timeout: 60_000 }, async () => {
+    const opened = await openCatalog(browser);
+    try {
+      const card = opened.page.locator('#grid [data-media-card]:has([data-media-seek])').first();
+      for (const [width, main, corner] of [[470, 58, 36], [200, 36, 30]]) {
+        await card.evaluate((node, size) => {
+          const element = node as HTMLElement;
+          element.style.width = `${size}px`;
+          element.style.minWidth = `${size}px`;
+          element.style.maxWidth = `${size}px`;
+          element.dataset.longhover = '';
+        }, width!);
+        await opened.page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        const geometry = await card.evaluate(node => {
+          const primary = [...node.querySelectorAll('[data-media-seek] button')];
+          const corners = [...node.querySelectorAll('[data-media-preview], [data-media-later] button')];
+          const sizes = (nodes: Element[]) => nodes.map(button => {
+            const style = getComputedStyle(button);
+            return [parseFloat(style.width), parseFloat(style.height)];
+          });
+          const overlaps = corners.some(corner => primary.some(button => {
+            const a = corner.getBoundingClientRect(), b = button.getBoundingClientRect();
+            return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+          }));
+          return { primary: sizes(primary), corners: sizes(corners), overlaps };
+        });
+        assert.deepEqual(geometry.primary, Array.from({ length: 3 }, () => [main, main]));
+        assert.deepEqual(geometry.corners, [[corner, corner], [corner, corner]]);
+        assert.equal(geometry.overlaps, false, JSON.stringify({ width, geometry }));
       }
-      const item = payload.items[1];
-      if (!item) throw new Error('演示目录不够两条');
-      Object.assign(item, { medium: 'archive', name: '演示资料.zip', disposal: 'trash' });
-      Object.assign(payload.items[0], { disposal: 'trash', is_jav: false, has_cover: false, has_thumb: true });
+    } finally { await opened.close() }
+  });
+
+  it('馆藏卡片的字取页面正文那一档，角标、悬停控件、进度条、竖屏带、Mix 与回收站卡面按定下的样子画', { timeout: 90_000 }, async () => {
+    const opened = await openCatalogFixture(browser, {
+      items: catalogVideos(14).map((item, index) => index < 3 ? { ...item, play_seconds: 300 } : item),
+      portrait: catalogVideos(3, 91_200).map(item => ({ ...item, width: 900, height: 1600 })),
+      trash: [
+        { ...catalogVideos(1, 91_300)[0]!, disposal: 'trash', disposal_reason: 'manual' },
+        { id: 91_301, medium: 'archive', name: '演示资料.zip', disposal: 'trash', disposal_reason: 'manual' },
+      ],
     });
     const { page } = opened;
-    await page.route('**/poster**', (route) => route.fulfill({
-      status: 200, contentType: 'image/png', body: Buffer.from(PIXEL, 'base64'),
-    }));
     /* 岛根是 `line-height:1.5`，卡里没写行高的格子会继承它；旧卡读的是页面正文 14px/20px。
        取值用同一个岛根下的空元素量 token，不在断言里抄像素。 */
     const readStyles = (selectors: Record<string, string>) => page.evaluate((wanted) => {
@@ -103,16 +179,20 @@ describe('设计决定：作品卡、管理页与复核', () => {
         return value;
       };
       return {
-        body: probe('font: var(--board-body)'), caption: probe('font: var(--board-caption)'),
-        md: probe('font-size: var(--fs-md)'), muted: probe('color: var(--muted)'), text: probe(''),
-        ground: probe('background: var(--ground)'), tungsten: probe('background: var(--tungsten)'),
-        overlay: probe('background: var(--overlay-5); border: 1px solid var(--border-10)'),
+        body: probe('font: 400 var(--text-body-regular)/var(--text-body-regular--line-height) var(--font-sans)'),
+        caption: probe('font: 400 var(--text-caption-1-regular)/var(--text-caption-1-regular--line-height) var(--font-sans)'),
+        md: probe('font-size: var(--text-body-regular)'), muted: probe('color: var(--color-text-secondary)'), text: probe(''),
+        ground: probe('background: var(--color-background-secondary-default)'), tungsten: probe('background: var(--color-border-focus-ring)'),
+        overlay: probe('background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);'
+          + ' border: 1px solid color-mix(in srgb, var(--color-text-primary) 10%, transparent)'),
         ...Object.fromEntries(Object.entries(wanted).map(([key, selector]) => [key, pick(root.querySelector(selector))])),
       };
     }, selectors);
     try {
       await page.locator('#grid [data-shorts-strip]').first().waitFor({ timeout: 10_000 });
       await page.locator('#grid [data-media-grid] > [data-media-card] [data-media-progress]').first().waitFor({ timeout: 10_000 });
+      // Mix 由页面按累计作品数插入。
+      await page.locator('#grid [data-mix-glyph]').first().waitFor({ state: 'attached' });
       const catalog = await readStyles({
         card: '[data-media-grid] > [data-media-card]',
         badge: '[data-media-grid] > [data-media-card] [data-media-badge]',
@@ -159,17 +239,29 @@ describe('设计决定：作品卡、管理页与复核', () => {
         const card = node.getBoundingClientRect(), row = node.closest('[data-shorts-row]')!.getBoundingClientRect();
         const style = getComputedStyle(node);
         return { background: style.backgroundColor, shadow: style.boxShadow, top: card.top - row.top,
-          bottom: row.bottom - card.bottom };
+          bottom: row.bottom - card.bottom, strip: getComputedStyle(node.closest('[data-shorts-strip]')!).backgroundColor };
       });
       assert.notEqual(feedback.background, 'rgba(0, 0, 0, 0)');
       assert.notEqual(feedback.shadow, 'none');
+      /* 浅色下全站悬停面与带子底色同为 #F7F7F7，铺出去等于没铺。 */
+      assert.notEqual(feedback.background, feedback.strip, '竖屏带里卡片的悬停面和带子底色同色');
       assert.ok(feedback.top >= 8 && feedback.bottom >= 8, JSON.stringify(feedback));
+      /* 长悬停上移再放大，连同外铺的悬停面都要落在横滚行的裁切框里。 */
+      const lifted = await shortCard.evaluate(async node => {
+        node.setAttribute('data-longhover', '');
+        await Promise.all(node.getAnimations().map(animation => { animation.finish(); return animation.finished }));
+        const card = node.getBoundingClientRect(), row = node.closest('[data-shorts-row]')!.getBoundingClientRect();
+        const spread = parseFloat(getComputedStyle(node).boxShadow.split(' ').at(-1)!) * 1.065;
+        node.removeAttribute('data-longhover');
+        return { top: card.top - spread - row.top, bottom: row.bottom - card.bottom - spread };
+      });
+      assert.ok(lifted.top >= 0 && lifted.bottom >= 0, `放大的竖屏卡被横滚行裁掉：${JSON.stringify(lifted)}`);
       await page.mouse.move(0, 0);
       assert.equal(catalog.progress?.background, catalog.tungsten.background, '观看进度条不是钨丝蓝');
       assert.deepEqual([catalog.mixGlyph?.background, catalog.mixGlyph?.borderWidth, catalog.mixGlyph?.borderColor],
         [catalog.overlay.background, '1px', catalog.overlay.borderColor], 'Mix 署名位那枚字形不是半透明底加细边');
-      /* 居中的快退快进和右下角「稍后看」是同一种控件，只是尺寸不同：58px 配 34px 图标，36px 配 21px。 */
-      assert.deepEqual([catalog.seekGlyph?.width, catalog.laterButton?.width, catalog.laterGlyph?.width], ['34px', '36px', '21px'],
+      /* 主控保持 58px 配 34px 图标；角落动作取同一档 36px 配 18px 图标。 */
+      assert.deepEqual([catalog.seekGlyph?.width, catalog.laterButton?.width, catalog.laterGlyph?.width], ['34px', '36px', '18px'],
         '悬停控件的尺寸和图标比例变了');
       const denseShort = await page.evaluate(() => {
         document.body.dataset.density = 'dense';
@@ -186,7 +278,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
       assert.deepEqual([mix.fontSize, mix.lineHeight], ['14px', '20px'], '网格里的 Mix 卡没取页面正文那一档');
       assert.equal(mixTitle.letterSpacing, 'normal', '网格里的 Mix 标题带着字距');
       assert.ok(Math.abs(parseFloat(mixTitle.lineHeight) - parseFloat(md.fontSize) * 1.45) < .5,
-        `网格里的 Mix 标题行高 ${mixTitle.lineHeight}，不是 --fs-md 的 1.45 倍`);
+        `网格里的 Mix 标题行高 ${mixTitle.lineHeight}，不是正文字号的 1.45 倍`);
 
       await page.goto(new URL('/trash', page.url()).href, { waitUntil: 'load' });
       await page.locator('#grid [data-media-card][data-variant="resource"]').first().waitFor({ timeout: 15_000 });
@@ -196,17 +288,21 @@ describe('设计决定：作品卡、管理页与复核', () => {
         glyph: '[data-variant="resource"] [data-media-glyph]',
         kind: '[data-variant="resource"] [data-media-kind-glyph]',
       });
-      /* 回收站卡的标题统一两行，头像对齐标题顶部，归入原因与边框保留间距。 */
+      /* 回收站卡是 JAV 探索卡那一副：卡面不描边，头像与封面左缘齐平；标题统一两行、头像对齐标题顶部，
+         归入原因在标签行，下面隔开一段才是卡底那颗「还原」，键行贴着卡的下缘。 */
       const inset = await page.locator('#grid [data-media-card][data-variant="resource"]').first().evaluate((card) => {
         const box = (selector: string) => card.querySelector(selector)!.getBoundingClientRect();
         const frame = card.getBoundingClientRect();
-        const [pic, avatar, title, reason] = ['[data-media-pic]', '[data-media-avatar]', '[data-media-title]', '[data-media-disposal-reason]'].map(box);
-        return { left: avatar.left - frame.left, top: title.top - pic.bottom, bottom: frame.bottom - reason.bottom,
+        const [pic, avatar, title, reason, actions] = ['[data-media-pic]', '[data-media-avatar]', '[data-media-title]',
+          '[data-media-disposal-reason]', '[data-jav-actions]'].map(box);
+        return { left: avatar.left - frame.left, top: title.top - pic.bottom, gap: actions.top - reason.bottom,
+          bottom: Math.abs(frame.bottom - actions.bottom), edge: getComputedStyle(card).borderTopWidth,
           title: title.height, lineHeight: parseFloat(getComputedStyle(card.querySelector('[data-media-title]')!).lineHeight),
           skew: Math.abs(avatar.top - title.top) };
       });
-      assert.ok(inset.left >= 10 && inset.top >= 8 && inset.bottom >= 10,
-        `回收站卡的元信息区贴着边框或封面：左 ${inset.left}、上 ${inset.top}、下 ${inset.bottom}`);
+      assert.deepEqual([inset.edge, inset.left], ['0px', 0], `回收站卡描了边或头像没和封面左缘齐平：${JSON.stringify(inset)}`);
+      assert.ok(inset.top >= 8 && inset.gap >= 8 && inset.bottom < 1,
+        `回收站卡的标题贴着封面、归入原因贴着键行，或键行没落在卡底：${JSON.stringify(inset)}`);
       assert.ok(Math.abs(inset.title - inset.lineHeight * 2) < 1, `回收站标题未预留两行：${JSON.stringify(inset)}`);
       assert.ok(inset.skew <= 3, `头像没有位于标题区顶部，偏 ${inset.skew}px`);
       assert.deepEqual([trash.glyph?.display, trash.glyph?.place, trash.glyph?.color], ['grid', 'center center', trash.muted.color],
@@ -224,14 +320,14 @@ describe('设计决定：作品卡、管理页与复核', () => {
           return filter;
         });
       assert.match(scan, /grayscale\(0\.9\)/, '待删卡的悬停扫视层没有跟着灰化');
-      /* 待删卡的封面、补底和元信息一起压暗。 */
+      /* 待删卡的封面与补底压暗；元信息区同探索卡照常画，不跟着压暗。 */
       const pending = await page.locator('#grid [data-media-card][data-pending-delete]:not([data-variant="resource"])')
         .first().evaluate((card) => ({
           meta: getComputedStyle(card.querySelector('[data-media-meta]')!).opacity,
           backdrop: getComputedStyle(card.querySelector('[data-media-pic]')!, '::before').filter,
           image: getComputedStyle(card.querySelector('[data-media-pic] img')!).filter,
         }));
-      assert.equal(pending.meta, '0.58', '待删卡的元信息区没有压暗');
+      assert.equal(pending.meta, '1', '待删卡的元信息区被压暗了，读不清标题与归入原因');
       assert.match(pending.backdrop, /blur\(26px\) grayscale\(0\.9\) brightness\(0\.27\)/, '待删卡的模糊补底跟随封面灰化');
       assert.match(pending.image, /grayscale\(0\.9\) brightness\(0\.54\)/, '待删卡封面没有跟着灰化');
     } finally {
@@ -239,13 +335,10 @@ describe('设计决定：作品卡、管理页与复核', () => {
     }
   });
 
-  it('回收站的骨架和落地同一副几何，计数栏在两种主题下都和页面底色分得开', { timeout: 90_000 }, async () => {
-    /* 回收站多是图片与压缩包，骨架照资源卡排：夹具把回收站那一页全换成图片。 */
-    const opened = await openCatalogFixture(browser, (payload, url) => {
-      if (url.searchParams.get('state') !== 'trash') return;
-      for (const [at, item] of payload.items.entries()) {
-        Object.assign(item, { medium: 'image', name: `演示图片-${at}.jpg`, disposal: 'trash' });
-      }
+  it('回收站的骨架和落地同一副几何，筛选浮层在两种主题下都和页面底色分得开', { timeout: 90_000 }, async () => {
+    const opened = await openCatalogFixture(browser, {
+      items: catalogVideos(2),
+      trash: [{ id: 91_300, medium: 'image', name: '演示图片.jpg', disposal: 'trash' }],
     });
     const { page } = opened;
     const measure = () => page.evaluate(() => {
@@ -254,66 +347,69 @@ describe('设计决定：作品卡、管理页与复核', () => {
         const rect = element.getBoundingClientRect();
         return [Math.round(rect.top), Math.round(rect.height)];
       };
-      const lede = document.querySelector<HTMLElement>('[data-manage-lede]');
-      const card = document.querySelector('#grid .catalog-skeleton .skeletoncard')
-        || document.querySelector('#grid [data-media-card][data-variant="resource"]');
-      /* 读数与「清空回收站」各自的竖直中线：两者说的是同一批文件，同在说明行一行里。 */
+      const frame = document.querySelector<HTMLElement>('#trashFilter [data-catalog-frame]');
+      /* 落地后骨架那一层藏着留在网格里，量的是看得见的那一张。 */
+      const card = [...document.querySelectorAll(
+        '#grid [data-jav-skeleton-card], #grid [data-media-card][data-variant="resource"]',
+      )].find(node => !node.closest('[data-content-skeleton][aria-hidden="true"], [data-content-current][aria-hidden="true"]')
+        && getComputedStyle(node).visibility === 'visible') ?? null;
+      /* 读数与「清空回收站」各自的竖直中线：两者说的是同一批文件，同在浮层下排一行里。 */
       const middle = (element: Element | null | undefined) => {
         if (!element) return null;
         const rect = element.getBoundingClientRect();
         return Math.round(rect.top + rect.height / 2);
       };
-      return { lede: box(lede), card: box(card),
-        cells: [...lede?.querySelectorAll<HTMLElement>('[data-trash-lede-skeleton]') ?? []].map((cell) => cell.dataset.trashLedeSkeleton),
-        text: lede?.querySelector('[data-lede-text]')?.textContent ?? null,
-        row: [middle(lede?.querySelector('[data-lede-text]')), middle(lede?.querySelector('[data-empty-trash]'))] };
+      const readout = frame?.querySelector('[data-catalog-readout]');
+      return { frame: box(frame), card: box(card),
+        placeholder: readout?.querySelectorAll('[data-skeleton="count"]').length ?? 0,
+        text: readout?.textContent ?? null,
+        row: [middle(readout), middle(frame?.querySelector('[data-empty-trash]'))] };
     });
     try {
       const release = await holdApi(page);
       await page.goto(new URL('/trash', page.url()).href, { waitUntil: 'load' });
-      await page.locator('#grid .catalog-skeleton .skeletoncard').first().waitFor({ timeout: 15_000 });
+      await page.locator('#grid [data-jav-skeleton-card]').first().waitFor({ timeout: 15_000 });
       const waiting = await measure();
       release();
       await page.locator('#grid [data-media-card][data-variant="resource"]').first().waitFor({ timeout: 15_000 });
       await settle(page);
       const landed = await measure();
-      assert.ok(waiting.lede, '回收站骨架期间没有计数栏，读数到了才冒出来把网格往下推');
-      assert.deepEqual([waiting.cells, waiting.text], [['text', 'action'], null], `骨架期间说明行不是两格占位：${JSON.stringify(waiting)}`);
-      assert.match(landed.text ?? '', /个符合 · 显示 \d+/, `读数没有落进说明行：${JSON.stringify(landed)}`);
-      assert.deepEqual(landed.cells, [], '读数落地后占位还在');
+      assert.ok(waiting.frame, '回收站骨架期间没有筛选浮层，读数到了才冒出来把网格往下推');
+      assert.equal(waiting.placeholder, 1, `骨架期间读数那一格不是占位：${JSON.stringify(waiting)}`);
+      assert.match(landed.text ?? '', /个符合 · 显示 \d+/, `读数没有落进浮层：${JSON.stringify(landed)}`);
+      assert.equal(landed.placeholder, 0, '读数落地后占位还在');
       const [textMiddle, buttonMiddle] = landed.row;
       assert.ok(textMiddle != null && buttonMiddle != null && Math.abs(textMiddle - buttonMiddle) <= 1,
-        `读数和清空键没并在说明行同一行：${JSON.stringify(landed.row)}`);
-      assert.deepEqual(waiting.lede, landed.lede, `计数栏落地时位置或高度跳了：${JSON.stringify({ waiting, landed })}`);
+        `读数和清空键没并在浮层下排同一行：${JSON.stringify(landed.row)}`);
+      assert.deepEqual(waiting.frame, landed.frame, `筛选浮层落地时位置或高度跳了：${JSON.stringify({ waiting, landed })}`);
       assert.deepEqual(waiting.card, landed.card, `回收站首张卡落地时位置或高度跳了：${JSON.stringify({ waiting, landed })}`);
-      /* 同一页重画（前进后退回到同一条 /trash）：读数接口还在路上时说明行留着上一次的读数，不再铺占位。 */
+      /* 同一历史条目保留读数和卡片，不重取也不重新铺占位。 */
       await page.evaluate(() => {
         const flags = window as unknown as { trashLedeFlashed?: boolean };
         flags.trashLedeFlashed = false;
         new MutationObserver(() => {
-          if (document.querySelector('[data-trash-lede-skeleton]')) flags.trashLedeFlashed = true;
-        }).observe(document.querySelector('[data-manage-header]')!, { childList: true, subtree: true });
+          if (document.querySelector('#trashFilter [data-skeleton="count"]')) flags.trashLedeFlashed = true;
+        }).observe(document.querySelector('#trashFilter')!, { childList: true, subtree: true });
       });
-      const again = await holdApi(page);
-      const reread = page.waitForRequest((request) => {
+      const rereads: string[] = [];
+      page.on('request', request => {
         const url = new URL(request.url());
-        return url.pathname === '/api/items' && url.searchParams.get('state') === 'trash';
-      }, { timeout: 15_000 });
+        if (url.pathname === '/api/items' && url.searchParams.get('state') === 'trash') rereads.push(url.href);
+      });
       await page.evaluate(() => dispatchEvent(new PopStateEvent('popstate')));
-      await reread;
-      const holding = await measure();
-      again();
       await page.locator('#grid [data-media-card][data-variant="resource"]').first().waitFor({ timeout: 15_000 });
       await settle(page);
-      assert.deepEqual([holding.cells, holding.text], [[], landed.text], `同页重画时说明行回到了占位：${JSON.stringify(holding)}`);
+      const holding = await measure();
+      assert.deepEqual(rereads, [], '同一历史条目重复取数');
+      assert.deepEqual([holding.placeholder, holding.text], [0, landed.text], `同页重画时读数回到了占位：${JSON.stringify(holding)}`);
       assert.equal(await page.evaluate(() => (window as unknown as { trashLedeFlashed?: boolean }).trashLedeFlashed), false,
-        '同页重画期间说明行闪回了占位');
+        '同页重画期间读数闪回了占位');
       const surfaces = await page.evaluate(() => {
         const root = document.documentElement;
         const before = root.dataset.theme;
         const read = (theme: string) => {
           root.dataset.theme = theme;
-          return [getComputedStyle(document.querySelector('[data-manage-lede]')!).backgroundColor,
+          return [getComputedStyle(document.querySelector('#trashFilter [data-catalog-frame]')!).backgroundColor,
             getComputedStyle(document.body).backgroundColor];
         };
         const result = { light: read('light'), dark: read('dark') };
@@ -321,56 +417,52 @@ describe('设计决定：作品卡、管理页与复核', () => {
         else root.dataset.theme = before;
         return result;
       });
-      for (const [theme, [lede, ground]] of Object.entries(surfaces)) {
-        assert.notEqual(lede, ground, `${theme} 主题下回收站计数栏和页面同一个底色：${lede}`);
+      for (const [theme, [frame, ground]] of Object.entries(surfaces)) {
+        assert.notEqual(frame, ground, `${theme} 主题下回收站筛选浮层和页面同一个底色：${frame}`);
       }
     } finally {
       await opened.close();
     }
   });
 
-  it('批量条的键是 17px 字形、计数是 --ink-2；批量条与清空回收站两颗危险键读同一组红', { timeout: 90_000 }, async () => {
-    const opened = await openCatalogFixture(browser, (payload, url) => {
-      if (url.searchParams.get('state') !== 'trash') return;
-      for (const item of payload.items) Object.assign(item, { disposal: 'trash' });
+  it('批量条的键是行内字形、计数是 --ink-2；删除入口使用中性色', { timeout: 90_000 }, async () => {
+    const opened = await openCatalogFixture(browser, {
+      items: catalogVideos(2),
+      trash: catalogVideos(2, 91_300).map(item => ({ ...item, disposal: 'trash' })),
     });
     const { page } = opened;
     try {
       await page.goto(new URL('/trash', page.url()).href, { waitUntil: 'load' });
       const cards = page.locator('#grid [data-media-card][data-id]');
       await cards.nth(1).waitFor({ timeout: 15_000 });
-      await page.locator('[data-manage-lede] [data-empty-trash]').waitFor({ timeout: 15_000 });
+      await page.locator('#trashFilter [data-empty-trash]').waitFor({ timeout: 15_000 });
       for (const at of [0, 1]) await cards.nth(at).click({ modifiers: ['Control'], position: { x: 20, y: 20 } });
       await page.locator('[data-batch-dock] [data-selection-dock]').waitFor({ timeout: 10_000 });
       await settle(page);
       const read = await page.evaluate(() => {
         const dock = document.querySelector('[data-batch-dock] [data-selection-dock]')!;
-        /* 两颗危险键的静止面与悬停层各自读出来，再与直接解析 token 的探针比：同一份定义才会三者一致。 */
-        const probe = (token: string) => {
-          const node = document.createElement('div');
-          node.style.background = `var(${token})`;
-          document.body.append(node);
-          const value = getComputedStyle(node).backgroundImage;
-          node.remove();
-          return value;
+        const paint = (key: Element) => {
+          const style = getComputedStyle(key);
+          return [style.backgroundImage, getComputedStyle(key, '::before').backgroundImage, style.color];
         };
-        const paint = (key: Element) => [getComputedStyle(key).backgroundImage, getComputedStyle(key, '::before').backgroundImage];
         return {
+          // 与文字同行的字形取 `--icon-inline`（1.2em），按所在文字字号算出应有的边长。
           glyphs: [...dock.querySelectorAll('button svg')].map((svg) => {
             const box = svg.getBoundingClientRect();
-            return [box.width, box.height];
+            const inline = parseFloat(getComputedStyle(svg).fontSize) * 1.2;
+            return [Math.abs(box.width - inline) < 0.5, Math.abs(box.height - inline) < 0.5];
           }),
           count: getComputedStyle(dock.querySelector('[role="status"]')!).color,
           batch: paint(dock.querySelector('[data-batch-action="delete"]')!),
-          empty: paint(document.querySelector('[data-manage-lede] [data-empty-trash]')!),
-          tokens: [probe('--board-red'), probe('--board-red-hover')],
+          empty: paint(document.querySelector('#trashFilter [data-empty-trash]')!),
+          restore: paint(dock.querySelector('[data-batch-action="restore"]')!),
         };
       });
-      assert.deepEqual(read.glyphs, [[17, 17], [17, 17], [17, 17]], `批量条的字形不是 17px：${JSON.stringify(read.glyphs)}`);
-      assert.equal(read.count, await tokenColor(page, 'body', '--ink-2'), '批量条的计数不是次级墨色');
-      assert.match(read.tokens[0], /^linear-gradient/, `--board-red 没解析成渐变：${read.tokens[0]}`);
-      assert.deepEqual(read.batch, read.tokens, `批量条「彻底删除」的红不是 --board-red 那一组：${JSON.stringify(read)}`);
-      assert.deepEqual(read.empty, read.tokens, `「清空回收站」的红不是 --board-red 那一组：${JSON.stringify(read)}`);
+      assert.deepEqual(read.glyphs, [[true, true], [true, true], [true, true]], `批量条的字形没按行内字号缩放：${JSON.stringify(read.glyphs)}`);
+      assert.equal(read.count, await tokenColor(page, 'body', '--color-text-secondary'), '批量条的计数不是次要文字色');
+      assert.deepEqual(read.batch, read.restore);
+      assert.deepEqual(read.empty.slice(0, 2), ['none', 'none']);
+      assert.equal(read.empty[2], await tokenColor(page, '#trashFilter', '--color-text-primary'));
     } finally {
       await opened.close();
     }
@@ -380,27 +472,40 @@ describe('设计决定：作品卡、管理页与复核', () => {
     const opened = await visit(browser, '/duplicates', DESKTOP);
     try {
       const { page } = opened;
-      await page.locator('[data-manage-crumb] [aria-current="true"]').waitFor({ timeout: 15_000 });
+      await page.locator('[data-manage-crumb] [aria-current="page"]').waitFor({ timeout: 15_000 });
+      await page.locator('[data-manage-menu] a[data-manage][aria-current="page"]').waitFor();
       await settle(page);
-      const [ink, muted, fill] = await Promise.all(['--ink', '--muted', '--hover'].map((token) => tokenColor(page, 'body', token)));
+      const [ink, fill] = await Promise.all(['--ink', '--hover'].map((token) => tokenColor(page, 'body', token)));
+      const [tertiary, primary] = await Promise.all(['--color-text-tertiary', '--color-text-primary']
+        .map((token) => tokenColor(page, '[data-manage-crumb]', token)));
       const read = await page.evaluate(() => {
-        const items = [...document.querySelectorAll<HTMLElement>('[data-manage-crumb] li')];
-        const pressed = document.querySelector<HTMLElement>('[data-manage][aria-pressed="true"]')!;
+        const crumb = document.querySelector('[data-manage-crumb] ol')!;
+        const pressed = document.querySelector<HTMLElement>('a[data-manage][aria-current="page"]')!;
+        const thumb = pressed.parentElement!.querySelector('[data-pill-thumb]')!;
+        const selectedBox = pressed.getBoundingClientRect(), thumbBox = thumb.getBoundingClientRect();
         return {
-          colors: items.map((item) => getComputedStyle(item).color),
-          separators: items.map((item) => item.querySelector('svg') ? getComputedStyle(item.querySelector('svg')!).stroke : null),
-          gap: getComputedStyle(document.querySelector('[data-manage-crumb] ol')!).columnGap,
+          colors: [crumb.querySelector('a')!, crumb.querySelector('[aria-current="page"]')!].map((item) => getComputedStyle(item).color),
+          separators: [...crumb.querySelectorAll(':scope > svg')].map((item) => getComputedStyle(item).color),
+          gap: getComputedStyle(crumb).columnGap,
+          crumbTextLeft: (() => { const range = document.createRange(); range.selectNodeContents(crumb.querySelector('a')!); return range.getBoundingClientRect().left; })(),
+          titleTextLeft: (() => { const range = document.createRange(); range.selectNodeContents(document.querySelector('[data-manage-title]')!); return range.getBoundingClientRect().left; })(),
           tab: getComputedStyle(pressed).color,
-          fill: getComputedStyle(pressed).backgroundColor,
+          fill: getComputedStyle(thumb).backgroundColor,
+          buttonFill: getComputedStyle(pressed).backgroundColor,
+          selectionDelta: [thumbBox.left - selectedBox.left, thumbBox.top - selectedBox.top,
+            thumbBox.width - selectedBox.width, thumbBox.height - selectedBox.height],
           navBeforeCrumb: document.querySelector('[data-manage-bar]')!.getBoundingClientRect().bottom <= document.querySelector('[data-manage-crumb]')!.getBoundingClientRect().top,
           crumbBeforeTitle: document.querySelector('[data-manage-crumb]')!.getBoundingClientRect().bottom <= document.querySelector('[data-manage-title]')!.getBoundingClientRect().top,
           titleLeft: Math.round(document.querySelector('[data-manage-title]')!.getBoundingClientRect().left - document.querySelector('#grid')!.getBoundingClientRect().left),
         };
       });
-      assert.deepEqual(read.colors, [muted, ink], '上一级不是 --muted，或当前项没升到 --ink');
-      assert.deepEqual(read.separators, [muted, null], '分隔符跟着当前项提亮了，或最后一项也带了分隔符');
-      assert.equal(read.gap, '6px');
+      assert.deepEqual(read.colors, [tertiary, primary], '上一级不是 text-tertiary，或当前项没升到 text-primary');
+      assert.ok(Math.abs(read.crumbTextLeft - read.titleTextLeft) < 1, '面包屑文字左边没和标题对齐');
+      assert.deepEqual(read.separators, [tertiary], '项与项之间应只有一枚 text-tertiary 的分隔符');
+      assert.equal(read.gap, '10px');
       assert.deepEqual([read.tab, read.fill], [ink, fill]);
+      assert.equal(read.buttonFill, 'rgba(0, 0, 0, 0)');
+      assert.ok(read.selectionDelta.every(value => Math.abs(value) < 1), '选中底板没有对齐当前导航项');
       assert.equal(read.navBeforeCrumb, true);
       assert.equal(read.crumbBeforeTitle, true);
       assert.equal(read.titleLeft, 0);
@@ -411,13 +516,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
   });
 
   it('分卷卡不翻卡、悬停走分段预览，叠层纸边和封面同一档圆角', { timeout: 60_000 }, async () => {
-    /* 各卷共用同一个番号的封套，翻过去还是那张图。演示库没有分卷，给首张卡挂一个。 */
-    const opened = await openCatalogFixture(browser, (payload) => {
-      const [first, second] = payload.items;
-      payload.items[0] = { ...first, part_group: {
-        key: 'DEMO-PART', title: 'DEMO-PART', count: 2, seed_id: first.id,
-        item_ids: [first.id, second.id], total_duration: 120, total_size: 1 } };
-    });
+    const opened = await openCatalogFixture(browser, { items: catalogParts() });
     try {
       const shapeOf = (selector: string) => opened.page.locator(selector).first().evaluate((element) => {
         const stack = element.querySelector('[data-media-stack],[data-mix-stack]')!;
@@ -439,10 +538,8 @@ describe('设计决定：作品卡、管理页与复核', () => {
       assert.notEqual(part.ground, 'rgba(0, 0, 0, 0)', '叠层卡的封面格是透明的，纸边会透进封面');
       assert.equal(part.faces, 0, '分卷卡仍挂着翻卡面板');
       assert.ok(part.preview, '分卷卡悬停没有分段预览入口');
-      if (await opened.page.locator('#grid [data-mix-card]').count()) {
-        const mix = await shapeOf('#grid [data-mix-card]');
-        assert.deepEqual(mix.layers, [mix.cover, mix.cover], 'Mix 卡的叠层纸边和封面不是同一档圆角');
-      }
+      const mix = await shapeOf('#grid [data-mix-card]');
+      assert.deepEqual(mix.layers, [mix.cover, mix.cover], 'Mix 卡的叠层纸边和封面不是同一档圆角');
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();
@@ -450,12 +547,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
   });
 
   it('分卷计数在悬停与键盘聚焦时淡出，右上角让给倒计时圈', { timeout: 60_000 }, async () => {
-    const opened = await openCatalogFixture(browser, (payload) => {
-      const [first, second] = payload.items;
-      payload.items[0] = { ...first, part_group: {
-        key: 'DEMO-PART', title: 'DEMO-PART', count: 2, seed_id: first.id,
-        item_ids: [first.id, second.id], total_duration: 120, total_size: 1 } };
-    });
+    const opened = await openCatalogFixture(browser, { items: catalogParts() });
     try {
       const page = opened.page;
       const card = page.locator('[data-media-card][data-part-seed]').first();
@@ -492,12 +584,12 @@ describe('设计决定：作品卡、管理页与复核', () => {
   });
 
   it('抬起与推开只属于作品卡的共演头像', { timeout: 60_000 }, async () => {
-    const opened = await openCatalog(browser);
+    const opened = await openCatalogBars(browser);
     try {
       await opened.page.emulateMedia({ reducedMotion: 'no-preference' });
       for (const selector of ['[data-tier-performer]', '[data-tier-studio]']) {
         const entry = opened.page.locator(selector).first();
-        if (!await entry.count()) continue;
+        await entry.waitFor();
         await entry.hover();
         await opened.page.waitForTimeout(320);
         assert.equal(await entry.evaluate((element) => getComputedStyle(element).transform), 'none',
@@ -509,9 +601,9 @@ describe('设计决定：作品卡、管理页与复核', () => {
   });
 
   it('视频卡整块是入口且内部链接保持独立', { timeout: 60_000 }, async () => {
-    const opened = await openCatalogFixture(browser, (payload) => {
-      payload.items[0] = { ...payload.items[0], tags: ['演示标签'] };
-    });
+    const items = catalogVideos(1);
+    items[0]!.tags = ['演示标签'];
+    const opened = await openCatalogFixture(browser, { items });
     try {
       const card = opened.page.locator('#grid [data-media-card][data-id]').first();
       const opener = card.locator('[data-media-open]');
@@ -527,7 +619,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
       assert.ok((narrow[0]?.x || 0) >= 0 && (narrow[0]?.x || 0) + (narrow[0]?.width || 0) <= 390,
         '390px 下视频卡越出视口');
 
-      const nested = card.locator('[data-media-tag]:not(:disabled)').first();
+      const nested = card.locator('button[data-media-tag]').first();
       const tag = await nested.getAttribute('data-tag');
       assert.ok(tag, '演示卡没有可操作的内部标签');
       await nested.focus();
@@ -541,75 +633,237 @@ describe('设计决定：作品卡、管理页与复核', () => {
     }
   });
 
-  for (const [label, viewport, inset] of [['390px', MOBILE, 12], ['宽屏', DESKTOP, 24]] as const) {
-    it(`${label} 下教程浮窗贴着右下角，Toast 让到它上方，批量选择条盖在它上面`, { timeout: 60_000 }, async () => {
-      const opened = await visit(browser, '/', viewport);
+  for (const [label, viewport] of [['390px', MOBILE], ['宽屏', DESKTOP]] as const) {
+    it(`${label} 下教程中心可阅读、关闭与重开，不提交业务写入`, { timeout: 60_000 }, async () => {
+      const opened = await visit(browser, '/', viewport, async page => {
+        await freshTutorial(page);
+        await page.addInitScript(() => {
+          navigator.mediaDevices.getDisplayMedia = () => Promise.reject(new DOMException('Cancelled', 'NotAllowedError'));
+        });
+      });
       try {
-        await opened.page.evaluate(() => {
-          localStorage.setItem('peach.post-setup-tutorial.v1', 'pending');
-          localStorage.removeItem('peach.post-setup-tutorial-collapsed.v1');
-          localStorage.removeItem('peach.post-setup-tutorial-skipped.v1');
+        const page = opened.page;
+        await expectBody(page, '/', [page.locator('#grid')]);
+        await settle(page);
+        const writes: string[] = [];
+        const streams: string[] = [];
+        page.on('request', request => {
+          const path = new URL(request.url()).pathname;
+          if (/^\/(?:stream|api\/stream-plan)/.test(path)) streams.push(request.url());
+          if (path === '/api/diagnostics/client-error' && request.method() === 'POST') {
+            const report = request.postDataJSON();
+            if (report?.kind === 'context' || (report?.kind === 'performance'
+              && ['page-load', 'page-data'].includes(report.message)
+              && report.timing?.elapsed_ms >= 1000)) return;
+          }
+          if (path.startsWith('/api/') && path !== '/api/tutorial-progress' && !['GET', 'HEAD'].includes(request.method())) {
+            writes.push(`${request.method()} ${path}`);
+          }
         });
-        await opened.page.reload({ waitUntil: 'load' });
-        /* 目录网格画出来时 paintSelection 已经按当前页收好批量条的按钮；教程卡取数期间的
-           占位带 aria-busy，settle 等到的是最终那张卡。 */
-        await expectBody(opened.page, '/', [
-          opened.page.locator('#grid [data-media-card][data-id]').first(),
-          opened.page.locator('#postSetupTutorial .post-setup-notification'),
-        ]);
-        await settle(opened.page);
-        /* 批量条只在有选中项时才画：Ctrl 点两张卡进多选，再在浮条中心点取最上层元素。窄屏上它
-           横跨整行，一定落在教程卡上；宽屏上两者不在同一处，这一条只在窄屏量。 */
-        const cards = opened.page.locator('#grid [data-media-card][data-id]');
-        for (const at of [0, 1]) await cards.nth(at).click({ modifiers: ['Control'], position: { x: 20, y: 20 } });
-        await opened.page.locator('[data-batch-dock] [data-selection-dock]').waitFor({ timeout: 10_000 });
-        await settle(opened.page);
-        const probe = await opened.page.evaluate(() => {
-          const dock = document.querySelector('[data-batch-dock] [data-selection-dock]')!;
-          const tutorial = document.querySelector('#postSetupTutorial .post-setup-notification')!;
-          const card = tutorial.getBoundingClientRect();
-          const box = dock.getBoundingClientRect();
-          const x = box.left + box.width / 2;
-          const y = box.top + box.height / 2;
-          const top = document.elementFromPoint(x, y);
-          return { top: card.top, bottom: card.bottom, left: card.left, right: card.right,
-            dock: { overlaps: x >= card.left && x <= card.right && y >= card.top && y <= card.bottom,
-              tutorialOnTop: !!top && tutorial.contains(top) } };
-        });
-        assert.ok(Math.abs(probe.bottom - (viewport.height - inset)) <= 1,
-          `教程浮窗没有贴着右下角：下沿 ${probe.bottom}，应为 ${viewport.height - inset}`);
-        if (viewport.mobile) {
-          assert.ok(probe.dock.overlaps, '批量选择条的中心没落在教程浮窗上，这条判据没有量到重叠');
-          assert.ok(!probe.dock.tutorialOnTop, '教程浮窗盖住了批量选择条');
+        const opener = page.locator('#tutorialBtn');
+        const invitation = page.locator('.peach-guide-popover').getByRole('heading', { name: '新手教程' });
+        await invitation.waitFor();
+        assert.ok(await opener.evaluate(node => node.classList.contains('driver-active-element')));
+        await page.getByRole('button', { name: '反馈', exact: true }).click();
+        const feedback = page.getByRole('dialog', { name: '发送反馈' });
+        const title = feedback.getByRole('textbox', { name: '标题' });
+        await title.click();
+        await title.pressSequentially('Keyboard input');
+        assert.equal(await title.inputValue(), 'Keyboard input');
+        await page.keyboard.press('Escape');
+        await feedback.waitFor({ state: 'hidden' });
+        await invitation.waitFor();
+        await opener.click();
+        const dialog = page.getByRole('dialog', { name: '新手教程', exact: true });
+        await dialog.waitFor();
+        const tabTops = new Set<number>();
+        for (const name of ['开始使用', '界面导览', '设置导览']) {
+          await dialog.locator('label').filter({ has: page.getByRole('radio', { name, exact: true }) }).click();
+          // 窗口高度跟着这一页的内容走：没到上限时正文不滚也不留空；顶边不动，页签不跟着跳。
+          const fit = await page.locator('.peach-guide-center').evaluate((surface) => {
+            const body = surface.querySelector('.peach-guide-body')!;
+            return { capped: surface.getBoundingClientRect().height >= parseFloat(getComputedStyle(surface).maxHeight) - 1,
+              slack: body.clientHeight - body.scrollHeight };
+          });
+          if (!fit.capped) assert.ok(Math.abs(fit.slack) <= 1, `${name} 窗口没贴合内容：空出 ${fit.slack}px`);
+          tabTops.add(Math.round((await dialog.getByRole('radiogroup', { name: '教程路径' }).boundingBox())!.y));
+          assert.equal(await dialog.locator('[data-guide-banner]').count(), 1, `${name} 缺少共用引导区`);
+          assert.equal(await dialog.locator('[data-guide-banner] .peach-guide-topic-icon svg').count(), 1, `${name} 缺少图标`);
+          const indent = (await dialog.locator('[data-guide-banner] .peach-guide-topic-icon').boundingBox())!.x
+            - (await dialog.getByRole('radiogroup', { name: '教程路径' }).boundingBox())!.x;
+          assert.ok(Math.abs(indent) <= 1, `${name} 引导区比页签缩进 ${indent}px`);
+          const action = (await dialog.locator('[data-guide-banner] button').first().boundingBox())!.x
+            - (await dialog.locator('[data-guide-banner] .peach-guide-topic-icon').boundingBox())!.x;
+          assert.ok(Math.abs(action) <= 1, `${name} 引导区的行动键没有靠左：偏 ${action}px`);
         }
-        assert.ok(probe.top >= 0 && probe.left >= 0 && probe.right <= viewport.width,
-          `教程浮窗越出了 ${viewport.width}px 视口`);
-
-        /* 回执走真的入口发一条不会自己消失的，等栈里每一条都进场停稳再量。演示库刚跑完扫描，
-           「扫描与资料采集已完成」随时可能也进栈，所以判据是栈里每一条都在卡上沿之上。 */
-        await opened.page.evaluate(async () => {
-          const entry = '/dist/peach-app.js';
-          const ui = await import(entry);
-          ui.showToast(document.getElementById('toasts'), { success: '', error: '' }, 'e2e-tutorial-lift',
-            { html: '已保存配置', alert: false, timeout: 0, action: null });
+        assert.equal(tabTops.size, 1, `切页签时页签上下跳动：${[...tabTops].join(', ')}`);
+        const box = await dialog.boundingBox();
+        assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height,
+          '教程中心越出视口');
+        await dialog.locator('label').filter({ has: page.getByRole('radio', { name: '设置导览', exact: true }) }).click();
+        const segments = await dialog.getByRole('radiogroup', { name: '教程路径' }).evaluate(node => {
+          const surface = node.querySelector('[data-moving-surface]')!;
+          const first = node.querySelector('label')!;
+          return { position: getComputedStyle(surface).position, inset: first.getBoundingClientRect().left - node.getBoundingClientRect().left };
         });
-        await opened.page.locator('#toasts [data-sonner-toast]').first().waitFor();
-        await opened.page.waitForFunction(() => [...document.querySelectorAll('#toasts [data-sonner-toast]')]
-          .every((node) => node.getAttribute('data-mounted') === 'true' && node.getAnimations().length === 0));
-        const stack = await opened.page.evaluate(() => {
-          const card = document.querySelector('#postSetupTutorial .post-setup-notification')!.getBoundingClientRect();
-          const boxes = [...document.querySelectorAll('#toasts [data-sonner-toast]')].map((node) => node.getBoundingClientRect());
-          return { cardTop: card.top, lowest: Math.max(...boxes.map((box) => box.bottom)),
-            highest: Math.min(...boxes.map((box) => box.top)) };
+        assert.equal(segments.position, 'absolute', '选中底板不应占据分段器的排列空间');
+        assert.ok(segments.inset <= 8, `首个选项前出现 ${segments.inset}px 空白`);
+        const scroller = dialog.locator('.peach-guide-body');
+        assert.equal(await scroller.evaluate(node => getComputedStyle(node).scrollbarWidth), 'none', '正文应使用共享覆盖式滚动条');
+        const headerTop = (await dialog.locator('header').boundingBox())!.y;
+        await scroller.evaluate(node => { node.scrollTop = node.scrollHeight });
+        assert.equal((await dialog.locator('header').boundingBox())!.y, headerTop, '标题栏随正文滚走了');
+        await dialog.getByRole('searchbox', { name: '搜索教程' }).fill('不存在的功能xyz');
+        await dialog.getByRole('heading', { name: '没有匹配的教程', exact: true }).waitFor();
+        await dialog.getByRole('button', { name: '关闭新手教程', exact: true }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => document.activeElement === document.getElementById('tutorialBtn'));
+        await opener.click();
+        await dialog.waitFor();
+        const inside = (await dialog.locator('header').boundingBox())!;
+        await page.mouse.move(inside.x + 40, inside.y + 20);
+        await page.mouse.down();
+        await page.mouse.move(2, 2);
+        await page.mouse.up();
+        assert.ok(await dialog.isVisible(), '从正文拖到遮罩不应关闭教程');
+        await page.mouse.click(2, 2);
+        await dialog.waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => document.activeElement === document.getElementById('tutorialBtn'));
+        await opener.click();
+        await dialog.waitFor();
+        await dialog.locator('label').filter({ has: page.getByRole('radio', { name: '界面导览', exact: true }) }).click();
+        assert.equal(await dialog.locator('[data-guide-topic]').count(), 4);
+        await dialog.locator('[data-guide-topic="browse"] > details > summary').click();
+        await dialog.getByRole('button', { name: /找到并播放/ }).click();
+        await page.locator('.peach-guide-popover').waitFor();
+        assert.equal(await dialog.isVisible(), false, '章节点击后仍停留在中间介绍页');
+        const playbackGuide = page.locator('.peach-guide-popover');
+        const nextPlaybackStep = playbackGuide.getByRole('button', { name: '下一步', exact: true });
+        for (let step = 0; step < 3; step += 1) await nextPlaybackStep.click();
+        await page.waitForURL(url => url.searchParams.get('browse') === 'folders');
+        await page.locator('[data-folder-mode-toggle].driver-active-element').waitFor();
+        await nextPlaybackStep.click();
+        await page.locator('#stage [data-item-title].driver-active-element').waitFor();
+        assert.equal(new URL(page.url()).searchParams.has('browse'), false);
+        await nextPlaybackStep.click();
+        await page.locator('#stage .vjs-control-bar.driver-active-element').waitFor();
+        assert.deepEqual(await page.locator('#stage video.vjs-tech').evaluate(video => ({ paused: (video as HTMLVideoElement).paused, src: (video as HTMLVideoElement).currentSrc })), { paused: true, src: '' });
+        await playbackGuide.getByRole('button', { name: '下一步', exact: true }).click();
+        await page.locator('#stage [data-player-subtitles].driver-active-element').waitFor();
+        await playbackGuide.locator('#driver-popover-description').click();
+        assert.equal(await page.locator('#stage .vjs-peach-settings-toggle').getAttribute('aria-expanded'), 'true', '点击说明关闭了正在讲解的菜单');
+        await page.waitForFunction(() => {
+          const panel = document.querySelector('.peach-guide-popover')?.getBoundingClientRect();
+          return document.querySelector('.driver-overlay')?.closest('#stage[open]')
+            && panel && panel.left >= 0 && panel.right <= innerWidth && panel.top >= 0 && panel.bottom <= innerHeight;
         });
-        assert.ok(stack.lowest <= stack.cardTop,
-          `Toast 压在教程浮窗上：Toast 下沿 ${stack.lowest}，教程上沿 ${stack.cardTop}`);
-        assert.ok(stack.highest >= 0, `Toast 被顶出了视口：上沿 ${stack.highest}`);
-      } finally {
-        await opened.close();
-      }
+        await playbackGuide.getByRole('button', { name: '下一步', exact: true }).click();
+        await page.locator('#stage [data-local-playback-row].driver-active-element').waitFor();
+        await playbackGuide.getByRole('button', { name: '完成本章', exact: true }).click();
+        await page.locator('#stage[open]').waitFor({ state: 'hidden' });
+        assert.deepEqual(streams, [], '导览请求了视频正片');
+        await dialog.waitFor();
+        await dialog.getByRole('button', { name: '开始快速导览', exact: true }).click();
+        const guide = page.locator('.peach-guide-popover');
+        await guide.waitFor();
+        await settle(page, '.peach-guide-popover');
+        const guideBox = (await guide.boundingBox())!;
+        assert.ok(guideBox.x >= 8 && guideBox.x + guideBox.width <= viewport.width - 8, '导览说明卡贴住了视口边缘');
+        assert.ok(await guide.evaluate(node => node.contains(document.activeElement)), '导览焦点未停留在说明卡内');
+        const resized = viewport.width === 390 ? { width: 1280, height: 800 } : { width: 390, height: 844 };
+        await page.setViewportSize(resized);
+        await page.waitForFunction(() => {
+          const box = document.querySelector('.peach-guide-popover')?.getBoundingClientRect();
+          const target = document.querySelector('.driver-active-element')?.getBoundingClientRect();
+          return box && target && box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight
+            && target.width > 0 && target.right > 0 && target.left < innerWidth;
+        });
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+        await page.mouse.click(2, viewport.height - 2);
+        await guide.waitFor({ state: 'hidden' });
+        await dialog.waitFor();
+        await dialog.getByRole('button', { name: '继续快速导览', exact: true }).click();
+        await guide.waitFor();
+        await page.keyboard.press('Escape');
+        await guide.waitFor({ state: 'hidden' });
+        await dialog.waitFor();
+        await dialog.getByRole('button', { name: '继续快速导览', exact: true }).click();
+        await guide.getByRole('button', { name: '跳过本章', exact: true }).click();
+        await dialog.waitFor();
+        assert.equal(await guide.isVisible(), false, '跳过本章后仍停在步骤中');
+        assert.equal(await dialog.locator('[data-guide-banner][data-guide-completed]').count(), 0, '跳过误记为完成');
+        await dialog.locator('label').filter({ has: page.getByRole('radio', { name: '设置导览', exact: true }) }).click();
+        await dialog.getByRole('button', { name: '了解常用设置', exact: true }).click();
+        await guide.waitFor();
+        for (let step = 0; step < 4; step += 1) await guide.getByRole('button', { name: '下一步', exact: true }).click();
+        await guide.getByRole('button', { name: '完成本章', exact: true }).click();
+        await dialog.waitFor();
+        await page.locator('#settingsPanel').waitFor({ state: 'hidden' });
+        assert.equal(new URL(page.url()).pathname, '/', '设置导览完成后未返回开始前的页面');
+        assert.ok(await dialog.getByRole('radio', { name: '设置导览', exact: true }).isChecked());
+        await dialog.getByRole('searchbox', { name: '搜索教程' }).fill('媒体库');
+        await dialog.getByRole('button', { name: /媒体库与入库 媒体库/ }).click();
+        await guide.waitFor();
+        // 演示库没有网盘，章节按配置略过网盘代理那一步。
+        for (let step = 0; step < 8; step += 1) await guide.getByRole('button', { name: '下一步', exact: true }).click();
+        await page.locator('[data-guide-target="transcode"].driver-active-element').waitFor();
+        await guide.getByRole('button', { name: '完成本章', exact: true }).click();
+        await dialog.waitFor();
+        assert.equal(new URL(page.url()).pathname, '/', '页面导览完成后未返回开始前的页面');
+        assert.ok(await dialog.getByRole('searchbox', { name: '搜索教程' }).isVisible());
+        await dialog.locator('label').filter({ has: page.getByRole('radio', { name: '界面导览', exact: true }) }).click();
+        await dialog.getByRole('button', { name: '继续快速导览', exact: true }).click();
+        for (let step = 0; step < 3; step += 1) await guide.getByRole('button', { name: '下一步', exact: true }).click();
+        await guide.getByRole('button', { name: '完成本章', exact: true }).click();
+        await dialog.waitFor();
+        await opener.waitFor({ state: 'hidden' });
+        assert.ok(await dialog.getByRole('button', { name: '再看一遍', exact: true }).isVisible());
+        assert.equal(await dialog.locator('[data-guide-banner][data-guide-completed]').count(), 1);
+        await page.reload();
+        await page.locator('#grid').waitFor();
+        assert.equal(await opener.isVisible(), false, '完成快速导览后刷新又显示了教程按钮');
+        assert.deepEqual(writes, [], '只读教程触发了业务写入');
+        await page.goto(new URL('/settings/maintenance', page.url()).href);
+        await page.getByRole('region', { name: '新手教程', exact: true }).getByRole('button', { name: '重新打开', exact: true }).click();
+        await dialog.waitFor();
+        assert.equal(await opener.evaluate(node => (node as HTMLElement).hidden), false, '设置重新打开后没有恢复右上角入口');
+        assert.ok(writes.every(write => write === 'POST /api/configuration/storage/measure'),
+          `正常进入维护页只允许自动统计占用：${JSON.stringify(writes)}`);
+        assert.deepEqual(opened.problems, []);
+      } finally { await opened.close() }
     });
   }
+
+  it('结束整套教程可从邀请直接操作，重开后仍可在教程中心结束', { timeout: 60_000 }, async () => {
+    const opened = await visit(browser, '/', MOBILE, freshTutorial);
+    try {
+      const { page } = opened;
+      const opener = page.locator('#tutorialBtn');
+      const invitation = page.locator('.peach-guide-popover');
+      const dialog = page.getByRole('dialog', { name: '新手教程', exact: true });
+      const endFrom = async (surface: Locator) => {
+        const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/tutorial-progress'
+          && response.request().method() === 'POST' && response.request().postDataJSON().action === 'complete');
+        await surface.getByRole('button', { name: '结束教程', exact: true }).click();
+        const progress = await (await saved).json();
+        assert.equal(progress.completed, true);
+        assert.deepEqual(progress.chapters, {}, '结束教程不应把未读章节记成已读');
+        await surface.waitFor({ state: 'hidden' });
+        await opener.waitFor({ state: 'hidden' });
+      };
+      await endFrom(invitation);
+      await page.waitForFunction(() => document.activeElement === document.getElementById('filterBtn'));
+      await page.goto(new URL('/settings/maintenance', page.url()).href);
+      await page.getByRole('region', { name: '新手教程', exact: true }).getByRole('button', { name: '重新打开', exact: true }).click();
+      await dialog.getByRole('button', { name: '开始快速导览', exact: true }).waitFor();
+      await endFrom(dialog);
+      await page.goto(new URL('/', page.url()).href);
+      await page.locator('#grid').waitFor();
+      await opener.waitFor({ state: 'hidden' });
+      assert.equal(await invitation.isVisible(), false);
+      assert.deepEqual(opened.problems, []);
+    } finally { await opened.close() }
+  });
 
   it('复核筛选条上的下拉和按钮一样高', { timeout: 60_000 }, async () => {
     const opened = await openReview(browser);
@@ -617,16 +871,43 @@ describe('设计决定：作品卡、管理页与复核', () => {
       /* BoardUI 的 Button 和 Input 都写死 h-8／h-9，Select 的 trigger 只有内边距，
          自己撑到 28px／38px。三颗并排时那 4px 一眼就看得见。量的是整条筛选条上每一颗
          控件，而不是点名某一颗：这一排以后加什么，都得落在同一档上。 */
+      // 查找框里那枚 16px 的清除键是框自己的零件，不算条上的控件。
       const heights = await opened.page.locator('[data-review-filter]')
-        .evaluate((bar) => [...bar.querySelectorAll('button')]
+        .evaluate((bar) => [...bar.querySelectorAll('button:not([data-filter-search] button)')]
           .map((node) => Math.round(node.getBoundingClientRect().height)));
       assert.ok(heights.length >= 2, `筛选条上只量到 ${heights.length} 颗控件`);
       assert.deepEqual([...new Set(heights)], [heights[0]],
         `筛选条上的控件高度不齐：${heights.join(' / ')}`);
+      await opened.page.setViewportSize({ width: 320, height: 844 });
+      const bottom = opened.page.locator('[data-review-filter] [data-filter-row="bottom"]');
+      const mobile = await bottom.evaluate((row) => {
+        const buttons = [...row.querySelectorAll('button:not([data-filter-search] button)')].map(button => button.getBoundingClientRect());
+        return { aligned: buttons.every(button => Math.abs(button.top - buttons[0]!.top) < 1),
+          overflow: document.documentElement.scrollWidth > innerWidth };
+      });
+      assert.equal(mobile.aligned, true, '窄屏下分组和批量按钮保留同一滚动行');
+      assert.equal(mobile.overflow, false);
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();
     }
+  });
+
+  it('复核卡可以从卡片区外侧起拖', async () => {
+    const opened = await openReview(browser);
+    try {
+      const { page } = opened;
+      const card = page.locator('section[data-review-key]').first();
+      await page.locator('#selectMode').click();
+      await card.evaluate(node => node.scrollIntoView({ block: 'center' }));
+      const box = (await card.boundingBox())!;
+      await page.mouse.move(box.x - 15, box.y + 40);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 40, box.y + 72, { steps: 4 });
+      await page.locator('section[data-review-key][data-rectangle-hit]').waitFor();
+      await page.mouse.up();
+      assert.equal(await card.getByRole('checkbox').first().isChecked(), true);
+    } finally { await opened.close(); }
   });
 
   it('复核卡的勾选框和标题共用一条中线', { timeout: 60_000 }, async () => {
@@ -640,7 +921,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
             const box = node.getBoundingClientRect();
             return box.top + box.height / 2;
           };
-          return middle(element.querySelector('label > span')!) - middle(element.querySelector('h4')!);
+          return middle(element.querySelector('label > span[aria-hidden="true"]')!) - middle(element.querySelector('h4')!);
         });
       assert.ok(Math.abs(offset) <= 1, `勾选框比标题偏了 ${offset.toFixed(1)}px，不在同一条中线上`);
       assert.deepEqual(opened.problems, []);
@@ -649,7 +930,167 @@ describe('设计决定：作品卡、管理页与复核', () => {
     }
   });
 
-  it('复核滚动边缘按方向出现，当前信息在分隔线之间居中', { timeout: 60_000 }, async () => {
+  it('来源依据使用无下划线的展开按钮，文字差异清晰可见', { timeout: 60_000 }, async () => {
+    const row = { ...REVIEW_ROW, field: 'title', field_label: '标题', current_value: '共同旧标题。',
+      candidates: ['dmm', 'javdb'].map(source => ({ candidate_key: `${source}:title`, source,
+        display_value: '共同新标题。', catalog_evidence: { title: { display_value: '共同新标题。' } } })) };
+    const opened = await openReview(browser, [row]);
+    try {
+      const card = opened.page.locator('section[data-review-key]').first();
+      const toggle = card.getByRole('button', { name: '展开 dmm 的来源依据', exact: true });
+      await toggle.hover();
+      const observed = await toggle.evaluate(node => ({ tag: node.tagName,
+        underline: [node, ...node.querySelectorAll('*')].some(element =>
+          getComputedStyle(element).textDecorationLine.includes('underline')) }));
+      assert.deepEqual(observed, { tag: 'BUTTON', underline: false });
+      const mark = card.locator('label:has(input[type="radio"]) mark').first();
+      assert.equal(await mark.textContent(), '新');
+      const color = await mark.evaluate(node => ({ text: getComputedStyle(node).color,
+        parent: getComputedStyle(node.parentElement!).color, background: getComputedStyle(node).backgroundColor }));
+      assert.notEqual(color.text, color.parent);
+      assert.notEqual(color.background, 'rgba(0, 0, 0, 0)');
+      assert.deepEqual(opened.problems, []);
+    } finally { await opened.close() }
+  });
+
+  for (const viewport of [DESKTOP, MOBILE]) {
+    it(`复核长资料在桌面卡内滚动、手机随页面展开，判断操作始终可达 ${viewport.width}`, { timeout: 60_000 }, async () => {
+      const row = { ...REVIEW_ROW, current_value: '当前已登记的完整资料。'.repeat(20),
+        candidates: ['dmm', 'javdb'].map(source => ({ candidate_key: `${source}:studio`, source,
+          content_id: 'very-long-content-identifier'.repeat(8),
+          display_value: '来源提供的长资料。'.repeat(30) })) };
+      const opened = await openReview(browser, [row], viewport);
+      try {
+        const card = opened.page.locator('section[data-review-key]').first();
+        const geometry = await card.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const body = node.querySelector('[data-overlay-scrollbar]')!;
+          const footer = node.querySelector('footer')!.getBoundingClientRect();
+          return { areas: node.querySelectorAll('[data-overlay-scrollbar]').length,
+            scrolls: body.scrollHeight > body.clientHeight,
+            footerInside: footer.top >= box.top && footer.bottom <= box.bottom + 1,
+            overflow: node.scrollWidth > node.clientWidth,
+            pageOverflow: document.documentElement.scrollWidth > innerWidth,
+            currentInBody: body.contains(node.querySelector('[aria-label="当前信息"]')),
+            sourceOverflow: [...node.querySelectorAll('label:has(input[type="radio"])')]
+              .some(label => label.scrollWidth > label.clientWidth + 1) };
+        });
+        assert.deepEqual(geometry, { areas: 1, scrolls: !viewport.mobile, footerInside: true,
+          overflow: false, pageOverflow: false, currentInBody: true, sourceOverflow: false });
+        if (viewport.mobile) {
+          const footer = card.locator('footer');
+          await footer.scrollIntoViewIfNeeded();
+          assert.ok(await footer.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            return window.scrollY > 0 && box.top >= 0 && box.bottom <= innerHeight;
+          }), '整页滚动后仍看不到卡底的判断操作');
+        }
+        assert.deepEqual(opened.problems, []);
+      } finally { await opened.close() }
+    });
+
+    it(`未收录词条之间使用分隔线 ${viewport.width}`, { timeout: 60_000 }, async () => {
+      const row = { ...REVIEW_ROW, candidates: [{ ...REVIEW_ROW.candidates[0]!,
+        unmapped_genres: ['アクメ・オーガズム', '美少女電影'] }] };
+      const opened = await openReview(browser, [row], viewport);
+      try {
+        const group = opened.page.getByRole('group', { name: '未收录 genre', exact: true });
+        const rows = group.getByRole('listitem');
+        assert.equal(await rows.count(), 2);
+        const dividers = await rows.evaluateAll(nodes => nodes.map(node => {
+          const style = getComputedStyle(node);
+          const parent = getComputedStyle(node.closest('[role="group"]')!);
+          return { width: style.borderTopWidth, solid: style.borderTopStyle === 'solid',
+            visible: style.borderTopColor !== parent.backgroundColor && style.borderTopColor !== 'rgba(0, 0, 0, 0)' };
+        }));
+        assert.deepEqual(dividers.map(row => row.width), ['0px', '1px']);
+        assert.ok(dividers[1]!.solid && dividers[1]!.visible, '词条分隔线不可见');
+        assert.equal(await rows.nth(0).getByRole('button', { name: '收录', exact: true }).count(), 1);
+        assert.equal(await rows.nth(1).getByRole('button', { name: '不是内容', exact: true }).count(), 1);
+        assert.deepEqual(opened.problems, []);
+      } finally { await opened.close() }
+    });
+
+    it(`复核来源切换只滚动证据正文，卡头与操作条固定 ${viewport.width}`, { timeout: 60_000 }, async () => {
+      const row = { ...REVIEW_ROW, candidates: ['dmm', 'javdb', 'mgs'].map(source => ({
+        candidate_key: `${source}:studio`, source, display_value: 'プレステージ',
+        catalog_evidence: {
+          title: { display_value: '隣の人妻と過ごす休日' },
+          runtime: { display_value: '120 分钟' },
+          director: { display_value: '田中' },
+          label: { display_value: 'プレステージ' },
+        },
+      })) };
+      const opened = await openReview(browser, [row], viewport);
+      try {
+        const card = opened.page.locator('section[data-review-key]').first();
+        const scroller = card.locator('div[data-overlay-scrollbar]').first();
+        const choices = card.locator('label:has(input[type="radio"])');
+        await card.scrollIntoViewIfNeeded();
+        const geometry = () => card.evaluate(node => {
+          const rect = (element: Element) => {
+            const box = element.getBoundingClientRect();
+            return { top: box.top, height: box.height };
+          };
+          return { page: window.scrollY, scroll: node.scrollTop, card: rect(node),
+            header: rect(node.querySelector('header')!), footer: rect(node.querySelector('footer')!) };
+        });
+        const before = await geometry();
+        const unanchored = await card.locator('input[type="radio"], input[type="checkbox"]')
+          .evaluateAll(inputs => inputs.flatMap(input => {
+            const native = input.getBoundingClientRect();
+            const label = input.closest('label')!.getBoundingClientRect();
+            const inside = native.top >= label.top - 1 && native.bottom <= label.bottom + 1
+              && native.left >= label.left - 1 && native.right <= label.right + 1;
+            return inside ? [] : [{type:(input as HTMLInputElement).type,native:native.toJSON(),label:label.toJSON(),parent:input.parentElement?.outerHTML.slice(0,500)}];
+          }));
+        assert.deepEqual(unanchored, [], '隐藏输入框未随所属单选或复选标签定位');
+        for (const at of [1, 2, 0]) {
+          const choice = choices.nth(at);
+          await choice.evaluate(node => {
+            const body = node.closest('div[data-overlay-scrollbar]')!;
+            body.scrollTop += node.getBoundingClientRect().top - body.getBoundingClientRect().top;
+          });
+          await choice.click();
+          assert.equal(await choice.locator('input').isChecked(), true);
+          assert.deepEqual(await geometry(), before, '点击来源移动了页面、卡片或操作条');
+        }
+        await choices.first().locator('input').focus();
+        for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp']) {
+          await opened.page.keyboard.press(key);
+          assert.deepEqual(await geometry(), before, '方向键移动了页面、卡片或操作条');
+          const visible = await scroller.evaluate(node => {
+            const input = node.querySelector<HTMLInputElement>('input:checked')!;
+            const box = input.getBoundingClientRect();
+            const body = node.getBoundingClientRect();
+            return box.top >= body.top - 1 && box.bottom <= body.bottom + 1;
+          });
+          assert.ok(visible, '键盘选中的来源没有进入正文可见区域');
+        }
+        const selected = await choices.locator('input').evaluateAll(inputs =>
+          inputs.map(input => (input as HTMLInputElement).checked));
+        for (const source of ['javdb', 'mgs']) {
+          await opened.page.keyboard.press('Tab');
+          const evidence = card.getByRole('button', { name: new RegExp(`^(展开|收起) ${source} 的来源依据$`) });
+          assert.equal(await evidence.evaluate(node => node === document.activeElement), true,
+            'Tab 应按文档顺序访问独立的来源依据');
+          await opened.page.keyboard.press('Space');
+          assert.equal(await evidence.getAttribute('aria-expanded'), 'true');
+          await opened.page.keyboard.press('Space');
+          assert.equal(await evidence.getAttribute('aria-expanded'), 'false');
+          assert.deepEqual(await choices.locator('input').evaluateAll(inputs =>
+            inputs.map(input => (input as HTMLInputElement).checked)), selected,
+            '展开依据不得改变已选来源');
+        }
+        await opened.page.keyboard.press('Tab');
+        assert.equal(await card.locator('footer').evaluate(node => node.contains(document.activeElement)), true,
+          '访问依据后 Tab 应离开正文并进入判断操作');
+        assert.deepEqual(opened.problems, []);
+      } finally { await opened.close() }
+    });
+  }
+
+  it('复核滚动边缘按方向出现，当前信息与候选共用正文滚动', { timeout: 60_000 }, async () => {
     const opened = await openReview(browser);
     try {
       const card = opened.page.locator('section[data-review-key]').first();
@@ -669,18 +1110,14 @@ describe('设计决定：作品卡、管理页与复核', () => {
       assert.equal(await edges.evaluate((node) => getComputedStyle(node).pointerEvents), 'none');
       assert.equal(await edges.locator('.ui-ov-edge-top').evaluate((node) => getComputedStyle(node).backdropFilter), 'blur(2px)');
       const track = scroller.locator('..').locator('.ovtrack.ov-y');
-      for (const viewport of [DESKTOP, MOBILE]) {
-        await opened.page.setViewportSize({ width: viewport.width, height: viewport.height });
-        const bounds = await track.evaluate((node) => {
-          const scroll = node.parentElement!.querySelector('[data-overlay-scrollbar]')!.getBoundingClientRect();
-          const rail = node.getBoundingClientRect();
-          const card = node.closest('section')!.getBoundingClientRect();
-          return { gap: rail.left - scroll.right, inset: card.right - rail.right };
-        });
-        assert.ok(bounds.gap >= -1, `滚动条命中区覆盖正文：${JSON.stringify(bounds)}`);
-        assert.ok(bounds.inset >= 1, `滚动条越出卡片：${JSON.stringify(bounds)}`);
-      }
-      await opened.page.setViewportSize({ width: DESKTOP.width, height: DESKTOP.height });
+      const bounds = await track.evaluate((node) => {
+        const scroll = node.parentElement!.querySelector('[data-overlay-scrollbar]')!.getBoundingClientRect();
+        const rail = node.getBoundingClientRect();
+        const card = node.closest('section')!.getBoundingClientRect();
+        return { gap: rail.left - scroll.right, inset: card.right - rail.right };
+      });
+      assert.ok(bounds.gap >= -1, `滚动条命中区覆盖正文：${JSON.stringify(bounds)}`);
+      assert.ok(bounds.inset >= 1, `滚动条越出卡片：${JSON.stringify(bounds)}`);
       const thumb = await track.locator('.ovthumb').boundingBox();
       assert.ok(thumb);
       await opened.page.mouse.move(thumb.x + thumb.width / 2, thumb.y + thumb.height / 2);
@@ -690,15 +1127,22 @@ describe('设计决定：作品卡、管理页与复核', () => {
       assert.ok(await scroller.evaluate((node) => node.scrollTop > 100), '右侧轨道拖动没有滚动正文');
       await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight });
       await opened.page.waitForFunction(() => !document.querySelector('[data-review-key] .ui-can-scroll-bottom'));
+      await opened.page.setViewportSize({ width: MOBILE.width, height: MOBILE.height });
+      await track.waitFor({ state: 'hidden' });
+      assert.ok(await scroller.evaluate(node => node.scrollHeight <= node.clientHeight + 1),
+        '窄屏切换后长正文没有随卡片展开');
+      await opened.page.setViewportSize({ width: DESKTOP.width, height: DESKTOP.height });
+      await track.waitFor({ state: 'visible' });
       await scroller.locator('[data-scroll-test]').evaluate((node) => node.remove());
       await opened.page.waitForFunction(() => !document.querySelector('[data-review-key] [data-scroll-edges]'));
-      const spacing = await card.getByRole('region', { name: '当前信息' }).evaluate((node) => {
+      const current = await card.getByRole('region', { name: '当前信息' }).evaluate((node) => {
         const style = getComputedStyle(node);
-        const footer = node.closest('section')!.querySelector('footer')!.getBoundingClientRect();
-        return { top: parseFloat(style.paddingTop), bottom: parseFloat(style.paddingBottom), gap: footer.top - node.getBoundingClientRect().bottom };
+        return { inBody: !!node.closest('[data-overlay-scrollbar]'), overflow: style.overflowY,
+          areas: node.closest('section[data-review-key]')!.querySelectorAll('[data-overlay-scrollbar]').length };
       });
-      assert.equal(spacing.top, spacing.bottom);
-      assert.ok(Math.abs(spacing.gap) <= 1, `当前信息下方多出 ${spacing.gap}px`);
+      assert.equal(current.inBody, true, '当前资料不在候选共用的正文里');
+      assert.equal(current.areas, 1, '一张卡片出现多个独立滚动区');
+      assert.notEqual(current.overflow, 'auto', '当前资料不应再次单独滚动');
       assert.deepEqual(opened.problems, []);
     } finally { await opened.close() }
   });
@@ -742,9 +1186,9 @@ describe('设计决定：作品卡、管理页与复核', () => {
     const opened = await openReview(browser);
     try {
       /* 量的是 token 对而不是某一条线：`separator-border` 画在哪种面上由各处自己决定，
-         复核卡的外框和候选块之间那条线落在 `primary`，脚注带那条落在 `secondary`。逐条去点名，
+         复核卡页头与候选块之间那条线落在 `primary`，脚注带那条落在 `secondary`。逐条去点名，
          新加一处就得记得再补一条用例，而漏补和「这处本来就没线」在屏幕上看不出区别。
-         末尾再核一次复核卡自己的框线确实取的就是这个 token，免得两档都合格却根本没落到现场。 */
+         末尾再核一次复核卡里的分隔线确实取的就是这个 token，免得两档都合格却根本没落到现场。 */
       const read = () => opened.page.locator('section[data-review-key]').first()
         .evaluate((node) => {
           const context = document.createElement('canvas').getContext('2d')!;
@@ -760,7 +1204,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
             line: token('--color-separator-border'),
             card: token('--color-background-primary-default'),
             filled: token('--color-background-secondary-default'),
-            edge: paint(style.borderTopColor),
+            edge: paint(getComputedStyle(node.querySelector('.border-separator-border')!).borderBottomColor),
           };
         });
       const before = await read();
@@ -776,17 +1220,17 @@ describe('设计决定：作品卡、管理页与复核', () => {
         assert.ok(dark >= light,
           `暗色下分隔线压在${label}上只差 ${dark.toFixed(1)} 个明度，浅色下有 ${light.toFixed(1)}`);
       }
-      assert.deepEqual(after.edge, after.line, '复核卡的框线没走 separator-border');
+      assert.deepEqual(after.edge, after.line, '复核卡里的分隔线没走 separator-border');
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();
     }
   });
 
-  it('垃圾文件的计数行与正文同宽，标题位于内容左上角', { timeout: 60_000 }, async () => {
+  it('垃圾文件的筛选浮层与正文同宽，标题位于内容左上角', { timeout: 60_000 }, async () => {
     const opened = await openJunk(browser);
     try {
-      /* 标题对齐内容左边缘；摘要、分类切换与网格共用正文宽度。 */
+      /* 标题对齐内容左边缘；筛选浮层（上排分类、下排读数与排序）与网格共用正文宽度。 */
       const box = await opened.page.evaluate(() => {
         // 浅色是两块面最容易消失的那一档：深色下 primary 本来就比页面亮一级。
         document.documentElement.dataset.theme = 'light';
@@ -800,23 +1244,19 @@ describe('设计决定：作品卡、管理页与复核', () => {
         return {
           title: span('[data-manage-title]'),
           main: span('#main'),
-          summary: span('#count [data-collection-summary]'),
           filters: span('#count [data-junk-filters-frame]'),
+          readout: span('#count [data-junk-filters-frame] [data-catalog-readout]'),
           grid: span('#grid'),
-          summaryFace: face('#count [data-collection-summary]'),
           filtersFace: face('#count [data-junk-filters-frame]'),
           page: getComputedStyle(document.body).backgroundColor,
         };
       });
-      assert.ok(box.filters.width > 0, '分类切换被摘要挤成 0 宽，整条在宽屏上看不见');
+      assert.ok(box.readout.width > 0, '读数被挤成 0 宽，宽屏上看不见');
       assert.deepEqual(box.title, box.grid);
       assert.equal(box.title.width, box.grid.width);
-      for (const [label, measured] of [['摘要', box.summary], ['分类切换', box.filters]] as const) {
-        assert.deepEqual(measured, box.grid,
-          `${label}和正文网格不同宽：${measured.left}+${measured.width} 对 ${box.grid.left}+${box.grid.width}`);
-      }
-      assert.notEqual(box.summaryFace, box.page, '摘要那块面和页面底色同色，整块看不见');
-      assert.notEqual(box.filtersFace, box.page, '分类切换那块面和页面底色同色，整块看不见');
+      assert.deepEqual(box.filters, box.grid,
+        `筛选浮层和正文网格不同宽：${box.filters.left}+${box.filters.width} 对 ${box.grid.left}+${box.grid.width}`);
+      assert.notEqual(box.filtersFace, box.page, '筛选浮层和页面底色同色，整块看不见');
       assert.deepEqual(opened.problems, []);
     } finally {
       await opened.close();
@@ -827,8 +1267,8 @@ describe('设计决定：作品卡、管理页与复核', () => {
     const opened = await visit(browser, '/junk-files', WIDE);
     try {
       /* 把等待态停在屏幕上：让这一页唯一那次取数挂着不回。等的只有读数，分类切换由
-         URL 决定、此刻就画得出最终样子；画成目录那条的话，等待期间摆着一排这一页根本
-         没有的换批与排序键，数据到货整行再换成另一种东西。 */
+         URL 决定、此刻就画得出最终样子；画成目录那条的话，等待期间摆着一个这一页根本
+         没有的「换一批」，数据到货整行再换成另一种东西。 */
       await opened.page.route('**/api/ads?**', () => {});
       await opened.page.reload({ waitUntil: 'load' });
       // 等 island 接管：壳铺的骨架和它等数据时那一版相同，接管之后仍是这一版才算数。
@@ -836,13 +1276,13 @@ describe('设计决定：作品卡、管理页与复核', () => {
       const row = await opened.page.locator('#count').evaluate((node) => ({
         busy: node.getAttribute('aria-busy'),
         filters: node.querySelectorAll('[data-junk-filters] a').length,
-        placeholder: node.querySelectorAll('[data-collection-summary] [data-skeleton="count"]').length,
-        sorts: node.querySelectorAll('.sorts').length,
+        placeholder: node.querySelectorAll('[data-catalog-readout] [data-skeleton="count"]').length,
+        shuffle: node.querySelectorAll('[data-entity-batch]').length,
       }));
       assert.equal(row.busy, 'true', '等待态没有对辅助技术公开');
       assert.ok(row.filters > 0, '等待期间这一行没有分类切换');
       assert.equal(row.placeholder, 1, '占位没有落在读数那一格');
-      assert.equal(row.sorts, 0, '等待期间摆着这一页没有的排序键');
+      assert.equal(row.shuffle, 0, '等待期间摆着这一页没有的「换一批」');
     } finally {
       await opened.close();
     }
@@ -856,7 +1296,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
       const page = opened.page;
       const cards = page.locator('#grid [data-junk-card]');
       assert.equal(await cards.count(), 3);
-      await cards.first().locator('[data-junk-action="dispose"]').click();
+      await cards.first().locator('[data-junk-action="dispose"]').press('Enter', { delay: 2100 });
       await page.waitForFunction(() => document.querySelectorAll('#grid [data-junk-card]').length === 2, null,
         { timeout: 10_000 });
       assert.deepEqual(opened.state.batches, [{ ids: [9101], operation: 'dispose', disposal_reason: 'junk' }]);
@@ -876,7 +1316,7 @@ describe('设计决定：作品卡、管理页与复核', () => {
     }
   });
 
-  it('垃圾卡是一块有边的面：三颗键等宽居中，移入回收站静止就是实底红', { timeout: 90_000 }, async () => {
+  it('垃圾卡复用探索卡，键行同高居中，移入回收站使用中性色', { timeout: 90_000 }, async () => {
     const opened = await openJunkWith(browser, [junkItem(9201, 'archive', '推广.zip'), junkItem(9202, 'url', '官网.url')]);
     try {
       const page = opened.page;
@@ -886,9 +1326,10 @@ describe('设计决定：作品卡、管理页与复核', () => {
           const style = getComputedStyle(button);
           const rect = button.getBoundingClientRect();
           return {
-            action: (button as HTMLElement).dataset.junkAction, width: Math.round(rect.width), height: Math.round(rect.height),
-            justify: style.justifyContent, border: style.borderTopWidth, face: style.backgroundColor, ink: style.color,
-            label: getComputedStyle(button.querySelector('[data-junk-label]')!).display,
+            action: (button as HTMLElement).dataset.junkAction, height: Math.round(rect.height),
+            justify: style.justifyContent, paint: [style.backgroundImage, getComputedStyle(button, '::before').backgroundImage],
+            ink: style.color, background: style.backgroundColor, hold: button.hasAttribute('data-hold-confirm'),
+            before: getComputedStyle(button, '::before').content, text: button.textContent ?? '',
           };
         });
         const rect = (node: Element | null) => {
@@ -903,47 +1344,49 @@ describe('设计决定：作品卡、管理页与复核', () => {
         // 计数徽标到货时玻璃带动画重新落位：跑完再量，量的是它停下的地方。
         document.querySelector('#count [data-view-glide]')?.getAnimations().forEach((one) => one.finish());
         const glide = rect(document.querySelector('#count [data-view-glide]:not([hidden])'));
-        // 卡在 island 里取 oklch，页面底是 rgb：各画一个像素再比，字面不同不等于颜色不同。
-        const pixel = (color: string) => {
-          const context = document.createElement('canvas').getContext('2d')!;
-          context.fillStyle = color;
-          context.fillRect(0, 0, 1, 1);
-          return [...context.getImageData(0, 0, 1, 1).data].join(',');
-        };
         const style = getComputedStyle(card);
-        const ground = [document.body, document.documentElement].map((el) => pixel(getComputedStyle(el).backgroundColor))
-          .find((value) => !value.endsWith(',0')) ?? '255,255,255,255';
-        return { edge: style.borderTopWidth, line: pixel(style.borderTopColor), page: ground, keys, links, glide };
+        return { edge: style.borderTopWidth, face: style.backgroundColor, keys, links, glide,
+          actionsBottom: Math.abs(card.getBoundingClientRect().bottom - card.querySelector('[data-junk-actions]')!.getBoundingClientRect().bottom) };
       });
-      const red = await tokenColor(page, 'body', '--board-red');
       const wide = await read();
-      // 浅色下卡底与页面同为白，卡的轮廓全靠这圈边：边宽 1px、颜色不能跟页面底一样。
-      assert.equal(wide.edge, '1px', '垃圾卡没有描边');
-      assert.notEqual(wide.line, wide.page, '垃圾卡的边和页面底色同色');
-      assert.equal(new Set(wide.keys.map((key) => key.width)).size, 1, `三颗键不等宽：${wide.keys.map((key) => key.width)}`);
+      // 卡面同 JAV 探索卡：轮廓靠封面格，卡本身不描边、不铺底；键行落在卡底。
+      assert.deepEqual([wide.edge, wide.face], ['0px', 'rgba(0, 0, 0, 0)'], '垃圾卡描了边或铺了底，不是探索卡那一副');
+      assert.ok(wide.actionsBottom < 1, `键行没落在卡底：${wide.actionsBottom}`);
+      assert.deepEqual(wide.keys.map((key) => key.action), ['reveal', 'dismiss-junk', 'dispose']);
       for (const key of wide.keys) {
         assert.equal(key.justify, 'center', `${key.action} 的图标与标签没有居中`);
         assert.equal(key.height, 36, `${key.action} 高 ${key.height}`);
       }
       const dispose = wide.keys.find((key) => key.action === 'dispose')!;
-      assert.equal(dispose.face, red, '移入回收站静止态不是实底红');
-      assert.equal(dispose.ink, 'rgb(255, 255, 255)');
-      for (const key of wide.keys.filter((one) => one.action !== 'dispose')) assert.equal(key.border, '1px', `${key.action} 没有描边`);
+      const decision = wide.keys.find((key) => key.action === 'dismiss-junk')!;
+      assert.equal(dispose.hold, false);
+      assert.deepEqual(dispose.paint, ['none', 'none']);
+      assert.deepEqual([dispose.background, dispose.ink], [decision.background, decision.ink]);
       const current = wide.links.filter((link) => link.current);
       assert.equal(current.length, 1);
       // 分类条是首页筛选条那一副：键自己不铺底，当前那一类底下垫的是那块滑动玻璃。
       assert.ok(wide.links.every((link) => link.face === 'rgba(0, 0, 0, 0)'), '分类键自己铺了底，不是首页那副滑动玻璃');
       assert.deepEqual(wide.glide, current[0]!.box, '滑动玻璃没有落在当前那一类上');
 
-      // 紧凑密度下键上只剩图标。
+      const excluded = page.locator(`${JUNK_COUNT} [data-junk-view-link="dismissed"]`);
+      await excluded.hover();
+      assert.equal(await excluded.evaluate(link => getComputedStyle(link).backgroundColor), 'rgba(0, 0, 0, 0)');
+      const hovered = await read();
+      assert.deepEqual(hovered.glide, hovered.links.at(-1)!.box, '滑动玻璃没有跟到已排除入口');
+      await page.mouse.move(0, 0);
+
+      // 紧凑密度下键缩一档，「查看位置」只剩图标，判断与移入回收站仍写字。
       await page.evaluate(() => { document.body.dataset.density = 'dense' });
-      assert.ok((await read()).keys.every((key) => key.label === 'none'), '紧凑密度下键上还有字');
+      await page.waitForFunction(() => document.querySelector('#grid [data-junk-card] [data-junk-actions]')?.hasAttribute('data-compact'));
+      const dense = await read();
+      assert.deepEqual(dense.keys.map((key) => key.text.trim() === ''), [true, false, false], `紧凑密度下键上的字：${JSON.stringify(dense.keys)}`);
+      assert.ok(dense.keys.every((key) => key.height < 36), `紧凑密度下键没缩：${dense.keys.map((key) => key.height)}`);
       await page.evaluate(() => { delete document.body.dataset.density });
 
-      // 手机上够手指点：分类与三颗键都到 44px。
+      // 手机上分类够手指点，到 44px；卡底的键同探索卡，不比桌面矮。
       await page.setViewportSize({ width: MOBILE.width, height: MOBILE.height });
       const narrow = await read();
-      assert.ok(narrow.keys.every((key) => key.height >= 44), `手机上键高 ${narrow.keys.map((key) => key.height)}`);
+      assert.ok(narrow.keys.every((key) => key.height >= 36), `手机上键高 ${narrow.keys.map((key) => key.height)}`);
       assert.ok(narrow.links.every((link) => link.height >= 44), `手机上分类高 ${narrow.links.map((link) => link.height)}`);
       assert.deepEqual(opened.problems, []);
     } finally {
@@ -987,12 +1430,12 @@ describe('设计决定：作品卡、管理页与复核', () => {
         await page.locator('[data-skeleton="board/subscriptions"] .ui-follow-skeleton-toolbar').waitFor({ timeout: 15_000 });
         const toolbar = '[data-skeleton] .ui-follow-skeleton-toolbar';
         const skeleton = await controlFaces(page, {
-          检查全部: `${toolbar} > button:nth-of-type(1)`,
+          检查全部: `${toolbar} [data-follow-toolbar-actions] > button:nth-of-type(1)`,
           默认视图: `${toolbar} [data-button-group] > button:first-child`,
           表格视图: `${toolbar} [data-button-group] > button:last-child`,
           排序框: `${toolbar} button[aria-haspopup="listbox"]`,
-          方向键: `${toolbar} [data-follow-toolbar-controls] > button:nth-of-type(1)`,
-          全部收起: `${toolbar} [data-follow-toolbar-controls] > button:nth-of-type(2)`,
+          方向键: `${toolbar} [data-follow-toolbar-controls] > span:last-of-type > button:last-child`,
+          全部收起: `${toolbar} [data-follow-toolbar-controls] > button`,
           移除来源: '[data-skeleton] .follow-skeleton-source [data-follow-source-controls] > span:last-child > button:last-child',
         });
         const expected = await disabledTokens(page);
@@ -1054,16 +1497,24 @@ describe('设计决定：作品卡、管理页与复核', () => {
       await page.locator('button[aria-label="表格视图"]').click({ timeout: 5_000 });
       const row = page.locator('[data-board-data-table] tbody tr').first();
       await row.waitFor({ timeout: 15_000 });
+      // 表格用整行内阴影铺悬停色，取单元格左侧内边距里的实绘像素。
+      const tableBackground = async () => {
+        await row.evaluate(element => { for (const animation of element.getAnimations()) animation.finish() });
+        const cell = await row.locator('td').nth(1).boundingBox();
+        assert.ok(cell);
+        const clip = { x: Math.ceil(cell.x) + 3, y: Math.ceil(cell.y) + 4, width: 1, height: 1 };
+        return (await page.screenshot({ clip, scale: 'css' })).toString('base64');
+      };
       await page.mouse.move(0, 0);
-      const selectedRested = await background(row);
+      const selectedRested = await tableBackground();
       await row.hover();
-      assert.equal(await background(row), selectedRested, '表格视图选中行指着时换了底色，盖掉了选中态');
+      assert.equal(await tableBackground(), selectedRested, '表格视图选中行指着时换了底色，盖掉了选中态');
       await page.getByRole('checkbox', { name: '选择 kou · Kemono' }).uncheck({ force: true, timeout: 5_000 });
       await page.mouse.move(0, 0);
-      const rested = await background(row);
+      const rested = await tableBackground();
       assert.notEqual(selectedRested, rested, '表格视图选中行没有自己的底色');
       await row.hover();
-      assert.notEqual(await background(row), rested, '指着表格行时底色没换');
+      assert.notEqual(await tableBackground(), rested, '指着表格行时底色没换');
     } finally {
       await opened.close();
     }
